@@ -1,0 +1,15 @@
+{
+  "name": "subagent-roster",
+  "owner": {
+    "name": "hieuphung97"
+  },
+  "description": "Subagent Roster: Claude Code subagents on your own extra Claude and ChatGPT accounts.",
+  "plugins": [
+    {
+      "name": "subagent-roster",
+      "source": "./plugin",
+      "version": "0.1.0",
+      "description": "Runs Claude Code subagents on your own extra Claude and ChatGPT accounts through a local broker."
+    }
+  ]
+}

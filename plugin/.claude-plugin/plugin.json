@@ -1,0 +1,65 @@
+{
+  "name": "subagent-roster",
+  "version": "0.1.0",
+  "description": "Runs Claude Code subagents on other vendors' cores through a local broker: a Codex subagent type, the version gate, broker ensure and a status pane.",
+  "author": {
+    "name": "Hieu Phung"
+  },
+  "license": "Apache-2.0",
+  "userConfig": {
+    "brokerPath": {
+      "type": "string",
+      "title": "Broker executable",
+      "description": "Absolute path of the roster-broker executable. Empty: the broker shipped inside this plugin; in a development checkout, the build at <repo>/broker/target/release/roster-broker.",
+      "default": ""
+    },
+    "codexModel": {
+      "type": "string",
+      "title": "Codex model",
+      "description": "The Codex model for new Codex agents, as Codex names it (its model slug). Used when the logged-in Codex account lists it; otherwise the account's default model is used and the transcript says so. Empty: the account's default.",
+      "default": ""
+    },
+    "codexEffort": {
+      "type": "string",
+      "title": "Codex reasoning effort",
+      "description": "The Codex reasoning effort for new Codex agents, sent as is (low, medium, high, ...). Empty: the Agent call's level when the model supports it, else the model's default.",
+      "default": ""
+    },
+    "claudePool": {
+      "type": "boolean",
+      "title": "Every subagent on the Claude pool",
+      "description": "Mode 2: every Agent-tool subagent of a built-in kind (Explore, Plan, general-purpose, ...) runs as a Subagent Roster Claude agent on your extra Claude accounts, never on this session's account, and only from a session in bypassPermissions mode. A kind that cannot run there (a fork, a teammate, a Workflow agent of a built-in kind, a project, user, --agents or other plugin's agent) is refused with the reason. Off by default (mode 1): only the Subagent Roster types use the pool.",
+      "default": false
+    },
+    "eventLog": {
+      "type": "string",
+      "title": "Event log file",
+      "description": "For testing: a log path whose stem (the path without .jsonl) names one file per mod instance, <stem>.<id>.jsonl, which the mod writes one JSON line to per transcript chunk and per broker call. Empty: off, and nothing is written.",
+      "default": ""
+    },
+    "renderProbe": {
+      "type": "boolean",
+      "title": "Render probe",
+      "description": "For measuring: logs to the event log a line for every tool row and tool group a surface asks the mod to draw, with the surface and the row's props (a call's input and output by kind only). Rows draw as without it. Off by default, since it makes every surface ask the mod about every tool row. Needs the event log.",
+      "default": false
+    },
+    "m2cProbe": {
+      "type": "boolean",
+      "title": "M2c probe",
+      "description": "For measuring (plan M2c Task 1): logs to the event log the abort, resume, approval-hook and session facts decision 0003 section 1 asks for, including the first 80 characters of each subagent prompt, approval-hook fields such as a deny reason (capped at 200 characters and scrubbed, so they may quote a Codex command) and text around any 'fork' in the session messages, and once per mod instance calls its own approve tool three times under a fresh nonce (allow, deny, ask) to log what Claude Code answers. No other answer changes. Off by default. Needs the event log.",
+      "default": false
+    },
+    "approveStepProbe": {
+      "type": "boolean",
+      "title": "Approve step probe",
+      "description": "For the measurement rows only (plan M2c Tasks 2d, 2f and 2g): while on, every relayed approval in the session is denied, a default-mode Allow once and an Allow once on the auto-session card included; the probe logs what Claude Code answered to the event log, then always denies, so Codex never gets an allow from it. It changes nothing else: the auto-session card itself runs with it off. While it is on, the status line says so. Off by default. Needs the event log.",
+      "default": false
+    },
+    "approveStepDecline": {
+      "type": "boolean",
+      "title": "Approve step probe: decline",
+      "description": "For the measurement rows only (plan M2c Task 2f, row 178), and only with the approve step probe: the auto-session card's step that relays a Codex request is asked to make no call, so a declined step can be measured. The request is denied. While it is on, the status line says so. Off by default.",
+      "default": false
+    }
+  }
+}

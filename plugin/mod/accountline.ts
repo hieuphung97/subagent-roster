@@ -1,0 +1,346 @@
+// What a pooled agent's move and skips show the person (claude-pool step 2, Task 5; rule 7(h),
+// owner items 116, 129 and 132; the Codex pool, part D), and, since pane plan Task P3 (decision 0009,
+// "Names and keys"), in which words where.
+//
+// The broker tells a move (`account/moved`) and a skipped folder (`account/skipped`) in the agent's
+// own events, by key only. `transcript.ts` keeps them as notices; `noteAccountsOf` takes them right
+// after each fold and tells each once. `accountLine` builds every line, in one of two forms:
+// - the carrier row's line (no `nameOf`): no key and no name. A move reads `changed account: the
+//   account was at its limit, resets 5pm`; a skip `an account was skipped: not signed in`; a failed
+//   move `the move to another account failed (class: text); waiting on its own account`. While a
+//   carrier call runs (`servingCallId`), it is kept beside that call's id (`accountRows`, the last 8)
+//   and the call's row draws it, dim (`rowLinesOf`, `register.tsx`). `reload.ts` carries it as it is.
+// - the toast's and the event log's line (`nameOf`): each account named by its name, `account
+//   <name>`, read from the accounts view (`GET /accounts`) when a toast or an event-log line needs one
+//   and kept `NAMES_KEEP_MS` (Control, O16), or `another account` when it cannot be read: `account
+//   <name of A> at its limit, resets 5pm; continuing on account <name of B>`. It never holds a
+//   key, and never the broker's `error`.
+// The event log (off by default) gets the named line; a toast, `Subagent Roster: ` + the named line
+// + `.`, comes for a move, for a skip at a move (`exited`, `refused`, `move-failed`), and for a
+// create's pass-over (`limit`, `unusable`) only once per key and reset in this mod instance
+// (`toastedPassOvers`, in memory: a reload starts it empty); `recorded-refused` once per key,
+// `signed-out` and `duplicate` once per key and reason, `ineligible` once per key and mark time.
+// A reset is written in Claude Code's own form, in local time (`resetWords`): `5pm`, `5:30pm`,
+// `Nov 26 5pm`.
+//
+// A pooled agent that waits for a reset (claude-pool step 2, Task 7; owner item 139) shows the wait
+// in the words of the pinned Claude Code 2.1.328 for a waiting Workflow (`waitLine`): `Paused ·
+// continues after the usage limit resets at 5pm`, or `… resets Nov 26 5pm` for another day. At each
+// wait taken, `noteWaitOf` writes one event-log line and raises one toast, `Subagent Roster: ` + the
+// line + `.`. While a wait step's carrier call runs, the agent keeps the line beside that call's id
+// (`waitLine`, not in `accountRows`), and the terminal's carrier row of that call draws it, dim
+// (`waitLineOf`, `register.tsx`).
+//
+// A move is also kept for the pane's Agents section (`panemoves.ts`), by key, in memory only.
+//
+// No step, final, tool result, hand-back message, Workflow relay or TaskStop outcome reads a notice,
+// `accountRows`, `waitLine` or a line built here.
+
+import type { EngineInterface } from 'claude-code'
+
+import { agents, eventLog, type RosterAgent } from './agent'
+import { call } from './broker'
+import { toastSurfaces, toastText } from './capability'
+import { writeLine } from './eventlog'
+import { currentLink } from './link'
+import { noteMove } from './panemoves'
+import { stripUnsafe } from './safe'
+import type { AccountNotice } from './transcript'
+
+/** How long an account toast stays, in milliseconds (the other toasts' time). */
+export const ACCOUNT_TOAST_MS = 10_000
+
+/** How many drawn lines an agent keeps for its carrier rows. */
+export const MAX_ACCOUNT_ROWS = 8
+
+/** The latest time a `Date` holds, in milliseconds. */
+const MAX_DATE_MS = 8_640_000_000_000_000
+
+/** The pass-over keys this mod instance has toasted (owner item 132): `label|reset`, or `label|reason` with no reset. */
+const toastedPassOvers = new Set<string>()
+
+const MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec']
+
+/**
+ * A reset in Claude Code's own form (owner item 129), in local time: both times are shifted by
+ * `offsetMin` minutes, then read with UTC fields. `5pm` on the same local date, `Nov 26 5pm` on
+ * another; minutes only when not zero (`5:30pm`); `12am` is midnight and `12pm` noon.
+ */
+export function resetWords(resetsAtMs: number, nowMs: number, offsetMin: number): string {
+  const reset = new Date(resetsAtMs + offsetMin * 60_000)
+  const now = new Date(nowMs + offsetMin * 60_000)
+  const h = reset.getUTCHours()
+  const m = reset.getUTCMinutes()
+  const time = `${h % 12 === 0 ? 12 : h % 12}${m === 0 ? '' : `:${String(m).padStart(2, '0')}`}${h < 12 ? 'am' : 'pm'}`
+  const sameDay = reset.getUTCFullYear() === now.getUTCFullYear() && reset.getUTCMonth() === now.getUTCMonth() && reset.getUTCDate() === now.getUTCDate()
+  return sameDay ? time : `${MONTHS[reset.getUTCMonth()]} ${reset.getUTCDate()} ${time}`
+}
+
+/** The longest name a line shows. */
+const MAX_NAME = 64
+
+/** A name as a line shows it: no unsafe character, at most 64 characters. */
+function shownName(name: string): string {
+  return [...stripUnsafe(name)].slice(0, MAX_NAME).join('')
+}
+
+/**
+ * How a toast or the event log names an account by its key (pane plan, Task P3; Control, O16):
+ * `account <name>`, the name read from the accounts view, or `another account` when it cannot be read.
+ */
+export type NameOf = (key: string) => string | undefined
+
+/**
+ * The line of one notice: the one builder of every account line (pane plan, Task P3; decision 0009,
+ * "Names and keys").
+ * - With no `nameOf`: the carrier row's line. It names no account, by key or by name: a move reads
+ *   "changed account", a skip "an account was skipped: <why>". A model may read it.
+ * - With `nameOf`: the toast's and the event log's line, each account named by its name, or
+ *   "another account". It never holds a key.
+ * A failed move's line is fixed: the event's text is never drawn, from this broker or an older one
+ * (pane P3's fix round, A2).
+ */
+export function accountLine(n: AccountNotice, nowMs: number, offsetOf: (ms: number) => number, nameOf?: NameOf): string {
+  // A reset no date holds (above 8,640,000,000,000,000 ms) is left out, as no reset is.
+  const resets = n.resetsAtMs === undefined || n.resetsAtMs > MAX_DATE_MS ? '' : `, resets ${resetWords(n.resetsAtMs, nowMs, offsetOf(n.resetsAtMs))}`
+  if (nameOf === undefined) {
+    if (n.kind === 'moved') return n.reason === 'ineligible' ? 'changed account: the account did not offer this model' : `changed account: the account was at its limit${resets}`
+    switch (n.reason) {
+      case 'exited':
+        return 'an account was skipped: it did not start'
+      case 'refused':
+      case 'recorded-refused':
+        return "an account was skipped: it failed Roster's start check"
+      case 'signed-out':
+        return 'an account was skipped: not signed in'
+      case 'ineligible':
+        return 'an account was skipped: it does not offer this model'
+      case 'duplicate':
+        return 'an account was skipped: it is signed in to the same account as an earlier one'
+      case 'limit':
+        return `an account was skipped: at its limit${resets}`
+      case 'unusable':
+        return "an account was skipped: its folder failed its check"
+      case 'move-failed':
+        return 'the move to another account failed; waiting on its own account'
+      default:
+        return 'an account was skipped'
+    }
+  }
+  const who = (key: string): string => {
+    const name = key === '' ? undefined : nameOf(key)
+    return name === undefined || name === '' ? 'another account' : `account ${shownName(name)}`
+  }
+  if (n.kind === 'moved') {
+    if (n.reason === 'ineligible') return `${who(n.from)} does not offer this model; continuing on ${who(n.to)}`
+    return `${who(n.from)} at its limit${resets}; continuing on ${who(n.to)}`
+  }
+  const label = who(n.label)
+  switch (n.reason) {
+    case 'exited':
+      return `${label} did not start; skipped`
+    case 'refused':
+    case 'recorded-refused':
+      return `${label} failed Roster's start check; skipped`
+    case 'signed-out':
+      return `${label} is not signed in; skipped`
+    case 'ineligible':
+      return `${label} does not offer this model; skipped`
+    case 'duplicate':
+      return `${label} is signed in to the same account as an earlier one; skipped`
+    case 'limit':
+      return `${label} at its limit${resets}; skipped`
+    case 'unusable':
+      return `${label}'s folder failed its check; skipped`
+    case 'move-failed':
+      return `the move to ${label} failed; waiting on its own account`
+    default:
+      return `${label} was skipped`
+  }
+}
+
+/** How long a name read from the accounts view is kept, in milliseconds (Control, O16: "a short time"). */
+export const NAMES_KEEP_MS = 60_000
+
+/** The names last read from the accounts view, by key, and when (the mod's clock); memory only. */
+let names: { atMs: number; byKey: ReadonlyMap<string, string> } | undefined
+
+/** Keeps the names of an accounts view the mod read (the pane's read, or a toast's), by key. */
+export function keepNames(view: { accounts?: unknown }, atMs: number): void {
+  if (!Array.isArray(view.accounts)) return
+  const byKey = new Map<string, string>()
+  for (const a of view.accounts as { label?: unknown; name?: unknown; email?: unknown }[]) {
+    const name = typeof a?.name === 'string' && a.name !== '' ? a.name : typeof a?.email === 'string' && a.email !== '' ? a.email : undefined
+    if (typeof a?.label === 'string' && name !== undefined) byKey.set(a.label, name)
+  }
+  names = { atMs, byKey }
+}
+
+/** Unit rows only: no name kept. */
+export function forgetNamesForTests(): void {
+  names = undefined
+}
+
+/**
+ * The names a toast or an event-log line needs: kept ones younger than `NAMES_KEEP_MS`, else one
+ * `GET /accounts` on the current link. Undefined when they cannot be read: each account is then
+ * "another account". Never throws.
+ */
+async function namesNow($: EngineInterface, nowMs: number): Promise<NameOf> {
+  const kept = (): NameOf => {
+    const m = names?.byKey
+    return (key) => m?.get(key)
+  }
+  if (names !== undefined && nowMs - names.atMs >= 0 && nowMs - names.atMs < NAMES_KEEP_MS) return kept()
+  // Names older than `NAMES_KEEP_MS` are dropped before the read (pane P3's fix round, A6): a read
+  // that fails leaves none, so each account is "another account".
+  names = undefined
+  try {
+    const link = currentLink()
+    if (link === undefined) return kept()
+    const r = await call<{ accounts?: unknown }>($, link, 'GET', '/accounts')
+    if (r.kind === 'ok') keepNames(r.body, nowMs)
+  } catch {
+    // Unread: each account is "another account".
+  }
+  return kept()
+}
+
+/** The local time's offset from UTC at `ms`, in minutes. */
+export function localOffset(ms: number): number {
+  return -new Date(ms).getTimezoneOffset()
+}
+
+/**
+ * Whether a notice raises its toast. A move and a skip at a move do, each once. A create's pass-over
+ * does once per key in this mod instance: the key is tested and added here, with no await between,
+ * so a toast that throws still marks its key and no second drain finds it missing. An unknown
+ * reason word raises none.
+ */
+function toastsNow(n: AccountNotice): boolean {
+  const key = toastKey(n)
+  if (typeof key === 'boolean') return key
+  if (toastedPassOvers.has(key)) return false
+  toastedPassOvers.add(key)
+  return true
+}
+
+/** Whether `toastsNow` would raise the notice's toast now; it changes nothing. */
+function wouldToast(n: AccountNotice): boolean {
+  const key = toastKey(n)
+  return typeof key === 'boolean' ? key : !toastedPassOvers.has(key)
+}
+
+/** A notice's pass-over key, or whether it toasts with no key. */
+function toastKey(n: AccountNotice): string | boolean {
+  if (n.kind === 'moved') return true
+  if (n.reason === 'exited' || n.reason === 'refused' || n.reason === 'move-failed') return true
+  let key: string
+  if (n.reason === 'limit' || n.reason === 'unusable') key = n.resetsAtMs === undefined ? `${n.label}|${n.reason}` : `${n.label}|${n.resetsAtMs}`
+  else if (n.reason === 'recorded-refused' || n.reason === 'signed-out' || n.reason === 'duplicate') key = `${n.label}|${n.reason}`
+  else if (n.reason === 'ineligible') key = `${n.label}|ineligible|${n.resetsAtMs}`
+  else return false
+  return key
+}
+
+/**
+ * Tells each account notice of a Claude agent once (see the header), right after a fold. Takes the
+ * notices whole before any await, and moves `accountSeq` past each before any await, so a drain that
+ * starts meanwhile finds nothing to tell twice. Never throws. A Codex agent's notices are told
+ * the same way (the Codex pool, part D).
+ */
+export async function noteAccountsOf($: EngineInterface, a: RosterAgent): Promise<void> {
+  const t = a.transcript
+  const taken = t.accounts === undefined ? [] : t.accounts.splice(0)
+  t.accounts = undefined
+  if (taken.length === 0) return
+  const fresh: AccountNotice[] = []
+  for (const n of taken) {
+    if (n.seq <= (a.accountSeq ?? 0)) continue
+    a.accountSeq = n.seq
+    fresh.push(n)
+  }
+  if (fresh.length === 0) return
+  const callId = a.servingCallId
+  try {
+    const now = await $.clock.now()
+    // The names, read only when a toast or an event-log line will show one (Control, O16).
+    const nameOf = fresh.some(wouldToast) || eventLog.stem !== undefined ? await namesNow($, now) : () => undefined
+    for (const n of fresh) {
+      // The row's line names no account; the toast's and the event log's name it by its name.
+      const line = accountLine(n, now, localOffset, nameOf)
+      const rowLine = accountLine(n, now, localOffset)
+      // The pane's recent moves (pane plan, Task P3): the move's keys, in memory only.
+      if (n.kind === 'moved') a.isMoved = true // the line's `changed account` (desktop plan, Task K1)
+      if (n.kind === 'moved') noteMove({ atMs: now, agentId: a.agentId, from: n.from, to: n.to, reason: n.reason ?? 'limit', ...(n.resetsAtMs === undefined ? {} : { resetAtMs: n.resetsAtMs }) })
+      await writeLine($, eventLog, { t: 'account', agentId: a.agentId, brokerId: a.brokerId ?? null, seq: n.seq, event: n.kind, line, callId: callId ?? null })
+      // Track D, Task K6, site S1: the surfaces are read before the key's test.
+      const surfaces = await toastSurfaces($)
+      // After the event-log line is written: the key's test, its add and the toast, with no await between.
+      if (toastsNow(n)) {
+        try {
+          $.ui.toast(toastText(`Subagent Roster: ${line}.`, surfaces), { timeoutMs: ACCOUNT_TOAST_MS })
+        } catch {
+          // A toast that fails never fails the fold.
+        }
+      }
+      if (callId !== undefined) {
+        const rows = (a.accountRows ??= [])
+        rows.push([callId, rowLine])
+        if (rows.length > MAX_ACCOUNT_ROWS) rows.splice(0, rows.length - MAX_ACCOUNT_ROWS)
+      }
+    }
+  } catch {
+    // Telling a move never fails the hook that read it.
+  }
+}
+
+/** The account lines drawn on the carrier row of `toolUseId`, in order; empty when none. */
+export function rowLinesOf(toolUseId: string): readonly string[] {
+  for (const a of agents.values()) {
+    const rows = a.accountRows
+    if (rows === undefined) continue
+    const lines = rows.filter(([id]) => id === toolUseId).map(([, line]) => line)
+    if (lines.length > 0) return lines
+  }
+  return []
+}
+
+/**
+ * The wait line (claude-pool step 2, Task 7): native's words for a waiting Workflow (2.1.328, `fPa`
+ * and `ykn`), with the reset in Claude Code's own form: `resets at 5pm` when the time starts with a
+ * digit, else `resets Nov 26 5pm`.
+ */
+export function waitLine(untilMs: number, nowMs: number, offsetMin: number): string {
+  const t = resetWords(untilMs, nowMs, offsetMin)
+  return /^[0-9]/.test(t) ? `Paused · continues after the usage limit resets at ${t}` : `Paused · continues after the usage limit resets ${t}`
+}
+
+/**
+ * Tells a wait taken (claude-pool step 2, Task 7), once per wait, never at a wait step: one event-log
+ * line, then one toast, `Subagent Roster: ` + the wait line + `.`. Never throws.
+ */
+export async function noteWaitOf($: EngineInterface, a: RosterAgent, untilMs: number): Promise<void> {
+  try {
+    const now = await $.clock.now()
+    const line = waitLine(untilMs, now, localOffset(untilMs))
+    await writeLine($, eventLog, { t: 'wait', agentId: a.agentId, brokerId: a.brokerId ?? null, turnId: a.continuing?.refusal.turnId ?? null, untilMs, wakeAtMs: a.continuing?.wakeAtMs ?? null, waits: a.waits ?? 0, line })
+    // Track D, Task K6, site S2: the toast alone drops the prefix on Desktop alone.
+    const surfaces = await toastSurfaces($)
+    try {
+      $.ui.toast(toastText(`Subagent Roster: ${line}.`, surfaces), { timeoutMs: ACCOUNT_TOAST_MS })
+    } catch {
+      // A toast that fails never fails the wait.
+    }
+  } catch {
+    // Telling a wait never fails the carrier that took it.
+  }
+}
+
+/** The wait line drawn on the carrier row of `toolUseId`, or undefined. */
+export function waitLineOf(toolUseId: string): string | undefined {
+  for (const a of agents.values()) {
+    if (a.waitLine !== undefined && a.waitLine[0] === toolUseId) return a.waitLine[1]
+  }
+  return undefined
+}

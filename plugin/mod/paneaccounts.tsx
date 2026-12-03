@@ -1,0 +1,651 @@
+// The pane's Accounts section (pane plan, Tasks P3 and P4; decision 0009, "The pane"; the UI round,
+// part 2, owner items 334, 337 and 338). Per vendor, Claude then ChatGPT, in the person's order: a
+// heading with "N of M ready", then two lines an account (one on the terminal since design round 2). The first is the press that opens it: its
+// number, its name as decision 0009 S3 names it (`accountName`, unchanged) and its plan in brackets
+// (`planOf`: not again when the name ends with it). The second is its mark and its short state
+// (`shortState`, the owner's words of item 338). An entry that is off has no mark and both its
+// lines are grey. Every style comes from `panestyle.tsx`.
+//
+// An open account (one at a time) is drawn IN PLACE of both lists: its name, its mark and its state
+// in full words (`stateWords`), the lines of the models it does not offer, each limit window and,
+// for a Codex account, its credits (`openLines`), then its actions. Under each vendor's list, also
+// an empty one, the row "+ Add account…" (`panesignin.tsx`'s `addAction`) starts that vendor's
+// sign-in at once. While a sign-in waits, its sentence and `Cancel` are drawn in place of the
+// lists; at its end the lists come back with ONE line under them, the identity slot's "Signed in
+// as …" (`paneidentity.tsx`) or the reason (`panesignin.tsx`'s `signinSlot`).
+//
+// The UI round's fix round B. Fix 1: the section gets the accounts read's result, and a failed
+// read hides nothing of a sign-in: its line (`readLine`), then the sign-in slot (the end's line);
+// while a sign-in waits, the wait and `Cancel` alone (lane fix round 2, Q4). Fix 4: the system entry's address, when the view gives one, is
+// drawn beside "System default" in its row and its open heading (`shownName`), cleaned as a name
+// is (`systemAddress`); `accountName`, `nameOfKey` and every toast are unchanged. Fix 5: every
+// sentence the section draws (the read's line, a press's note, the confirm, the open lines, the
+// identity, the sign-in's lines) goes through `panestyle.tsx`'s `wrap`, so that on the terminal
+// no line passes 48 characters and the words joined are the sentence.
+//
+// The Desktop build, half B (design section 7, owner item 341): the section changes its call shapes
+// only; every style stays in `panestyle.tsx`. An account is `st.accountRow` (two lines on Desktop since
+// round 2, part B2: the name Button "N. name" over a grey caption, the system entry's address and the
+// plan; the state's words right, grey in every state, no mark glyph);
+// each vendor's heading and lines are `st.group` (no card on Desktop), "+ Add account…" under it; an open
+// account's way back is `st.backTo` ("Back" last on the terminal, "← Accounts" first on Desktop, one
+// key and one press; the style file writes the arrow); its actions are `st.actions` (one row of pills on Desktop) in part 2's order;
+// the confirm's presses are `st.confirm` ("Cancel" before "Remove" on Desktop); its windows and
+// credits are one `st.group`, with neither no group. On the terminal each draws what it drew. A
+// window is `st.windowLine` (the UI round's tail, call 8: a pair on Desktop, `wrap` on the terminal).
+//
+// Fix round 2. Fix 1: a sign-in's end (the identity slot, the reason) is drawn under the lists
+// only, never under an open account; an open account keeps its own note. Fix 3: the way back's
+// arrow and the " · " between fields come from `panestyle.tsx` (`st.backTo`, `joinFields`); the
+// words drawn are unchanged.
+//
+// Design round 2 (owner items 343 and 346; `uilook/design-2.md`). On the terminal only: an account
+// is ONE line (`st.accountRow`, A1: the mark, the number right-aligned in its group's widest, the
+// name with its plan, without, or cut with "…", the short state right-aligned at column 48); one
+// blank line between the Claude and the ChatGPT group (A2) and before a sign-in's result; an open
+// account (`st.openView`) starts with "← Accounts" (K1, the same key and press as "Back" before),
+// draws the name, then its organisation and plan grey on their own line (`detailsOf`, K3), the
+// state, a blank line, the actions, a blank line and "Remove…" apart with its confirm, last (K2;
+// `st.accountActions`); every view of the section ends with a blank line and the grey hint (O3,
+// `st.hint`). On both surfaces: an account with no window draws no Limits line (K4). Desktop draws
+// as before.
+//
+// Fix round 1 of design round 2. V2: an open account's heading (both surfaces), the system entry's
+// address there, and the Remove confirmation draw the WHOLE cleaned name (`wholeName`), wrapped; the
+// list and every other display keep the cap of `MAX_NAME`. V4: on the terminal a press's note is
+// drawn with the facts, above the blank line before the actions (`st.accountBody`); Desktop keeps
+// it after the actions.
+//
+// On the terminal, a capped field keeps whole grapheme clusters. An ellipsis marks omitted text.
+// Desktop list names, system addresses and plan words keep their original code-point caps.
+// Item 350: the question and the open heading use the vendor and position when entries read
+// alike, including when a name already contains another entry's suffix. K5: on the terminal an open
+// account's bold heading is its address alone (`headOf`), and its organisation and plan stay on the
+// grey line under it, when the whole name is exactly those; a name that holds any part the grey line
+// does not draw keeps today's heading, the whole name. Desktop's heading is as before: the whole name
+// and its plan in brackets.
+//
+// `AccountView` is read as P2 made it (P2's handoff, fix 1): off is `enabled: false`; `state` keeps
+// `refused` or `signedOut` when the entry is off; `state: "off"` is an off entry with no such
+// record. Both facts are drawn. `label` carries the account's key: it is never drawn. A 64-bit time
+// arrives as a decimal string and is parsed by `msOf`, never drawn raw.
+//
+// The presses (Task P4): an open account offers, in this order and each by today's rule, "Sign in
+// again…" (`panesignin.tsx`'s `againAction`: not for a system entry), `Move up`, `Move down`, `Turn
+// off` or `Turn on`, `Remove…` (not for the system Codex home), `Clear` (a refused record only), and
+// always the way back ("← Accounts", first; design round 2, K1). `pressOf` turns one press into at
+// most one write (`AccountWrite`), sent by `pane.tsx` through `paneclient.ts`'s write calls with the key read from the accounts view. Remove
+// of an account that is on says "Turn it off first." and sends nothing; Remove of one that is off
+// asks once more ("Remove <name>?", with the rows `Remove` and `Cancel`), and warns when it is the
+// last extra Claude account while a Codex entry stays (owner item 288 (1)). Nothing else sends a
+// write: no tool and no command argument.
+
+import type { EngineInterface } from 'claude-code'
+
+import type { AccountView, AccountsView, LimitWindow } from './contract.gen'
+import { localOffset } from './accountline'
+import { msOf, type PaneRead } from './paneclient'
+import { identitySlot } from './paneidentity'
+import { addAction, againAction, isSigninWaiting, signinSlot } from './panesignin'
+import { capClusters, cellWidth, FIELD_SEP, joinFields, LINE_MAX, wrapWords, type MARK, type PaneStyle } from './panestyle'
+import { stripUnsafe } from './safe'
+
+/** The parts a section draws with. */
+export type PaneUi = Pick<ReturnType<EngineInterface['ui']['resolve']>, 'Box' | 'Text' | 'Button'>
+
+/** The name of the system Codex home. */
+export const SYSTEM_NAME = 'System default'
+
+/** The words for an account whose name cannot be read. */
+export const ANOTHER_ACCOUNT = 'another account'
+
+/** The credits note (decision 0009, S5). */
+export const CREDITS_NOTE = "Codex may spend these credits past the plan's limit; Roster does not stop it."
+
+/**
+ * The longest name drawn in a list row, a toast or a note: it bounds how much of a string the
+ * broker gives (a name, an organisation, an address) one such line takes. An open account's heading
+ * and its Remove confirmation draw the whole name, wrapped (`wholeName`; fix round 1, V2).
+ */
+const MAX_NAME = 80
+
+/** A vendor's accounts as a person reads them: "ChatGPT" for Codex accounts (owner item 334). */
+export function vendorWord(vendor: string): string {
+  return vendor === 'claude' ? 'Claude' : vendor === 'codex' ? 'ChatGPT' : 'Other'
+}
+
+/**
+ * The name of an account (decision 0009, "Names and keys"): the system home's is "System default";
+ * else the `name` the broker composed (task N1), else "another account" ([`ANOTHER_ACCOUNT`]). Never
+ * the key, and never a stand-in built from `position`: that is the vendor position, while the
+ * broker's own fallback name counts the global position `accounts list` prints.
+ */
+export function accountName(a: Pick<AccountView, 'vendor' | 'position' | 'system'> & { name?: unknown }): string {
+  return nameOf(a, MAX_NAME)
+}
+
+/**
+ * `accountName` with no cap (fix round 1, V2): the whole cleaned name, for an open account's heading
+ * and its Remove confirmation. The broker adds what tells two entries apart (the organisation, the
+ * plan) at the END of a name, so a cut there can draw two accounts alike.
+ */
+export function wholeName(a: Pick<AccountView, 'vendor' | 'position' | 'system'> & { name?: unknown }): string {
+  return nameOf(a, Infinity)
+}
+
+/** A string the broker gives, cleaned for drawing: unsafe characters out (`stripUnsafe`), a line break or a tab a space, trimmed. */
+function cleaned(x: string): string {
+  return stripUnsafe(x).replace(/[\r\n\t]+/g, ' ').trim()
+}
+
+/** Desktop keeps its original code-point cap. The terminal marks a cut at a cluster boundary. */
+function capped(text: string, max: number, terminal: boolean): string {
+  return terminal ? capClusters(text, max) : [...text].slice(0, max).join('')
+}
+
+function nameOf(a: Pick<AccountView, 'system'> & { name?: unknown }, max: number, terminal = true): string {
+  if (a.system) return SYSTEM_NAME
+  if (typeof a.name === 'string') {
+    const shown = capped(cleaned(a.name), max, terminal)
+    if (shown !== '') return shown
+  }
+  return ANOTHER_ACCOUNT
+}
+
+/**
+ * The system entry's address (fix round B, fix 4; brief 2, points 3 and A8): the view's `email`,
+ * cleaned as `accountName` cleans a name, cut at `MAX_NAME` characters as a name is, or whole when `whole` (an
+ * open account's heading; fix round 1, V2); undefined for any other entry or when none is given.
+ */
+export function systemAddress(a: Pick<AccountView, 'system'> & { email?: unknown }, whole = false, terminal = true): string | undefined {
+  if (!a.system || typeof a.email !== 'string') return undefined
+  const shown = capped(cleaned(a.email), whole ? Infinity : MAX_NAME, terminal)
+  return shown === '' ? undefined : shown
+}
+
+/** The name the section draws: `accountName` (`wholeName` when `whole`), and the system entry's address beside it when known. */
+function shownName(a: AccountView, whole = false, terminal = true): string {
+  const address = systemAddress(a, whole, terminal)
+  const name = whole ? wholeName(a) : nameOf(a, MAX_NAME, terminal)
+  return address === undefined ? name : joinFields([name, address])
+}
+
+/** The name of the account whose key is `label` in `view`, or undefined when it is not there. */
+export function nameOfKey(view: AccountsView | undefined, label: string | null | undefined): string | undefined {
+  if (view === undefined || typeof label !== 'string') return undefined
+  const a = view.accounts.find((x) => x.label === label)
+  return a === undefined ? undefined : accountName(a)
+}
+
+/** `HH:MM` in local time, or undefined for a value that is no time. */
+export function hhmm(ms: number | undefined): string | undefined {
+  if (ms === undefined) return undefined
+  const d = new Date(ms + localOffset(ms) * 60_000)
+  return `${String(d.getUTCHours()).padStart(2, '0')}:${String(d.getUTCMinutes()).padStart(2, '0')}`
+}
+
+/** The state words of an account. */
+export function stateWords(a: AccountView, all: readonly AccountView[]): string {
+  const at = (s: string | null | undefined) => hhmm(msOf(s))
+  let words: string
+  switch (a.state) {
+    case 'ready':
+      words = 'ready'
+      break
+    case 'inUse':
+      words = `in use (${a.inUse} ${a.inUse === 1 ? 'agent' : 'agents'})`
+      break
+    case 'limit': {
+      const t = at(a.limitUntilMs)
+      words = t === undefined ? 'limit reached' : `limit reached, resets at ${t}`
+      break
+    }
+    case 'signedOut':
+      words = 'signed out'
+      break
+    case 'needsSignIn':
+      words = 'needs sign-in'
+      break
+    case 'refused':
+      words = 'refused'
+      break
+    case 'duplicate': {
+      const of = all.find((x) => x.label === a.duplicateOf)
+      words = of === undefined ? 'a duplicate of another account' : `a duplicate of the account at position ${of.position}`
+      break
+    }
+    case 'off':
+      words = 'off'
+      break
+    default:
+      words = 'state not known'
+  }
+  // Off with a stored record: both facts (P2's handoff, fix 1).
+  if (!a.enabled && a.state !== 'off') words = `${words}; off`
+  return words
+}
+
+/**
+ * The mark and the short state of an account in the list (owner item 338's approved words): `ok`
+ * for ready and in use, `attention` for a state that waits or needs the person, none for a state
+ * not known or an entry that is off (off with a record: the short words, then " · off").
+ */
+export function shortState(a: AccountView, all: readonly AccountView[]): { mark: keyof typeof MARK | undefined; words: string } {
+  let mark: keyof typeof MARK | undefined = 'attention'
+  let words: string
+  switch (a.state) {
+    case 'ready':
+      mark = 'ok'
+      words = 'ready'
+      break
+    case 'inUse':
+      mark = 'ok'
+      words = joinFields(['in use', `${a.inUse} ${a.inUse === 1 ? 'agent' : 'agents'}`])
+      break
+    case 'limit': {
+      const t = hhmm(msOf(a.limitUntilMs))
+      words = t === undefined ? 'limit reached' : joinFields(['limit', `resets ${t}`])
+      break
+    }
+    case 'signedOut':
+      words = 'signed out'
+      break
+    case 'needsSignIn':
+      words = 'needs sign-in'
+      break
+    case 'refused':
+      words = 'refused'
+      break
+    case 'duplicate': {
+      const of = all.find((x) => x.label === a.duplicateOf)
+      words = of === undefined ? 'duplicate' : `duplicate of account ${of.position}`
+      break
+    }
+    case 'off':
+      mark = undefined
+      words = 'off'
+      break
+    default:
+      mark = undefined
+      words = 'state not known'
+  }
+  if (!a.enabled) mark = undefined
+  if (!a.enabled && a.state !== 'off') words = joinFields([words, 'off'])
+  return { mark, words }
+}
+
+/** A percent in 0 to 100. */
+function percentOf(w: LimitWindow): number {
+  const p = typeof w.percent === 'number' && Number.isFinite(w.percent) ? w.percent : 0
+  return Math.max(0, Math.min(100, Math.round(p)))
+}
+
+/** An open account's lines in their three parts: the models it does not offer, the limits (each window; none drawn when it has none, design round 2, K4), the credits. */
+type OpenParts = { ineligible: string[]; windows: string[]; credits: string[] }
+
+/** The lines an open account draws: models it does not offer, windows, credits. */
+export function openLines(a: AccountView): string[] {
+  const p = openParts(a)
+  return [...p.ineligible, ...p.windows, ...p.credits]
+}
+
+/** `openLines`, its three parts apart (one group holds the windows and the credits). */
+function openParts(a: AccountView): OpenParts {
+  const lines: string[] = []
+  for (const m of a.ineligible) {
+    const t = hhmm(msOf(m.untilMs))
+    const model = capClusters(stripUnsafe(m.model), 80)
+    lines.push(t === undefined ? `does not offer ${model}` : `does not offer ${model} until ${t}`)
+  }
+  const windows: string[] = []
+  for (const w of a.windows) {
+    const kind = capClusters(stripUnsafe(w.kind), 40)
+    const asOf = hhmm(msOf(w.seenAtMs))
+    const tail = asOf === undefined ? '' : `, as of ${asOf}`
+    if (w.expired) {
+      windows.push(`${kind}: reset${tail}`)
+      continue
+    }
+    const resets = hhmm(msOf(w.resetsAtMs))
+    windows.push(`${kind}: ${percentOf(w)}% used${resets === undefined ? '' : `, resets at ${resets}`}${tail}`)
+  }
+  const credits: string[] = []
+  if (a.vendor === 'codex') {
+    if (a.credits === undefined || a.credits === null) credits.push('Credits: not known')
+    else if (a.credits.on) credits.push(`Credits: on. ${CREDITS_NOTE}`)
+    else credits.push('Credits: off')
+  }
+  return { ineligible: lines, windows, credits }
+}
+
+/** The address of an account's open button: its vendor and position, never its key. */
+export function openKey(a: Pick<AccountView, 'vendor' | 'position'>): string {
+  return `open-${a.vendor}-${a.position}`
+}
+
+/**
+ * What an open account and an open Remove confirm hold (D3 fix C): the account's vendor and key, so
+ * each follows its account through a re-read that reorders the list. It is held in the pane's
+ * memory only: never drawn, and never a component's key, which stays `openKey` or `pressKey`
+ * (decision 0009, "Names and keys").
+ */
+export function accountId(a: Pick<AccountView, 'vendor' | 'label'>): string {
+  return `${a.vendor}:${a.label}`
+}
+
+/** The words that answer Remove on an account that is on: nothing is sent. */
+export const TURN_OFF_FIRST = 'Turn it off first.'
+
+/** The warning of a Remove that takes the last extra Claude account while a Codex entry stays (owner item 288 (1)). */
+export const LAST_CLAUDE = "This is your last extra Claude account. After this, Claude subagents run on your main session's account."
+
+/** The presses of an open account: the one list (S8). */
+export const PRESSES = ['up', 'down', 'switch', 'remove', 'confirm', 'cancel', 'clear'] as const
+export type PressKind = (typeof PRESSES)[number]
+
+/** The button key of a press on account `a`: its vendor and position, never its key. */
+export function pressKey(kind: PressKind, a: Pick<AccountView, 'vendor' | 'position'>): string {
+  return `${kind}-${a.vendor}-${a.position}`
+}
+
+/** One write a press sends: the route's call and its body's values, keys read from the view. */
+export type AccountWrite =
+  | { call: 'order'; vendor: string; labels: string[] }
+  | { call: 'switch'; label: string; enabled: boolean }
+  | { call: 'remove'; label: string }
+  | { call: 'clear'; label: string }
+
+/** What a press does: one write, a note (nothing sent), or the Remove confirm opened or closed. */
+export type PressOutcome = { write: AccountWrite } | { note: string } | { confirm: string | undefined }
+
+/** One vendor's accounts in the person's order. */
+function vendorList(view: AccountsView, vendor: string): AccountView[] {
+  return view.accounts.filter((a) => a.vendor === vendor).sort((x, y) => x.position - y.position)
+}
+
+/** Whether Remove of `a` takes the last extra Claude account while a Codex entry stays. */
+export function isLastClaude(view: AccountsView, a: AccountView): boolean {
+  if (a.vendor !== 'claude') return false
+  const others = view.accounts.some((x) => x.vendor === 'claude' && x.label !== a.label)
+  return !others && view.accounts.some((x) => x.vendor === 'codex')
+}
+
+/** Compare the words the surface draws, including any suffix already needed by a twin.
+ * A tagged entry ends in its unique vendor and position. The original account key still selects the write.
+ */
+function distinctName(view: AccountsView, target: AccountView, terminal: boolean, context: 'open' | 'remove'): string {
+  const remove = context === 'remove'
+  const entries = view.accounts.map((account) => {
+    const whole = shownName(account, true)
+    let text = whole
+    let details = ''
+    if (remove) text = wholeName(account)
+    else if (!terminal) text += planOf(account, whole, false)
+    else {
+      text = headOf(account, whole)
+      details = detailsOf(account) ?? ''
+    }
+    return { account, whole, text, details }
+  })
+  type Entry = (typeof entries)[number]
+  const tagged = new Set<Entry>()
+  const wholeNames = new Map<string, Entry>()
+  const visible = new Map<string, Entry>()
+  // Wrapping can fold spaces. Keep the original spelling and spacing for display.
+  // A blank counts as one space for each cell the pane's width table gives it (U+3000 draws two).
+  const visibleCells = (line: string) => line.normalize('NFC').replace(/\p{Zs}/gu, (ch) => ' '.repeat(cellWidth(ch)))
+    .replace(/[^\x00-\x7f]/gu, (ch) => cellWidth(ch) === 0 ? '' : ch)
+  const canonical = (s: string) => visibleCells(s).replace(/\s+/g, ' ').trim()
+  const key = (text: string, details: string) => {
+    const heading = remove ? removeQuestion(text) : text
+    if (!terminal) return canonical(heading)
+    // accountHead hangs the heading at the margin. Its details and the question start two cells in.
+    const inset = LINE_MAX - 2
+    const lines = wrapWords(heading, remove ? inset : LINE_MAX, inset)
+    const normalized = (words: string[]) => words.map((line) => visibleCells(line).trimEnd())
+    return JSON.stringify([normalized(lines), normalized(wrapWords(details, inset))])
+  }
+  const record = (index: Map<string, Entry>, words: string, entry: Entry) => {
+    const earlier = index.get(words)
+    if (earlier) {
+      tagged.add(earlier)
+      tagged.add(entry)
+    }
+    index.set(words, entry)
+  }
+  for (const entry of entries) {
+    record(wholeNames, canonical(entry.whole), entry)
+    record(visible, key(entry.text, entry.details), entry)
+  }
+  const labelled = ({ text, account }: Entry) => joinFields([text, `${vendorWord(account.vendor)} ${account.position}`])
+  // A literal name may already end in another entry's suffix. Set iteration visits
+  // newly added entries too, so a chain of such names is resolved in one traversal.
+  for (const entry of tagged) {
+    const collision = visible.get(key(labelled(entry), entry.details))
+    if (collision) tagged.add(collision)
+  }
+  const entry = entries.find(({ account }) => accountId(account) === accountId(target))!
+  return tagged.has(entry) ? labelled(entry) : entry.text
+}
+
+function removeQuestion(name: string): string {
+  return `Remove ${name}?`
+}
+
+/** The words of the Remove confirm for `a`: its whole name (fix round 1, V2), and its vendor and position when another entry has the same (A2). */
+export function confirmWords(view: AccountsView, a: AccountView, terminal = true): string[] {
+  const words = [removeQuestion(distinctName(view, a, terminal, 'remove'))]
+  if (isLastClaude(view, a)) words.push(LAST_CLAUDE)
+  return words
+}
+
+/** What the press `kind` on account `a` does (see the header). */
+export function pressOf(view: AccountsView, a: AccountView, kind: PressKind): PressOutcome {
+  const list = vendorList(view, a.vendor)
+  const at = list.findIndex((x) => x.label === a.label)
+  const moved = (to: number): PressOutcome => {
+    const labels = list.map((x) => x.label)
+    labels.splice(at, 1)
+    labels.splice(to, 0, a.label)
+    return { write: { call: 'order', vendor: a.vendor, labels } }
+  }
+  switch (kind) {
+    case 'up':
+      return at > 0 ? moved(at - 1) : { note: '' }
+    case 'down':
+      return at >= 0 && at < list.length - 1 ? moved(at + 1) : { note: '' }
+    case 'switch':
+      return { write: { call: 'switch', label: a.label, enabled: !a.enabled } }
+    case 'remove':
+      if (a.system) return { note: '' }
+      return a.enabled ? { note: TURN_OFF_FIRST } : { confirm: accountId(a) }
+    case 'confirm':
+      return a.system || a.enabled ? { note: TURN_OFF_FIRST } : { write: { call: 'remove', label: a.label } }
+    case 'cancel':
+      return { confirm: undefined }
+    case 'clear':
+      return a.state === 'refused' ? { write: { call: 'clear', label: a.label } } : { note: '' }
+  }
+}
+
+/** What the Accounts section draws beside the view: the open Remove confirm, the last note, the press handler. */
+export type AccountControls = {
+  confirm?: string
+  note?: string
+  press: (a: AccountView, kind: PressKind) => void | Promise<void>
+}
+
+/** The plan in brackets, " (<Plan>)", or nothing: none known, or the name already ends with it. */
+export function planOf(a: Pick<AccountView, 'plan'>, name: string, terminal = true): string {
+  if (typeof a.plan !== 'string' || a.plan === '') return ''
+  const plan = capped(stripUnsafe(a.plan), 20, terminal)
+  const [n, w] = [name.toLowerCase(), plan.toLowerCase()]
+  const ends = n === w || n.endsWith(` ${w}`) || n.endsWith(`(${w})`)
+  return plan === '' || ends ? '' : ` (${plan})`
+}
+
+/**
+ * An open account's second line on the terminal (design round 2, K3): its organisation and its plan,
+ * joined by " · ", what there is; undefined when neither is known. Cleaned as a name is.
+ */
+export function detailsOf(a: Pick<AccountView, 'organization' | 'plan'>): string | undefined {
+  const fields = detailFields(a)
+  return fields.length === 0 ? undefined : joinFields(fields)
+}
+
+/** `detailsOf`'s fields, in order: the organisation and the plan, what there is. */
+function detailFields(a: Pick<AccountView, 'organization' | 'plan'>): string[] {
+  const clean = (x: unknown, max: number) => (typeof x === 'string' ? capClusters(cleaned(x), max) : '')
+  return [clean(a.organization, MAX_NAME), clean(a.plan, 20)].filter((f) => f !== '')
+}
+
+/**
+ * An open account's bold heading on the terminal (fix round 2, K5): its address alone, when its
+ * whole name `whole` is exactly the address and the fields the grey line draws (`detailFields`,
+ * each after " · "). Else `whole`, as before: an entry with no address, the system entry, and a name
+ * that holds a part the grey line does not draw (an organisation or a plan longer than its cap there,
+ * a field that cleans otherwise alone, an older broker's name), which K5 gives no place.
+ */
+function headOf(a: AccountView, whole: string): string {
+  const address = typeof a.email === 'string' ? cleaned(a.email) : ''
+  if (a.system || address === '' || !whole.startsWith(address)) return whole
+  let rest = whole.slice(address.length)
+  for (const f of detailFields(a)) {
+    const part = `${FIELD_SEP}${f}`
+    if (rest.startsWith(part) && (rest.length === part.length || rest.startsWith(FIELD_SEP, part.length))) rest = rest.slice(part.length)
+  }
+  return rest === '' ? address : whole
+}
+
+/** The key of the way back of an open account: "Back" last on the terminal, "← Accounts" first on Desktop (`st.backTo`, which writes the arrow). */
+export const BACK_KEY = 'account-back'
+
+/**
+ * The action rows of an open account, in the order of the UI round's part 2, point 4: ONE group of
+ * actions (`st.actions`: a row of pills on Desktop), then the confirm's sentences and its two
+ * presses (`st.confirm`: "Cancel" before "Remove" on Desktop), in a group of their own. The way
+ * back is `openAccount`'s (`st.backTo`).
+ */
+function actionRows(st: PaneStyle, view: AccountsView, a: AccountView, c: AccountControls | undefined, back: () => void) {
+  const list = vendorList(view, a.vendor)
+  const at = list.findIndex((x) => x.label === a.label)
+  const acts = []
+  const again = againAction(st, a, back)
+  if (again !== undefined) acts.push(again)
+  const out = []
+  let remove
+  let removeAt = 0
+  if (c !== undefined) {
+    if (at > 0) acts.push(st.action(pressKey('up', a), 'Move up', () => c.press(a, 'up')))
+    if (at < list.length - 1) acts.push(st.action(pressKey('down', a), 'Move down', () => c.press(a, 'down')))
+    acts.push(st.action(pressKey('switch', a), a.enabled ? 'Turn off' : 'Turn on', () => c.press(a, 'switch')))
+    removeAt = acts.length
+    if (!a.system) remove = st.action(pressKey('remove', a), 'Remove…', () => c.press(a, 'remove'))
+    if (a.state === 'refused') acts.push(st.action(pressKey('clear', a), 'Clear', () => c.press(a, 'clear')))
+    if (!a.system && c.confirm === accountId(a)) {
+      for (const [i, w] of confirmWords(view, a, st.isTerminal).entries()) out.push(st.wrap(`confirm-words-${i}`, w, 'plain'))
+      const yes = st.action(pressKey('confirm', a), 'Remove', () => c.press(a, 'confirm'))
+      const cancel = st.action(pressKey('cancel', a), 'Cancel', () => c.press(a, 'cancel'))
+      out.push(st.actions('account-confirm', st.confirm(yes, cancel)))
+    }
+  }
+  return st.accountActions(acts, remove, removeAt, out)
+}
+
+/**
+ * One open account, in place of both lists: its way back (`st.backTo`), its name, its state in full,
+ * its open lines (one group, `open-head`), its actions. The windows and the credits are one group
+ * (`open-card`); with neither there is no group.
+ */
+function openAccount(st: PaneStyle, view: AccountsView, a: AccountView, c: AccountControls | undefined, back: () => void, noted: ReturnType<PaneStyle['wrap']> | undefined) {
+  const heading = distinctName(view, a, st.isTerminal, 'open')
+  const short = shortState(a, view.accounts)
+  const p = openParts(a)
+  const line = (l: string, i: number) => st.wrap(`open-line-${i}`, l, 'grey')
+  const card = [...p.windows.map((l, i) => st.windowLine(`open-line-${p.ineligible.length + i}`, l)), ...p.credits.map((l, i) => line(l, p.ineligible.length + p.windows.length + i))]
+  const actions = actionRows(st, view, a, c, back)
+  // The facts, then the note and the actions in `st.accountBody`'s order: on the terminal the note
+  // with the facts, then a blank line and the actions (design round 2, K2; fix round 1, V4).
+  return st.openView(
+    BACK_KEY,
+    'Accounts',
+    back,
+    st.accountBody(
+      [st.group('open-head', [...st.accountHead(heading, heading, detailsOf(a)), st.state('open-state', short.mark, stateWords(a, view.accounts)), ...p.ineligible.map(line)]), ...(card.length === 0 ? [] : [st.group('open-card', card)])],
+      noted,
+      actions,
+    ),
+  )
+}
+
+/** "N of M ready" over one vendor's list: the accounts on and ready or in use. */
+function readyOf(list: readonly AccountView[]): string {
+  return `${list.filter((a) => a.enabled && (a.state === 'ready' || a.state === 'inUse')).length} of ${list.length} ready`
+}
+
+/**
+ * One vendor's list: one group (`st.group`), the heading and its lines, an
+ * account each (`st.account`: two lines on the terminal, its row, the press, and its state; one
+ * two lines on Desktop, the name over its caption at the left and the state at the right; part B2) or "No account.".
+ */
+function vendorRows(st: PaneStyle, view: AccountsView, vendor: 'claude' | 'codex', toggle: (key: string) => void, back: () => void) {
+  const list = vendorList(view, vendor)
+  // The group's widest number (design round 2, A1).
+  const width = Math.max(1, ...list.map((a) => String(a.position).length))
+  const lines =
+    list.length === 0
+      ? [st.row(`none-${vendor}`, [{ text: 'No account.', tone: 'grey' }])]
+      : list.flatMap((a) => {
+          const name = shownName(a, false, st.isTerminal)
+          const plan = planOf(a, name, st.isTerminal)
+          const short = shortState(a, view.accounts)
+          // Desktop's two lines (part B2): the name alone on the Button; the system entry's address and the plan, as the one line drew them, under it.
+          const title = nameOf(a, MAX_NAME, st.isTerminal)
+          const caption = `${systemAddress(a, false, st.isTerminal) ?? ''}${plan}`.trimStart()
+          return st.accountRow({ key: openKey(a), stateKey: `state-${a.vendor}-${a.position}`, lead: `${a.position}.`, name: `${name}${plan}`, bare: name, title, caption, number: a.position, numberWidth: width, isOn: a.enabled, mark: short.mark, words: short.words, onPress: () => toggle(accountId(a)) })
+        })
+  const out = [st.group(`vendor-${vendor}`, lines, st.heading(vendorWord(vendor), readyOf(list)))]
+  // "+ Add account…" under the list, also an empty one (point 5), outside its group.
+  const add = addAction(st, vendor, back)
+  if (add !== undefined) out.push(add)
+  return out
+}
+
+/** The words the section draws for no accounts read yet. */
+export const NOT_READ = 'Accounts: not read yet.'
+
+/** The line of an accounts read that has no view: none yet, or the read's failure line. */
+function readLine(read: PaneRead<AccountsView> | undefined): string {
+  return read === undefined ? NOT_READ : read.ok ? '' : read.line
+}
+
+/**
+ * The Accounts section, from the accounts read's result `read` (fix round B, fix 1). `open` holds
+ * the open account's `accountId` (one at a time); `toggle` opens one; `back` closes it; `controls`
+ * carries the presses (Task P4). An open account that the view lists is drawn in place of both
+ * lists, with its own note and no sign-in result (fix round 2, fix 1). While a sign-in waits, its
+ * sentence and `Cancel` alone, whatever the read (lane fix round 2, Q4): a failed read is kept, and
+ * drawn once the wait ends. With no view (none read yet, or a failed read), its line, then the
+ * sign-in slot: the reason or the identity after a sign-in ends.
+ */
+export function accountsSection(st: PaneStyle, read: PaneRead<AccountsView> | undefined, open: ReadonlySet<string>, toggle: (key: string) => void, back: () => void, controls?: AccountControls) {
+  // On the terminal every view of the section ends in a blank line and the hint (design round 2, O3).
+  // While a sign-in waits, its sentence and Cancel are drawn in place of the lists (point 6), and in
+  // place of a failed read's line (Q4).
+  if (isSigninWaiting()) return st.column([...signinSlot(st), ...st.hint()])
+  if (read === undefined || !read.ok) return st.column([st.wrap('accounts-read', readLine(read), 'plain'), identitySlot(st), ...signinSlot(st), ...st.hint()])
+  const view = read.body
+  const shown = view.accounts.find((a) => open.has(accountId(a)))
+  const vendors = ['claude', 'codex'] as const
+  const note = controls?.note
+  const noted = note === undefined || note === '' ? undefined : st.wrap('account-note', note, 'plain')
+  // An open account holds its own note only: a sign-in's end is drawn under the lists, never under
+  // an account (fix round 2, fix 1). A waiting sign-in returned above, in place of everything.
+  if (shown !== undefined) return st.column(openAccount(st, view, shown, controls, back, noted))
+  // The end of a sign-in: ONE line under the lists, P9's "Signed in as …" or the reason (point 6),
+  // after a blank line on the terminal (a group of its own; design round 2).
+  const result = [noted, identitySlot(st), ...signinSlot(st)].filter((x) => x !== undefined)
+  // A blank line between the Claude group and the ChatGPT group (design round 2, A2).
+  const [claude, codex] = vendors.map((v) => vendorRows(st, view, v, toggle, back))
+  return st.column([...claude!, st.blank('vendor-gap'), ...codex!, ...(result.length === 0 ? [] : [st.blank('result-gap'), ...result]), ...st.hint()])
+}

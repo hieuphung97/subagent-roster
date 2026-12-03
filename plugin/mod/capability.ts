@@ -1,0 +1,568 @@
+// Capability state per process (decision 0003 §3; plan M2c Task 2). Each capability of the
+// registry (`registry.ts`) reads, for this process:
+// - `measured`: the running Claude Code version is one every deciding dependency was measured on;
+// - `checked`: its run-time check passed in this process (only from `assumed` or `unverified`);
+// - `assumed`: neither, on a release version at or above the floor (decision 0007 §1);
+// - `unverified`: neither, on a version below the floor or one that does not read;
+// - `failed`: its check, or an in-use canary, disagreed, or the registry records its reading failed
+//   on this version. A failure wins over every other state.
+//
+// What each class does:
+// - safety: acts when `measured` or `checked`, and also when `assumed`, except the approval relay
+//   and the auto-session card, which never act on a version they were not measured on; otherwise
+//   it takes its fail-closed outcome, visibly (`canAct` is false, and the caller says why);
+// - cost: runs unless `failed`, labelled "not yet tested on this version" while `assumed` or
+//   `unverified`;
+// - render: always runs.
+//
+// `assumed` reads as `unverified` does everywhere it is shown in words: the status line, the
+// degraded line, the change toast and the why; the matrix and the pane name the state itself.
+//
+// A run-time check of user data (the settings shape, re-run at every spawn and resume) moves the
+// state with each read: a read that fails it makes the capability `failed`, and a later read that
+// passes makes it `checked` (or `measured`) again. An in-use canary of a core answer (the
+// `$.tool.check` answer's shape, for the mirror and the WebFetch probe; the tool list's entries; the
+// no-verdict text; the hand-back reminder; the status after an abort; `turn.complete`'s reason) is
+// sticky: the capability stays `failed` for the rest of the process.
+//
+// With core swap off no capability is used, so the status line is the gate's words alone; a safety
+// capability the approval relay's deny always precedes (`reachedThrough`) is never called checked
+// while the relay cannot act (M2c Task 2 remediation, M3).
+//
+// Every change writes a `{t: 'capability'}` event-log line, redraws the status line and raises one
+// toast, except a change to `checked` (claude-pool step 4, T5c). The toast (`fullStatusLine`) names every capability that is not `measured` or
+// `checked` after the gate's own words; the status line (`needsLine`; design round 2, P1) names only
+// what needs the person, and draws nothing while all is well; a degraded agent gets a transcript line.
+//
+// The running version is the one `session.start` read (`link.ts`), so the state needs no
+// initialisation and a unit test's `setCoreSwap(true, version)` sets it.
+
+import type { EngineInterface } from 'claude-code'
+
+import { eventLog, type RosterAgent } from './agent'
+import { probeStatusWords } from './approvestep'
+import { writeLine } from './eventlog'
+import { compareVersions, describeVerdict, evaluate, isEnabled, parseVersion, statusLine, TESTED } from './gate'
+import { brokerDownLine, currentEngineVersion } from './link'
+import { sessionBlock } from './pair'
+import type { RosterGate } from '../types/index.d.ts'
+import { CAPABILITIES, capabilityOf, CODEX_DEPENDENCIES, codexCapabilityOf, DEPENDENCIES, failureOn, measuredOn, passSignalVersions, type Capability, type CapabilityId, type CheckId } from './registry'
+import { applyReport, CODEX_TOAST_MS, codexChangeLine, codexRowStates, codexStateOf, codexStatusWords, codexView } from './codex'
+
+/** The prefix the mod's own toast texts open with. */
+const TOAST_PREFIX = 'Subagent Roster: '
+
+/**
+ * Track D, Task K6 (decision 0010, design 5.7): a toast's text, without its leading
+ * `Subagent Roster: ` when `surfaces` is exactly `['desktop']` (Desktop puts the plugin's name
+ * before each toast), else `text` as it is. Only toasts go through it: the status line, the
+ * transcript and the event log keep the prefix.
+ */
+export function toastText(text: string, surfaces: readonly string[] | undefined): string {
+  const isDesktopOnly = surfaces !== undefined && surfaces.length === 1 && surfaces[0] === 'desktop'
+  return isDesktopOnly && text.startsWith(TOAST_PREFIX) ? text.slice(TOAST_PREFIX.length) : text
+}
+
+/** Track D, Task K6: the attached surfaces a toast site reads; undefined when the read throws or answers no list of strings. Never throws. */
+export async function toastSurfaces($: Pick<EngineInterface, 'session'>): Promise<readonly string[] | undefined> {
+  try {
+    const read: unknown = await $.session.surfaces()
+    return Array.isArray(read) && read.every((s) => typeof s === 'string') ? (read as string[]) : undefined
+  } catch {
+    return undefined
+  }
+}
+
+export type CapabilityState = 'measured' | 'checked' | 'assumed' | 'unverified' | 'failed'
+
+/** Whether a state is neither measured, checked nor failed: `assumed` or `unverified`, which read alike in words. */
+function isUntested(s: CapabilityState): boolean {
+  return s === 'assumed' || s === 'unverified'
+}
+
+/** A check's result kept for the process: `checked`, or `failed` (sticky for an in-use canary). */
+type Override = { state: 'checked' | 'failed'; why: string; isSticky: boolean; check: CheckId }
+const overrides = new Map<CapabilityId, Override>()
+/** Each check's latest result for each capability it ran for (`capability:check`), for `/roster doctor`. */
+const results = new Map<string, { state: 'checked' | 'failed'; why: string }>()
+
+/** One state change, as the toast and the event log receive it. */
+export type CapabilityChange = { id: CapabilityId; label: string; from: CapabilityState; to: CapabilityState; why: string; version: string }
+
+/** How long a capability change's toast stays, in milliseconds (the gate's toast's). */
+export const CHANGE_TOAST_MS = 10_000
+
+/** Unit tests only: forgets every check result of this module instance. */
+export function resetCapabilitiesForTests(): void {
+  overrides.clear()
+  results.clear()
+}
+
+/** The version the state is read for: `session.start`'s, or the one given. */
+function versionNow(version?: string): string {
+  return version ?? currentEngineVersion()
+}
+
+/**
+ * A capability's state on the running version (or the one given), in this order: a failure in
+ * this process, a failure the registry records on this version, measured, checked, then `assumed`
+ * on a release version at or above the floor (read by `parseVersion`, so a development build or
+ * any other spelling stays `unverified`).
+ */
+export function stateOf(id: CapabilityId, version?: string): CapabilityState {
+  const o = overrides.get(id)
+  if (o?.state === 'failed') return 'failed'
+  const v = versionNow(version)
+  // A reading measured to fail on this version (the registry's `failedOn`; the Task 5 remediation).
+  if (failureOn(id, v) !== undefined) return 'failed'
+  if (measuredOn(id).includes(v)) return 'measured'
+  if (o?.state === 'checked') return 'checked'
+  const parsed = parseVersion(v)
+  const floor = parseVersion(TESTED.coreSwap.min)
+  if (parsed !== null && floor !== null && compareVersions(parsed, floor) >= 0) return 'assumed'
+  return 'unverified'
+}
+
+/** Why the state is what it is: the check's or canary's words, or the version's. */
+export function whyOf(id: CapabilityId, version?: string): string {
+  const s = stateOf(id, version)
+  const o = overrides.get(id)
+  if ((s === 'failed' || s === 'checked') && o !== undefined) return o.why
+  const v = versionNow(version)
+  const f = failureOn(id, v)
+  if (s === 'failed' && f !== undefined) return `its reading failed on Claude Code ${v} (${f.id}): ${f.reading}`
+  const on = measuredOn(id)
+  const shown = v === '' ? 'an unreadable Claude Code version' : `Claude Code ${v}`
+  if (s === 'measured') return `measured on ${shown}`
+  return on.length === 0 ? 'measured on no version yet' : `measured on ${inWords(on)}, not on ${shown}`
+}
+
+/** The safety capabilities that never act under `assumed`: they act only where measured (or checked). */
+const NOT_ON_ASSUMED: readonly CapabilityId[] = ['approvalRelay', 'autoCard']
+
+/**
+ * Whether the capability acts: safety when `measured` or `checked`, and under `assumed` unless it
+ * is the approval relay or the auto-session card (decided here, after `stateOf`); cost unless
+ * `failed`; render always.
+ */
+export function canAct(id: CapabilityId, version?: string): boolean {
+  const s = stateOf(id, version)
+  switch (capabilityOf(id).class) {
+    case 'safety':
+      if (s === 'measured' || s === 'checked') return true
+      return s === 'assumed' && !NOT_ON_ASSUMED.includes(id)
+    case 'cost':
+      return s !== 'failed'
+    case 'render':
+      return true
+  }
+}
+
+async function announce($: EngineInterface, id: CapabilityId, from: CapabilityState, why: string, a?: RosterAgent): Promise<void> {
+  const to = stateOf(id)
+  if (to === from) return
+  const change: CapabilityChange = { id, label: capabilityOf(id).label, from, to, why, version: currentEngineVersion() }
+  await writeLine($, eventLog, { t: 'capability', ...change })
+  if (a !== undefined) a.transcript.lines.push(changeLine(change))
+  try {
+    $.ui.status(needsLine(evaluate(currentEngineVersion())))
+    // Claude-pool step 4, T5c: a check that passed raises no toast; every other change does.
+    // Track D, Task K6, site S3: the toast alone drops the prefix on Desktop alone.
+    if (to !== 'checked') $.ui.toast(toastText(changeLine(change), await toastSurfaces($)), { timeoutMs: CHANGE_TOAST_MS })
+  } catch {
+    // Announcing never fails the hook that found the change.
+  }
+}
+
+/**
+ * The status line: the gate's words, then every capability that is not `measured` or `checked`
+ * (decision 0003 §3), then the approve step probe's words while it is on. Before the gate is read,
+ * or with core swap off, the gate's words alone.
+ */
+export function fullStatusLine(g: RosterGate | null): string {
+  const line = statusLine(g)
+  // With core swap off no Roster agent runs, so no capability is named as running or checked: the
+  // gate's words say it all (remediation M3).
+  if (g === null || !isEnabled(g, 'coreSwap')) return line
+  const segment = capabilitySegment(g.version)
+  // The approve step probe, a measurement option that denies every relayed approval while on, is
+  // named whenever it is on (the Task 2g review's M4). "Codex X not yet tested" sits beside the
+  // gate's words (M2c Task 3; decision 0003 §3).
+  const parts = [line, codexStatusWords(), segment, parityWords, probeStatusWords()].filter((x): x is string => x !== undefined)
+  return parts.join('; ')
+}
+
+/**
+ * The status line (design round 2, P1; both surfaces): only what needs the person, or undefined,
+ * which draws NO line, while all is well. Each part in today's words, said once, and with no
+ * "Subagent Roster: " of ours: Claude Code names the plugin before the line itself. What needs the
+ * person: the gate turning core swap off (or not read yet); with core swap on, a capability that
+ * failed in this process, and a Codex whose version does not read or whose class failed (its
+ * whole words); the approve step probe while it is on (`plugin.json` promises the status line says
+ * so); the broker's latest start or check that failed (`link.ts`); and a session blocked until a
+ * restart (`pair.ts`). What does not: core swap on, the tested range, a newer build, a capability
+ * not measured or not yet tested on this version, a Codex not yet tested, the parity words. Those
+ * stay in Overview, Details (and the parity reason on each card). The toasts keep `fullStatusLine`.
+ * `notice`, a one-shot line `pair.ts` says once per session (the update notice, a block's line), is
+ * drawn after the active needs at the point it is said (UI round 2, fix round 1, V7): so a need, the
+ * probe's warning above all, never leaves the line for it; a block already drawn is said once.
+ */
+export function needsLine(g: RosterGate | null, notice?: string): string | undefined {
+  const parts: (string | undefined)[] = g === null ? ['version not read yet; every capability is off'] : g.verdicts.filter((v) => !v.isEnabled).map((v) => describeVerdict(g, v))
+  if (g !== null && isEnabled(g, 'coreSwap')) {
+    parts.push(failedSegment(g.version))
+    const codex = codexView()
+    const isCodexNeed = codex !== undefined && ((codex.version === undefined && codex.answered) || codexRowStates().includes('failed'))
+    if (isCodexNeed) parts.push(codexStatusWords())
+  }
+  parts.push(probeStatusWords(), brokerDownLine(), sessionBlock(), notice)
+  const shown = [...new Set(parts.filter((x): x is string => x !== undefined))]
+  return shown.length === 0 ? undefined : shown.join('; ')
+}
+
+/** Draws the status line now (`needsLine`; no line while all is well), with `notice` when one is said now. Never throws. */
+export function redrawStatus($: Pick<EngineInterface, 'ui'>, notice?: string): void {
+  try {
+    $.ui.status(needsLine(evaluate(currentEngineVersion()), notice))
+  } catch {
+    // No status line on this surface.
+  }
+}
+
+/**
+ * The parity state the status line names (M2c Task 7e, B3; owner decision 41): set while the latest
+ * Roster turn asks before each Codex command, so the person sees why a card comes for a command
+ * that runs in the sandbox; absent otherwise (Codex runs its sandboxed commands unasked, as Claude
+ * Code does with auto-allow on).
+ */
+let parityWords: string | undefined
+
+/** Notes the latest turn's parity state; redraws the status line when its words change. Never throws. */
+export function noteParity($: EngineInterface, ask: { ask: boolean; why: string; sandboxOff?: boolean } | undefined): void {
+  const words =
+    ask?.ask !== true
+      ? undefined
+      : ask.sandboxOff === true
+        ? `Codex commands ask before each, as Claude Code would ask before a Bash command with its sandbox off; allowed, they still run in Codex's sandbox (${ask.why})`
+        : `Codex commands ask before each, as Claude Code would ask before a sandboxed command (${ask.why})`
+  if (words === parityWords) return
+  parityWords = words
+  try {
+    $.ui.status(needsLine(evaluate(currentEngineVersion())))
+  } catch {
+    // Redrawing never fails the spawn that read the settings.
+  }
+}
+
+/** The parity words the latest Roster turn noted (`noteParity`), or undefined while it asks nothing; Overview's Details draws them (design 2, P1). */
+export function parityNow(): string | undefined {
+  return parityWords
+}
+
+/** Unit tests only: forget the parity words. */
+export function resetParityForTests(): void {
+  parityWords = undefined
+}
+
+/**
+ * Notes a broker report of its Codex (`/health`'s `codex`, or a `codex/state` event; M2c Task 3). A
+ * change of the version or of a Codex class writes a `{t: 'codexState'}` line, redraws the status
+ * line, raises one toast and tells the agent whose events brought it (none of that for a measured
+ * version first seen). Never throws.
+ */
+export async function noteCodexReport($: EngineInterface, raw: unknown, a?: RosterAgent): Promise<void> {
+  const change = applyReport(raw)
+  if (change === undefined) return
+  const v = change.view
+  try {
+    await writeLine($, eventLog, { t: 'codexState', version: v.version, userAgent: v.userAgent ?? null, measured: v.measured, answered: v.answered, subset: v.subset, canary: v.canary, relay: v.relay, cost: v.cost })
+    $.ui.status(needsLine(evaluate(currentEngineVersion())))
+    if (change.isTold) {
+      const line = codexChangeLine(v)
+      // Track D, Task K6, site S4: the toast alone drops the prefix on Desktop alone; the transcript keeps it.
+      $.ui.toast(toastText(line, await toastSurfaces($)), { timeoutMs: CODEX_TOAST_MS })
+      if (a !== undefined) a.transcript.lines.push(line)
+    }
+  } catch {
+    // Announcing never fails the hook that read the report.
+  }
+}
+
+/** Notes the newest `codex/state` an agent's events carried (`transcript.ts` keeps it), then forgets it. */
+export async function noteCodexOf($: EngineInterface, a: RosterAgent): Promise<void> {
+  const raw = a.transcript.codex
+  if (raw === undefined) return
+  a.transcript.codex = undefined
+  await noteCodexReport($, raw, a)
+}
+
+/**
+ * Whether an `assumed` or `unverified` safety capability can be `checked` before a use: it has a
+ * run-time check that runs before it acts. The auto-session card's runs only where it acts
+ * (`checkOnlyWhereMeasured`), so elsewhere it takes its fail-closed outcome, as a pinned one does
+ * (M2c Task 2g).
+ */
+export function checksBeforeUse(c: Capability): boolean {
+  return c.check !== undefined && c.checkOnlyWhereMeasured !== true
+}
+
+/**
+ * Whether a capability is reached at all on this version: one the approval relay must pass first
+ * (`reachedThrough`) is not while the relay cannot act, since every relayed request is denied before
+ * it (remediation M3).
+ */
+export function isReached(id: CapabilityId, version?: string): boolean {
+  const through = capabilityOf(id).reachedThrough
+  return through === undefined || canAct(through, version)
+}
+
+/**
+ * A run-time check passed. A non-sticky failure (the settings shape) is cleared by it; a sticky one
+ * (an in-use canary) is not. Never throws.
+ */
+export async function markChecked($: EngineInterface, id: CapabilityId, check: CheckId, why: string, a?: RosterAgent): Promise<void> {
+  const from = stateOf(id)
+  results.set(`${id}:${check}`, { state: 'checked', why })
+  const o = overrides.get(id)
+  if (o?.state === 'failed' && o.isSticky) return
+  overrides.set(id, { state: 'checked', why, isSticky: false, check })
+  await announce($, id, from, why, a)
+}
+
+/**
+ * A run-time check or an in-use canary disagreed: the capability is `failed`, for the process when
+ * `isSticky` (a canary of a core answer), until the next passing read otherwise. Never throws.
+ */
+export async function markFailed($: EngineInterface, id: CapabilityId, check: CheckId, why: string, isSticky: boolean, a?: RosterAgent): Promise<void> {
+  const from = stateOf(id)
+  results.set(`${id}:${check}`, { state: 'failed', why })
+  const o = overrides.get(id)
+  if (o?.state === 'failed' && (o.isSticky || !isSticky)) {
+    // Already failed: a sticky failure keeps its first reason; a fresh read keeps the latest.
+    if (!o.isSticky) overrides.set(id, { ...o, why })
+    return
+  }
+  overrides.set(id, { state: 'failed', why, isSticky, check })
+  await announce($, id, from, why, a)
+}
+
+/** The toast and transcript line of one change. */
+export function changeLine(c: CapabilityChange): string {
+  const on = c.version === '' ? 'this Claude Code version' : `Claude Code ${c.version}`
+  const cap = capabilityOf(c.id)
+  switch (c.to) {
+    case 'failed':
+      return `Subagent Roster: the ${c.label} failed its check on ${on} (${c.why}), so ${cap.outcome}.`
+    case 'checked':
+      return `Subagent Roster: the ${c.label} passed its check on ${on} (${c.why}).`
+    case 'measured':
+      return `Subagent Roster: the ${c.label} is measured on ${on} again.`
+    case 'assumed':
+    case 'unverified':
+      return `Subagent Roster: the ${c.label} is not yet tested on ${on}.`
+  }
+}
+
+function inWords(v: readonly string[]): string {
+  return v.length <= 1 ? (v[0] ?? 'no version') : `${v.slice(0, -1).join(', ')} and ${v[v.length - 1]}`
+}
+
+/** Whether a capability is failed by the registry's measured failure on this version, not in this process. */
+function isVersionFailed(id: CapabilityId, version: string): boolean {
+  return overrides.get(id)?.state !== 'failed' && failureOn(id, version) !== undefined
+}
+
+function labels(ids: readonly CapabilityId[]): string {
+  return ids.map((id) => capabilityOf(id).label).join(', ')
+}
+
+/** The capabilities that failed in this process (not by a reading measured on this version), in words; undefined when none did. */
+function failedSegment(version?: string): string | undefined {
+  const v = versionNow(version)
+  const failed = CAPABILITIES.filter((c) => stateOf(c.id, v) === 'failed' && !isVersionFailed(c.id, v))
+  return failed.length === 0 ? undefined : `failed in this process: ${failed.map((c) => `${c.label} (${c.outcome})`).join('; ')}`
+}
+
+/**
+ * The capabilities that are not `measured` or `checked`, in words, for the status line; undefined
+ * when there are none. Failed ones with their outcome; safety ones not checked yet with what they
+ * do meanwhile; cost ones as not yet tested (they run); render ones as drawn untested.
+ */
+export function capabilitySegment(version?: string): string | undefined {
+  const v = versionNow(version)
+  // `assumed` is named as `unverified` is.
+  const by = (cls: string) => CAPABILITIES.filter((c) => c.class === cls && isUntested(stateOf(c.id, v))).map((c) => c.id)
+  const off = CAPABILITIES.filter((c) => isVersionFailed(c.id, v))
+  const parts: string[] = []
+  const failed = failedSegment(v)
+  if (failed !== undefined) parts.push(failed)
+  // A reading measured to fail on this version (the Task 5 remediation): off here, saying so.
+  if (off.length > 0) parts.push(`off on this version, its reading failed: ${labels(off.map((c) => c.id))}`)
+  parts.push(...safetyStanding(v))
+  const cost = by('cost')
+  if (cost.length > 0) parts.push(`running, not yet tested on this version: ${labels(cost)}`)
+  const render = by('render')
+  if (render.length > 0) parts.push(`drawn, not yet tested on this version: ${labels(render)}`)
+  return parts.length === 0 ? undefined : parts.join('; ')
+}
+
+/**
+ * The safety capabilities not measured on this version, in the status line's words: each one that
+ * fails closed with its outcome ("L not measured on this version: <outcome>"), then those checked
+ * before each use ("checked before each use: L, …"). Empty when there are none. The status line
+ * (`capabilitySegment`) and Overview's Details (design 2, P1) draw these same words.
+ */
+export function safetyStanding(version?: string): string[] {
+  const v = versionNow(version)
+  // A safety capability the relay's deny always precedes is not reached, so it is not "checked before each use" (M3).
+  const closed = CAPABILITIES.filter((c) => c.class === 'safety' && isUntested(stateOf(c.id, v)) && isReached(c.id, v)).map((c) => c.id)
+  const pinned = closed.filter((id) => !checksBeforeUse(capabilityOf(id)))
+  const checkedFirst = closed.filter((id) => checksBeforeUse(capabilityOf(id)))
+  const parts = pinned.map((id) => `${capabilityOf(id).label} not measured on this version: ${capabilityOf(id).outcome}`)
+  if (checkedFirst.length > 0) parts.push(`checked before each use: ${labels(checkedFirst)}`)
+  return parts
+}
+
+/**
+ * The line a degraded agent's transcript gets: every capability that fails closed, failed, or runs
+ * untested (render aside, which changes no agent), or undefined when none does.
+ */
+export function degradedLine(version?: string): string | undefined {
+  const v = versionNow(version)
+  const parts: string[] = []
+  // A capability off on this version by a measured failure (the Task 5 remediation) changes nothing an
+  // agent's turn does: the status line names it, and its own site says so where it acts (the abort's
+  // line for the hand-over).
+  const failed = CAPABILITIES.filter((c) => c.class !== 'render' && stateOf(c.id, v) === 'failed' && !isVersionFailed(c.id, v))
+  if (failed.length > 0) parts.push(`failed in this process: ${failed.map((c) => `${c.label}, so ${c.outcome}`).join('; ')}`)
+  const closed = CAPABILITIES.filter((c) => c.class === 'safety' && !checksBeforeUse(c) && isUntested(stateOf(c.id, v)) && isReached(c.id, v))
+  for (const c of closed) parts.push(`${c.label} not measured on this version, so ${c.outcome}`)
+  const cost = CAPABILITIES.filter((c) => c.class === 'cost' && isUntested(stateOf(c.id, v)))
+  if (cost.length > 0) parts.push(`running, not yet tested on this version: ${cost.map((c) => c.label).join(', ')}`)
+  // An unreadable version turns core swap off: no agent runs to be told.
+  if (parts.length === 0 || v === '') return undefined
+  return `Subagent Roster on Claude Code ${v}: ${parts.join('; ')}.`
+}
+
+/**
+ * Tells a degraded agent once per change, at a turn's first step, when the line differs from the
+ * last one it was told. Returns whether a line was added. Since step 4, T6, G-c (b) the line is drawn
+ * on the turn's next carrier row (`capsLine`, the account lines' way), never written into a text
+ * the agent emits: a stop's final, which takes the agent's last text, no longer carries it.
+ */
+export function tellDegraded(a: RosterAgent): boolean {
+  const line = degradedLine()
+  if (line === undefined || line === a.capsTold) return false
+  a.capsTold = line
+  a.capsLine = line
+  return true
+}
+
+/** One row of the matrix: a capability, its class, state and why. */
+/** `unreached`: why the capability is never used on this version (core swap off, or the relay denies first); undefined when it is. */
+export type MatrixRow = { id: CapabilityId; label: string; class: string; state: CapabilityState; acts: boolean; unreached?: string; why: string }
+
+/** The matrix the `/roster` pane draws; `isCoreSwapOn` false (the gate's verdict) marks every row unreached. */
+export function capabilityMatrix(version?: string, isCoreSwapOn = true): MatrixRow[] {
+  return CAPABILITIES.map((c) => {
+    const unreached = !isCoreSwapOn ? 'core swap is off' : !isReached(c.id, version) ? 'the approval relay denies first' : undefined
+    return {
+      id: c.id,
+      label: c.label,
+      class: c.class,
+      state: stateOf(c.id, version),
+      acts: canAct(c.id, version),
+      ...(unreached === undefined ? {} : { unreached }),
+      why: whyOf(c.id, version),
+    }
+  })
+}
+
+/** A matrix row in words. */
+export function matrixLine(r: MatrixRow): string {
+  const acts = r.unreached !== undefined ? `not used (${r.unreached})` : r.class === 'render' ? 'drawn' : r.acts ? 'on' : r.class === 'safety' ? 'fails closed' : 'off'
+  return `${r.label} (${r.class}): ${r.state}, ${acts}: ${r.why}`
+}
+
+/**
+ * `/roster doctor`: the registry checked against this process's Claude Code version, one line per
+ * dependency (measured here or not, its rows, its run-time check and what this process found), then
+ * the version lists: the gate's floor and the version Subagent Roster was built on, with the
+ * versions the core-swap dependencies were measured on, and the approval relay's pin (`pinned`, `PASS_SIGNAL_VERSIONS`, which the caller
+ * passes: relay.ts imports this module) against the pass sentence's.
+ */
+export function doctorLines(version?: string, pinned?: readonly string[]): string[] {
+  const v = versionNow(version)
+  const shown = v === '' ? 'an unreadable version' : v
+  const out = [`Subagent Roster doctor: Claude Code ${shown}, ${DEPENDENCIES.length} registered dependencies.`]
+  for (const d of DEPENDENCIES) {
+    const here = d.versions.includes(v) ? 'measured here' : d.versions.length === 0 ? 'measured on no version' : `not measured here (measured on ${inWords(d.versions)})`
+    const cap = d.capability === 'coreSwap' ? 'core swap' : `${capabilityOf(d.capability).label}: ${stateOf(d.capability, v)}`
+    const check = d.check === null ? 'no run-time check' : `check ${d.check}: ${checkResult(d)}`
+    const rows = d.rows.length === 0 ? 'no row' : `rows ${d.rows.join(', ')}`
+    const kind = d.decides !== false ? '' : d.gates !== undefined ? `, decides no capability; its versions decide ${d.gates.what}` : ', observed only'
+    out.push(`- ${d.id} [${cap}${kind}]: ${here}; ${rows}; ${check}.`)
+    if (d.gates !== undefined) out.push(`  on this version: ${d.versions.includes(v) ? d.gates.measured : d.gates.elsewhere}`)
+    if (d.recheck !== undefined) out.push(`  recheck on a new version: ${d.recheck}`)
+    for (const f of d.failedOn ?? []) out.push(`  failed on ${f.version}${f.version === v ? ' (this version)' : ''}: ${f.reading} (${f.basis})`)
+  }
+  out.push(PLUGIN_RESIDUAL)
+  out.push(...codexDoctorLines())
+  out.push(...agreementLines(pinned))
+  return out
+}
+
+/**
+ * Owner decision 37's residual, stated once in `/roster doctor` (decision 0003 §12; rows 202-204): a
+ * property of Claude Code's plugin surface, worded as a fact.
+ */
+export const PLUGIN_RESIDUAL =
+  "Other installed plugins: Claude Code offers each of Subagent Roster's broker calls, with this session's broker nonce, to every installed plugin's hooks, which can read it and rewrite or answer the call, and they can read the mod's `$.state` (rows 195, 202-204); as with native tools, installed plugins are inside your trust boundary."
+
+/**
+ * `/roster doctor`'s Codex part (M2c Task 3): the broker's Codex dependencies, each with the class it
+ * belongs to as the broker last reported it, and its check. The broker's own ledger is
+ * `roster-broker doctor`'s.
+ */
+export function codexDoctorLines(): string[] {
+  const v = codexView()
+  const shown = v?.version === undefined ? 'no Codex version reported yet' : `Codex ${v.version}${v.measured ? ' (measured)' : ' (not yet tested)'}`
+  const out = [`Codex: ${shown}; ${CODEX_DEPENDENCIES.length} registered dependencies, checked by the broker (roster-broker doctor prints its ledger).`]
+  for (const d of CODEX_DEPENDENCIES) {
+    const c = codexCapabilityOf(d.capability)
+    const s = codexStateOf(d.capability)
+    const here = v?.version === undefined ? 'no version yet' : d.versions.includes(v.version) ? 'measured here' : `not measured here (measured on ${inWords(d.versions)})`
+    const check = d.check === null ? 'no run-time check' : `check ${d.check}`
+    out.push(`- ${d.id} [${c.label}: ${s?.state ?? 'not reported'}${d.decides === false ? ', observed only' : ''}]: ${here}; rows ${d.rows.join(', ')}; ${check}.`)
+  }
+  return out
+}
+
+/** The version lists' agreement, as `/roster doctor` states it (`registry.test.ts` asserts the same). */
+export function agreementLines(pinned?: readonly string[]): string[] {
+  const swap = measuredOn('coreSwap')
+  const sorted = [...swap].sort((a, b) => compareSpelled(a, b))
+  const lines = [`Version lists: the gate admits Claude Code from the floor ${TESTED.coreSwap.min}; Subagent Roster was built on ${TESTED.coreSwap.max}; the core-swap dependencies were measured on ${inWords(sorted)}.`]
+  if (pinned !== undefined) {
+    const pass = passSignalVersions()
+    const same = pinned.length === pass.length && pinned.every((x) => pass.includes(x))
+    lines.push(`Version lists: the approval relay's pin (${inWords(pinned)}) ${same ? 'equals' : 'does NOT equal'} the pass sentence's versions (${inWords(pass)}).`)
+  }
+  return lines
+}
+
+/** Two release spellings compared part by part (both read by the gate). */
+function compareSpelled(a: string, b: string): number {
+  const pa = a.split('.').map(Number)
+  const pb = b.split('.').map(Number)
+  for (let i = 0; i < 3; i++) if ((pa[i] ?? 0) !== (pb[i] ?? 0)) return (pa[i] ?? 0) - (pb[i] ?? 0)
+  return 0
+}
+
+/** What this process's run of a dependency's check found, for its own capability. */
+function checkResult(d: (typeof DEPENDENCIES)[number]): string {
+  if (d.capability === 'coreSwap' || d.check === null) return 'not run'
+  const r = results.get(`${d.capability}:${d.check}`)
+  if (r === undefined) return 'not run in this process'
+  return `${r.state} (${r.why})`
+}

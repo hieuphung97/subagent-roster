@@ -1,0 +1,448 @@
+// Subagent Roster mod: the version gate, the broker's `ensure`, a status pane, and (M2b) the
+// Roster agent type, registered only while the gate's `coreSwap` is on (`roster.ts`).
+//
+// Capability state (decision 0003 §3; M2c Task 2; `capability.ts`, `registry.ts`): the toast
+// names every capability that is not `measured` or `checked` after the gate's own words; the status
+// line is drawn only when something needs the person (`needsLine`; design round 2, P1), and not at
+// all while all is well; each state change raises one toast and redraws the status line; `/roster` opens the pane (`pane.tsx`, pane plan
+// Task P3) and answers one line, the mode, the accounts ready when the pane has read them, and how
+// many capabilities are off (the gate, the matrix and the broker are under the pane's Details);
+// `/roster doctor` answers the registry checked against this process's Claude Code version and the
+// count of unfinished sign-in folders. Both answers are for the person alone (`isTextDisplayOnly`)
+// and hold no key, name, folder or identity. Desktop does not list `/roster` (0001 Deferred), so there the status line and the
+// toasts carry it.
+//
+// Drawing waits for a surface (decision 0001 §6). On the Desktop app `session.start` arrives
+// with no surface and `session.attach` follows, so the status line and toast are raised only
+// once `$.session.surfaces()` names one or a client attaches. Render hooks draw only when a
+// surface asks.
+
+import { atom, read, update } from 'claude-code'
+import type { EngineInterface, Register } from 'claude-code'
+
+import type { RosterGate } from '../types/index.d.ts'
+import { evaluate, isEnabled, toastLine } from './gate'
+import { capabilityMatrix, doctorLines, fullStatusLine, needsLine, noteCodexReport, toastSurfaces, toastText } from './capability'
+import { lastHealthCodex } from './ensure'
+import { rowLinesOf, waitLineOf } from './accountline'
+import { agents, eventLog, voidNobodyReadings } from './agent'
+import { codexTail, railBody, rowBody } from './agentrow'
+import { registerAgentLine } from './agentline'
+import { noBackticks } from './safe'
+import { toolLines, toolRowsOf, viewNow, type ToolLine } from './toolrows'
+import { writeLine } from './eventlog'
+import { runEnsure, setCoreSwap } from './link'
+import { markPaneOpened, PANE, registerPane, rosterLine } from './pane'
+import { readAccounts } from './paneclient'
+import { checkOrphaned } from './pair'
+import { PASS_SIGNAL_VERSIONS } from './relay'
+import { CLAUDE_CARRIER_NAME, registerRoster, startRoster, takeoverDecideOnce, takeoverMark } from './roster'
+import { readHoldAtStart } from './settings'
+import { instanceReadState, isReloadRecord, noteReloaded, noteSessionStart, noteSurfaceAttach } from './session'
+import { beginAdoption, carryAtStart, OWNER_TAG, persist, settleAdoption, skipAdoption } from './reload'
+import { isM2cProbeOn, probeFirst, probeSessionStart } from './m2cprobe'
+import { isProbeOn, logRender, REMOTE_SURFACES, REMOTE_TOOL } from './render'
+
+
+// The carrier's rows (Task 5f.4, report F5a; row 119). Each carrier call is an ordinary MCP tool
+// row in the agent view, and a Codex turn makes many, so its ToolUse and ToolResult rows are drawn
+// compact: one dim line while a call runs, nothing once it is done. A row the view draws in full
+// (ctrl+o, `--verbose`), an errored row and an interrupted call are passed on to core's own row.
+// `approve` and every other tool are never hooked (the matchers name the carrier alone).
+//
+// `isExpanded` absent (the surface does not say) is read as not expanded: the row is drawn
+// compact. The live gate measures whether Desktop 2.1.317 sets it.
+//
+// That is the terminal's drawing (Task 5h.D, report 5h.5; row 129). On a remote surface
+// (`desktop`, `vscode`, `mobile`) the carrier's ToolUse row is passed on as `tool: 'Codex'` with
+// every other prop as asked, and its ToolResult row is not hooked (the matcher names the
+// terminal). The `renderProbe` option logs what each surface asks (`render.ts`).
+//
+// A `subagent-roster:claude` carrier row also draws what that call read of a move or a skip
+// (claude-pool step 2, Task 5; `accountline.ts`): each line dim, before `Working…` while the call
+// runs, in place of the empty Box once it is done. The row is found by its `tool_use_id`, else by
+// its `requestId`; with no line it draws as before. An expanded, errored or interrupted row still
+// goes to core's row, and off the terminal no row is hooked: there only the toast shows. The Codex
+// carrier's rows draw no such line.
+//
+// Step 4, T6, F2-c: on the terminal the Codex carrier's row draws the tools its call read as native
+// rows (`toolrows.ts`), also expanded (ctrl+o, in full) and interrupted (the last open one marked),
+// and its result block stays empty when expanded; a row with none is drawn as before.
+//
+// While a pooled agent waits for a reset (claude-pool step 2, Task 7), the row of its latest wait
+// step also draws the wait line (`waitLineOf`), dim, after the notices: `Paused · continues after the
+// usage limit resets at 5pm`. Each new wait step moves the line to its own call, so only one row in
+// the view says it waits; the last wait row keeps it once finished. No text a model reads holds it.
+// A Codex agent's wait (the Codex pool, part C) draws it on its Codex carrier's row the same way
+// (step 4, T6, W-c).
+
+/** What a running carrier row draws. */
+const WORKING_LINE = 'Codex is working…'
+/**
+ * What a finished carrier ToolUse row draws: nothing (an empty Box), or one dim line. The live
+ * gate's fallback, should an empty Box leave a residue, is this one line set to a text; the
+ * ToolResult block stays empty either way.
+ */
+const FINISHED_LINE: string | undefined = undefined
+/**
+ * What a running `subagent-roster:claude` carrier row draws (decision 0008 §5 (a)). That carrier's
+ * rows are the terminal's alone: off the terminal neither is hooked, and no row is rewritten.
+ */
+const CLAUDE_WORKING_LINE = 'Working…'
+
+/** The components a compact carrier row draws with. */
+type RowUi = Pick<ReturnType<EngineInterface['ui']['resolve']>, 'Box' | 'Text'>
+
+/**
+ * The terminal's compact carrier row: one dim `working` line while the call runs, else the finished
+ * drawing. With `notices` (a Claude carrier call that read a move or a skip: claude-pool step 2, Task
+ * 5), each is one dim line first; a finished row then draws them in place of its empty Box. With
+ * none, the row draws as it always did.
+ */
+function compactRow(ui: RowUi, isRunning: boolean, working: string, notices: readonly string[] = [], tools: readonly ToolLine[] = []) {
+  const { Box, Text } = ui
+  if (notices.length > 0 || tools.length > 0) {
+    return (
+      <Box flexDirection="column">
+        {notices.map((line, i) => (
+          <Text key={`notice-${i}`} dimColor>
+            {line}
+          </Text>
+        ))}
+        {tools.map((l, i) => (
+          <Text key={`tool-${i}`} dimColor={l.dim}>
+            {l.text}
+          </Text>
+        ))}
+        {isRunning ? <Text dimColor>{working}</Text> : null}
+      </Box>
+    )
+  }
+  if (isRunning) return <Text dimColor>{working}</Text>
+  return FINISHED_LINE === undefined ? <Box /> : <Text dimColor>{FINISHED_LINE}</Text>
+}
+
+// State references are literals: the engine's scan reads them from the source, in the file that
+// reads them.
+const gate = atom({ plugin: 'subagent-roster', key: 'gate' } as const, null)
+// Whether this session has raised a newer build's toast (decision 0007 §1). Cleared at `session.start`.
+const warned = atom({ plugin: 'subagent-roster', key: 'warned' } as const, false)
+// This instance's record (M2c Task 5): a reload replays `session.start`, and finds an earlier one.
+const instanceMark = atom({ plugin: 'subagent-roster', key: 'instance' } as const, null)
+// This module load's tag (`reload.ts` `OWNER_TAG`): random, so a reload's new instance never shares it;
+// the broker-session record names its writer by the same tag (M2c Task 5d).
+const INSTANCE_TAG = OWNER_TAG
+
+/** How long the gate's toast (a capability off, or on but not yet tested) stays, in milliseconds. */
+const TOAST_MS = 10_000
+
+/** Reads the engine version and stores the gate's verdicts. Unreadable means every capability off. */
+async function readGate($: EngineInterface) {
+  let version: unknown = ''
+  try {
+    version = (await $.session.version()).version
+  } catch {
+    // Unreadable: the gate turns every capability off and says so.
+  }
+  const g = evaluate(version)
+  await update($, gate, () => g)
+  return g
+}
+
+/**
+ * The toast to raise now, if any. A capability off raises its toast on every announce. A newer
+ * build's line (decision 0007 §1) is raised once per session, so a second attach does not repeat
+ * it.
+ * The toast keeps the words the status line said before design round 2 (`fullStatusLine`).
+ */
+async function toastNow($: EngineInterface, g: RosterGate): Promise<string | undefined> {
+  if (toastLine(g) === undefined) return undefined
+  const toast = fullStatusLine(g)
+  if (g.verdicts.some((v) => !v.isEnabled)) return toast
+  if (await read($, warned)) return undefined
+  await update($, warned, () => true)
+  return toast
+}
+
+/**
+ * Shows the gate on the attached surfaces: the status line only when something needs the person
+ * (`needsLine`; design round 2, P1: no line while all is well), and a toast when anything is off or
+ * the build is newer.
+ */
+async function announce($: EngineInterface) {
+  const g = (await read($, gate)) ?? (await readGate($))
+  $.ui.status(needsLine(g))
+  const toast = await toastNow($, g)
+  // Track D, Task K6, site S5: the toast alone drops the prefix on Desktop alone.
+  if (toast !== undefined) $.ui.toast(toastText(toast, await toastSurfaces($)), { timeoutMs: TOAST_MS })
+}
+
+/**
+ * The "Try a version" field the pane's `Details` draws (`pane.tsx`): a version typed here is checked
+ * against the gate, never run. Kept here, beside the gate it feeds; `onSubmit` writes the pane's
+ * `trial` value.
+ */
+export function tryVersionField(Input: ReturnType<EngineInterface['ui']['resolve']>['Input'], onSubmit: (value: string) => unknown) {
+  return (
+    <Input
+      key="try"
+      label="Try a version"
+      placeholder="2.1.317"
+      submitLabel="check"
+      onSubmit={onSubmit}
+    />
+  )
+}
+
+/** `/roster doctor`'s count of unfinished sign-in folders: a number, never a folder (Control's call 13). */
+async function unfinishedLine($: EngineInterface, options: Parameters<Register>[1]): Promise<string> {
+  const r = await readAccounts($, options.brokerPath).catch(() => undefined)
+  if (r === undefined || !r.ok) return 'The count of sign-in folders that did not finish is not known.'
+  const n = r.body.unfinished
+  return `${n} sign-in ${n === 1 ? 'folder' : 'folders'} that did not finish ${n === 1 ? 'is' : 'are'} kept in Roster's store.`
+}
+
+export const register: Register = (on, options) => {
+  on('session.start', async ($, e, next) => {
+    // The adoption is pending from here until `carryAtStart` decides (the Task 5d remediation, R2): a
+    // step, a resume or a new spawn's link that reaches this instance meanwhile waits for it.
+    beginAdoption()
+    try {
+      // Where this instance runs, for `/clear`'s carry (Task 4b, owner decision 36; `session.ts`).
+      noteSessionStart(e)
+      // A reload, or the first instance of this process (M2c Task 5): another instance's record
+      // means a reload; a record that cannot be read counts as one (the strict side: no claim). The
+      // reload mark is sticky for this instance (the Task 5 remediation, R6), and the line records
+      // what was read (the record's own tag or another's; never the tag itself).
+      let read_: 'none' | 'own' | 'other' | 'unreadable' = 'unreadable'
+      try {
+        const prior = await read($, instanceMark)
+        read_ = prior === null || prior === undefined ? 'none' : isReloadRecord(prior, INSTANCE_TAG) ? 'other' : 'own'
+        noteReloaded(isReloadRecord(prior, INSTANCE_TAG))
+        await update($, instanceMark, () => ({ tag: INSTANCE_TAG, startedAt: Date.now() }))
+      } catch {
+        noteReloaded(true)
+      }
+      await writeLine($, eventLog, { t: 'instanceRead', read: read_, state: instanceReadState(), surface: typeof e.surface === 'string' ? e.surface : null, isInteractive: e.isInteractive === true })
+      // The M2c probe's Task 5 readings (`m2cprobe.ts`): off by default.
+      if (isM2cProbeOn(options)) {
+        await probeSessionStart($, e)
+        await probeFirst($, 'session.start', true)
+      }
+      await $.command.register({ name: 'roster', description: 'Show the Subagent Roster status pane (`/roster doctor`: the dependency registry on this machine)' })
+      const started = await next(e)
+      const g = await readGate($)
+      setCoreSwap(isEnabled(g, 'coreSwap'), g.version)
+      // The takeover's first half (M2c Task 7c; owner decision 40): the resumed agents this process's
+      // hooks missed are marked at once, so a tool call of theirs waits for the decision below.
+      await takeoverMark($, g.version)
+      // The capability matrix this process starts with, for the maintainer (decision 0003 §3).
+      await writeLine($, eventLog, { t: 'capabilities', version: g.version, states: Object.fromEntries(capabilityMatrix(g.version).map((r) => [r.id, r.state])) })
+      // On a version whose sandbox-enabled reading was not measured, the settings are read once here,
+      // so the hold can begin before the first Roster spawn (the Task 2i review's M1).
+      if (isEnabled(g, 'coreSwap')) {
+        try {
+          const hold = await readHoldAtStart($)
+          if (hold !== undefined) await writeLine($, eventLog, { t: 'sandboxHold', site: 'session.start', version: g.version, ...hold })
+        } catch {
+          // Nothing read: the first Roster spawn's read starts the hold, as before.
+        }
+      }
+      await update($, warned, () => false)
+      if ((await $.session.surfaces()).length > 0) await announce($)
+      // The broker only serves capabilities the gate allows: with every one off, start nothing.
+      if (g.verdicts.some((v) => v.isEnabled)) {
+        // A reloaded instance continues the broker session its `$.state` record names (M2c Task 5d;
+        // owner decision 38; `reload.ts`); a first instance never reads it (a continuation's new process
+        // starts with `$.state` empty, row 192). Either way `ensure` then runs with the session's nonce.
+        await carryAtStart($, options)
+        await runEnsure($, options.brokerPath)
+        // Install, C3 (`pair.ts`): an update installed under this instance's own folder, told once.
+        await checkOrphaned($)
+        // The takeover's second half, once the broker link exists: claim, hold, stop and park. Detached,
+        // since its claim may wait for the hand-over (`TAKEOVER_CLAIM_WAIT_S`); a candidate's tool call
+        // waits for it meanwhile (`DECIDE_MS`). It never throws; the `finally` below runs it should an
+        // earlier await here throw (the M2c Task 7c review's M1).
+        takeoverDecideOnce($, options)
+        // The Codex the broker runs, as its `/health` reports it (M2c Task 3; decision 0003 §3).
+        await noteCodexReport($, lastHealthCodex())
+        // The record this instance writes from now on (owner decision 38).
+        await persist($, 'session.start')
+      } else skipAdoption('every Subagent Roster capability is off on this Claude Code version')
+      try {
+        await startRoster($, options)
+      } catch {
+        // The Codex agent type is then not registered, so nothing can spawn one.
+      }
+      return started
+    } finally {
+      settleAdoption()
+      // Whatever the awaits above did: every candidate `takeoverMark` marked is decided (it makes no
+      // claim when none was marked, and none for a candidate another call already picked).
+      takeoverDecideOnce($, options)
+    }
+  })
+
+  // The M2c probe (plan M2c Task 1, `m2cprobe.ts`) is off by default; the Roster hooks call it.
+  registerRoster(on, options)
+
+  // The render probe (Task 5h.D): off by default, since it makes a surface ask the mod about every
+  // tool row. Registered first, so it is outermost and logs each request as the surface asked it.
+  const isProbe = isProbeOn(options)
+  if (isProbe) {
+    on('ui.render', { component: 'ToolUse' }, async ($, e, next) => {
+      await logRender($, true, 'probe', e, { action: 'next', props: e.props })
+      return next(e)
+    })
+    on('ui.render', { component: 'ToolGroup' }, async ($, e, next) => {
+      await logRender($, true, 'probe', e, { action: 'next', props: e.props })
+      return next(e)
+    })
+  }
+
+  // The carrier's rows (Task 5f.4): registered whatever the gate says, so a row drawn after the
+  // gate turned core swap off is still compact.
+  on('ui.render', { component: 'ToolUse', props: { tool: 'mcp__subagent-roster__Codex' } }, async ($, e, next) => {
+    if (e.component !== 'ToolUse') return next(e)
+    const p = e.props
+    if (e.surface !== 'terminal') {
+      if (!REMOTE_SURFACES.includes(e.surface)) {
+        await logRender($, isProbe, 'carrier', e, { action: 'next', props: p })
+        return next(e)
+      }
+      // A remote surface (Task 5h.D): the row reads "Codex", every other prop as asked.
+      const props = { ...p, tool: REMOTE_TOOL }
+      await logRender($, isProbe, 'carrier', e, { action: 'rewrite', props })
+      return next({ ...e, props })
+    }
+    // Step 4, T6, F2-c: the tools this call read, as the Claude carrier's row draws them, expanded and interrupted too.
+    const rows = toolRowsOf(String(p.tool_use_id))
+    if (p.isErrored || ((p.isExpanded === true || p.isInterrupted) && rows.length === 0)) {
+      await logRender($, isProbe, 'carrier', e, { action: 'next', props: p })
+      return next(e)
+    }
+    await logRender($, isProbe, 'carrier', e, { action: 'draw', drawn: p.isRunning ? 'working' : 'finished' })
+    // The Codex pool, part D: a Codex agent's move line, as a Claude carrier's row draws it.
+    const byId = rowLinesOf(String(p.tool_use_id))
+    const notices = byId.length > 0 ? byId : rowLinesOf(String(e.requestId))
+    // Step 4, T6, W-c: the wait line, found as the Claude carrier's row finds it.
+    const waiting = byId.length > 0 ? waitLineOf(String(p.tool_use_id)) : notices.length > 0 ? waitLineOf(String(e.requestId)) : (waitLineOf(String(p.tool_use_id)) ?? waitLineOf(String(e.requestId)))
+    const isRunning = p.isRunning === true && !p.isInterrupted
+    const tools = rows.length === 0 ? [] : toolLines(rows, isRunning, isRunning ? await viewNow($, 'render') : undefined, { isExpanded: p.isExpanded === true, isInterrupted: p.isInterrupted })
+    return compactRow($.ui.resolve(e), isRunning, WORKING_LINE, waiting === undefined ? notices : [...notices, waiting], tools)
+  })
+
+  // The `subagent-roster:claude` carrier's rows (decision 0008 §5 (a)): the terminal's alone, drawn
+  // as the Codex carrier's are there; off the terminal core draws its own row.
+  // Claude-pool step 4, T2, F2c: a row whose call read tools draws them also expanded (ctrl+o, in
+  // full) and interrupted (the last open one marked); one with none passes both on, as before.
+  on('ui.render', { component: 'ToolUse', surface: 'terminal', props: { tool: 'mcp__subagent-roster__Claude' } }, async ($, e, next) => {
+    if (e.component !== 'ToolUse') return next(e)
+    const p = e.props
+    const rows = toolRowsOf(String(p.tool_use_id))
+    if (p.isErrored || ((p.isExpanded === true || p.isInterrupted) && rows.length === 0)) {
+      await logRender($, isProbe, 'carrier', e, { action: 'next', props: p })
+      return next(e)
+    }
+    await logRender($, isProbe, 'carrier', e, { action: 'draw', drawn: p.isRunning ? 'working' : 'finished' })
+    // A move or a skip this call read (claude-pool step 2, Task 5): found by the row's `tool_use_id`,
+    // else by its `requestId`; with neither, the row draws as before.
+    const byId = rowLinesOf(String(p.tool_use_id))
+    const notices = byId.length > 0 ? byId : rowLinesOf(String(e.requestId))
+    // The wait line (claude-pool step 2, Task 7): by the id that found the notices, else by
+    // `tool_use_id`, then `requestId`.
+    const waiting = byId.length > 0 ? waitLineOf(String(p.tool_use_id)) : notices.length > 0 ? waitLineOf(String(e.requestId)) : (waitLineOf(String(p.tool_use_id)) ?? waitLineOf(String(e.requestId)))
+    // Claude-pool step 4, T2, F2a: the tools this call read, as native rows (`toolrows.ts`).
+    const isRunning = p.isRunning === true && !p.isInterrupted
+    const tools = rows.length === 0 ? [] : toolLines(rows, isRunning, isRunning ? await viewNow($, 'render') : undefined, { isExpanded: p.isExpanded === true, isInterrupted: p.isInterrupted })
+    return compactRow($.ui.resolve(e), isRunning, CLAUDE_WORKING_LINE, waiting === undefined ? notices : [...notices, waiting], tools)
+  })
+
+  on('ui.render', { component: 'ToolResult', surface: 'terminal', props: { tool: 'mcp__subagent-roster__Claude' } }, async ($, e, next) => {
+    if (e.component !== 'ToolResult') return next(e)
+    const p = e.props
+    if (p.isErrored || (p.isExpanded === true && toolRowsOf(String(p.tool_use_id)).length === 0)) {
+      await logRender($, isProbe, 'carrier', e, { action: 'next', props: p })
+      return next(e)
+    }
+    const { Box } = $.ui.resolve(e)
+    await logRender($, isProbe, 'carrier', e, { action: 'draw', drawn: 'finished' })
+    return <Box />
+  })
+
+  // The terminal's alone: off the terminal the result block is not hooked (Task 5h.D).
+  on('ui.render', { component: 'ToolResult', surface: 'terminal', props: { tool: 'mcp__subagent-roster__Codex' } }, async ($, e, next) => {
+    if (e.component !== 'ToolResult') return next(e)
+    const p = e.props
+    if (p.isErrored || (p.isExpanded === true && toolRowsOf(String(p.tool_use_id)).length === 0)) {
+      await logRender($, isProbe, 'carrier', e, { action: 'next', props: p })
+      return next(e)
+    }
+    // The result block under a finished row: nothing, also with the one-line fallback, which the
+    // ToolUse row draws.
+    const { Box } = $.ui.resolve(e)
+    await logRender($, isProbe, 'carrier', e, { action: 'draw', drawn: 'finished' })
+    return <Box />
+  })
+
+  on('session.attach', async ($, e, next) => {
+    // A surface other than the terminal: `/clear` keeps ending the agents (Task 4b).
+    noteSurfaceAttach(e.surface)
+    // A person may be here now: a carrier check's "nobody to ask" reading from before it is void
+    // (the Task 2h review's R3; `voidNobodyReadings`).
+    const voided = voidNobodyReadings()
+    if (voided > 0) await writeLine($, eventLog, { t: 'attachVoids', readings: voided })
+    const attached = await next(e)
+    await announce($)
+    return attached
+  })
+
+  // `/roster` opens the pane; it and `/roster doctor` answer for the person alone (`isTextDisplayOnly`),
+  // with no key, name, folder or identity (pane plan, Task P3; decision 0009, "The pane"). No command
+  // argument reaches a broker call: `doctor` is matched and dropped, and the one read takes none.
+  on('command.run', { command: 'roster' }, async ($, e) => {
+    const g = await read($, gate)
+    // `/roster doctor`: the registry checked against this process's version (decision 0003 §3), and the
+    // count of sign-in folders that did not finish, a count only (Control's call 13).
+    if (e.args.trim() === 'doctor') {
+      const lines = doctorLines(g?.version, PASS_SIGNAL_VERSIONS)
+      return { text: [...lines.slice(0, 1), await unfinishedLine($, options), ...lines.slice(1)].join('\n'), isTextDisplayOnly: true }
+    }
+    markPaneOpened()
+    await $.ui.open({ id: PANE, title: 'Subagent Roster' })
+    // One line (the UI round, design section 4): the mode, the accounts ready when this mod instance
+    // already read them, and how many capabilities are off. The gate's lines, the capability list
+    // and the broker's state are in the pane's Overview, under Details. No broker call here.
+    return { text: rosterLine(g, options), isTextDisplayOnly: true }
+  })
+
+
+  // The agent row (`agentrow.ts`): a rewritten agent's row draws its kind and progress summary, time
+  // and tokens in mode 2 (step 4, T1, part B). A Codex agent's row (step 4, T6, B-c) draws `Codex` in
+  // the kind's place, its model and its waiting steers, in either mode. Any other Claude agent's row
+  // draws `Claude` there, in either mode (owner item 259). An agent the model named keeps the engine's
+  // row, which draws its name in the type's place: the row's own `name` decides, not the mod's record,
+  // so the order of a spawn's reply and its first step cannot change it (fix round 2). A name equal
+  // to the agentId is the engine's own for a background agent spawned with none (measurement row 99).
+  // Pane P5: the row draws the agent's creation mode, never the current one: an agent the pool mode
+  // rewrote keeps its kind on its record (`kind`), and only such an agent has one.
+  // Track D, Task K3: on `desktop` the body is `railBody`'s, `<kind>  <label>`; elsewhere `rowBody`'s.
+  on('ui.render', { component: 'AgentRow' }, async ($, e, next) => {
+    if (e.component !== 'AgentRow') return next(e)
+    const a = agents.get(e.props.id)
+    if (a === undefined || (e.props.name !== undefined && e.props.name !== e.props.id)) return next(e)
+    const isCodex = a.engine !== 'claude'
+    const word = a.kind !== undefined ? a.kind : CLAUDE_CARRIER_NAME
+    // Track D, Task K3: on `desktop` the rail's row is `<kind>  <label>` only, with no clock read.
+    if (e.surface === 'desktop') return next({ ...e, props: { ...e.props, body: railBody(isCodex ? 'Codex' : word, e.props.label, isCodex) } })
+    // A clock that refuses (claude-pool step 4, T2): logged once, and the row passed on.
+    const now = await viewNow($, 'render')
+    // The Codex label is text Codex controls: both helpers (clause 9; `rowBody` applies `stripUnsafe`).
+    const body = isCodex ? rowBody('Codex', { ...e.props, label: noBackticks(e.props.label) }, now ?? 0, codexTail(a.brokerId === undefined ? undefined : (a.runModel ?? a.model), a.queued?.length ?? 0)) : rowBody(word, e.props, now ?? 0)
+    return next(now === undefined ? e : { ...e, props: { ...e.props, body } })
+  }).catch(($, e, next) => next(e))
+
+  // The pane (pane plan, Task P3): its four sections, read only (`pane.tsx`).
+  registerPane(on, options)
+  registerAgentLine(on, agents, options) // the line under the Agent row on Desktop (desktop plan, Task K1)
+}
