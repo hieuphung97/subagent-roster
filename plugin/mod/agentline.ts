@@ -4,9 +4,11 @@
 // - The hook: `ui.render` on the `Agent` ToolUse row, on `desktop` only. It finds the Roster agent
 //   whose `toolUseId` is the row's `tool_use_id`. Any other row, and every row on another surface,
 //   is passed on unchanged. It draws the engine's row, then one dim line per line of `agentLines`.
-// - Line 1: `<kind> · <model> · <state> · <time>`, then ` · <tokens> tokens` once the engine gave a
-//   reading (Task K2). Then `changed account` from the first move on, or the wait line alone while it waits
-//   (owner, DECIDED 2). No line names an account: the moved flag is a flag, never a name.
+// - Line 1 (plan A4, Task 6; the A4 design, "The places"): `<kind> · <model> · <effort> · <state> ·
+//   <time> · <tokens> tokens`, each part left out with its separator when empty. The model is the one
+//   the engine named (`facts.ts` `shownModel`), never the one sent; the effort `shownEffort`'s.
+//   Then `changed account` from the first move on, or the wait line alone while it waits (owner,
+//   DECIDED 2). No line names an account: the moved flag is a flag, never a name.
 // - The state: the record's end state (`endAs`), else `paused` while a continue waits for a reset,
 //   else `running`. Never `AgentInfo.status`.
 // - The time: from the mod's spawn time (`spawnedAtMs`) to now, or to the end (`endedAtMs`), frozen
@@ -26,20 +28,23 @@
 //   spawn, a carry, a claim), when it has a time part; a line with no spawn time needs no timer.
 // - An end the mod learns from the broker with no end path (the heartbeat, a reload, a hand-over's
 //   cancel) ends the line through `brokerEnd`, the one mapping of a broker end to the line.
-// - Every text the line draws that is not a fixed word of the mod (the model, the kind, the wait
-//   line) is cut before its first line break of any kind, then cleaned.
-// - Task K2, the tokens: the engine's own count, `tokenCount` in `$.agent.list()` (the latest input
-//   plus all output; an estimate, decision 0010 limit 13), noted as `lastTokens` when a safe integer
-//   above 0 and kept after (the agent may leave the list). `noteTokens` is the one read: once before
-//   each tick's redraw (`agentrow.ts` `onTick`) and once at each end (`endAs`), only once Desktop drew
-//   a line. An agent that ended before Desktop's first line gets one catch-up read: that draw holds
-//   the timer until its next tick reads, then lets go (`tickTokens`). Nothing else of the list is
-//   read: no label, name or description reaches the line. The render never reads the list.
+// - Every text the line draws that is not a fixed word of the mod (the model, the effort, the kind,
+//   the wait line) is cut before its first line break of any kind, then cleaned.
+// - The tokens (plan A4, Task 6): the record's count (`facts.ts` `tokenCount`: the latest request's
+//   input plus all the agent's output, from the engine's own reports), in this file's form (`tokens`).
+//   None before the first request, or for a record carried with no facts. The line reads no
+//   `$.agent.list()`: a tick only redraws, and an end's redraw waits for no read. Nothing of the list
+//   reaches the line: no label, name, description or count.
+// - Release 1.1, P9b, a woken turn: a Claude worker kept after its turn's end runs a woken turn. At
+//   the wake's adoption the line leaves its end (`lineWakes`): running again, its time counted from
+//   the spawn, the timer held. The woken turn's end stamps the new end time: each turn of the line
+//   takes its own clock read, and only that read stamps its end.
 
 import type { EngineInterface, On, Register } from 'claude-code'
 import { waitLine, localOffset } from './accountline'
-import { agents as rosterAgents, type RosterAgent } from './agent'
-import { codexModelText, holdRedraw, onTick, releaseRedraw, resetTickForTests, viewFailed, type View } from './agentrow'
+import type { RosterAgent } from './agent'
+import { codexModelText, firstLine, holdRedraw, releaseRedraw, viewFailed, type View } from './agentrow'
+import { shownEffort, shownModel, tokenCount } from './facts'
 import { isPoolMode } from './poolmode'
 import { currentSettings } from './rostersettings'
 
@@ -54,20 +59,14 @@ const RANK: Record<EndState, number> = { done: 0, failed: 1, stopped: 2 }
 let seenNowMs: number | undefined
 /** Whether a render's clock read is in flight: at most one at a time. */
 let isReading = false
-/** Agents whose first end's clock read is in flight: their redraw comes when it lands. */
-const stamping = new WeakSet<RosterAgent>()
+/** Agents whose end's clock read is in flight, with the turn of the line it stamps (`lineTurns`): their redraw comes when it lands. */
+const stamping = new WeakMap<RosterAgent, number>()
+/** Each agent's turn of the line: 0 from the spawn, one more at each wake that reopens it (`lineWakes`). */
+const lineTurns = new WeakMap<RosterAgent, number>()
 
 /** Notes a clock reading: the render's "now" never goes back. */
 function noteNow(t: unknown): void {
   if (typeof t === 'number' && Number.isFinite(t) && (seenNowMs === undefined || t > seenNowMs)) seenNowMs = t
-}
-
-/** Every line break: LF, VT, FF, CR, NEL, U+2028 and U+2029. */
-const BREAK = /[\u000a\u000b\u000c\u000d\u0085\u2028\u2029]/
-
-/** A text's part before its first line break of any kind. */
-export function firstLine(s: string | undefined): string | undefined {
-  return s === undefined ? undefined : s.split(BREAK)[0]
 }
 
 /** The line's state. */
@@ -115,16 +114,18 @@ function waitText(a: RosterAgent, nowMs: number): string | undefined {
 
 /**
  * The lines under the row: line 1, then `changed account` once moved, or the wait line alone while
- * it waits (DECIDED 2). `count` is the record's `lastTokens` unless given; with none, or 0, no
- * tokens part.
+ * it waits (DECIDED 2). Line 1's model and effort are the record's facts, each cut before its first
+ * line break of any kind, then cleaned (`shownModel`, `shownEffort`, by way of `codexModelText`'s
+ * `firstLine`, the rule every place shares); its count the record's
+ * (`tokenCount`): with none, or 0, no tokens part.
  */
-export function agentLines(a: RosterAgent, nowMs: number, isPool: boolean, count = a.lastTokens): string[] {
+export function agentLines(a: RosterAgent, nowMs: number, isPool: boolean): string[] {
   const state = lineState(a)
-  const model = codexModelText(firstLine(a.model))
   const end = a.endState !== undefined && a.endedAtMs !== undefined ? a.endedAtMs : nowMs
   const time = a.spawnedAtMs === undefined ? '' : duration(end - a.spawnedAtMs)
+  const count = tokenCount(a)
   const toks = count === undefined || !(count > 0) ? '' : `${tokens(count)} tokens`
-  const lines = [[lineKind(a, isPool), model, state, time, toks].filter((p) => p !== '').join(' · ')]
+  const lines = [[lineKind(a, isPool), shownModel(a), shownEffort(a), state, time, toks].filter((p) => p !== '').join(' · ')]
   const wait = state === 'paused' ? waitText(a, nowMs) : undefined
   if (wait !== undefined) lines.push(wait)
   else if (a.isMoved === true) lines.push('changed account')
@@ -177,75 +178,21 @@ export function lineStarts($: View, a: RosterAgent): void {
   if (isDesktopSeen) holdLine($, a)
 }
 
-/** The view an end path is given: the redraw, the clock, the event log, and the list it reads the tokens from. */
-export type LineView = View & Pick<EngineInterface, 'agent'>
+/** The view an end path is given: the redraw, the clock and the event log. */
+export type LineView = View
 
-/**
- * Task K2: one `$.agent.list()` read; each listed Roster agent's `tokenCount`, when a safe integer
- * above 0 (the mod's rule for this list's numbers, as `roster.ts` reads them), becomes its `lastTokens`. An agent not listed keeps its last value. Reads nothing else of the list. Never
- * throws: a list that throws, or that is not an array, changes nothing.
- */
-export async function noteTokens($: Pick<EngineInterface, 'agent'>, agents: ReadonlyMap<string, RosterAgent>): Promise<void> {
-  try {
-    const listed: unknown = await $.agent.list()
-    if (!Array.isArray(listed)) return
-    for (const x of listed as unknown[]) {
-      if (typeof x !== 'object' || x === null) continue
-      const { id, tokenCount } = x as { id?: unknown; tokenCount?: unknown }
-      const a = typeof id === 'string' ? agents.get(id) : undefined
-      if (a !== undefined && typeof tokenCount === 'number' && Number.isSafeInteger(tokenCount) && tokenCount > 0) a.lastTokens = tokenCount
-    }
-  } catch {
-    // No reading: the last value stays.
-  }
-}
-
-/** Whether the tick's token read was added (`onTick`): once per mod instance. */
-let isTickNoted = false
-/**
- * Whether an agent ended before Desktop drew a line, so its end read no tokens: the first tick after
- * Desktop's first line reads them for it (the catch-up), once.
- */
-let isCatchUpOwed = false
-/** The timer's key the catch-up holds, from Desktop's first line to the tick that reads. */
-const CATCH_UP = 'line:catch-up'
-
-/**
- * Desktop drew a line: every running line holds the timer from now on, and each tick reads the tokens
- * first. When an agent ended before this draw, the catch-up holds the timer too, until one tick read.
- */
+/** Desktop drew a line: every running line holds the timer from now on. */
 function desktopSeen($: LineView): void {
   if (isDesktopSeen) return
   isDesktopSeen = true
-  if (!isTickNoted) {
-    isTickNoted = true
-    // The read holds the view of the render that first drew a line (the engine's, with the list).
-    onTick(() => tickTokens($))
-  }
-  // No read here: the render only starts the timer; its next tick reads, once.
-  if (isCatchUpOwed && !holdRedraw($, CATCH_UP)) viewFailed($, 'line', 'hold')
   for (const a of lineHolders) if (a.endState === undefined) holdLine($, a)
 }
 
 /**
- * The tick's read: one `noteTokens`. The first one after an owed catch-up lets go of the catch-up's
- * hold, so an ended agent with no running line beside it holds no timer, and no later tick or render
- * reads for it again, listed or not.
- */
-async function tickTokens($: LineView): Promise<void> {
-  const isCatchUp = isCatchUpOwed
-  await noteTokens($, rosterAgents)
-  if (!isCatchUp) return
-  isCatchUpOwed = false
-  releaseRedraw($, CATCH_UP)
-}
-
-/**
  * An end path: sets the end state by DECIDED 3's rule and stamps `endedAtMs` once (the mod's clock at
- * the first end), lets go of the timer, then, once Desktop drew a line, reads the tokens once
- * (`noteTokens`) and asks the one redraw, also when the list throws; before that, it leaves the read
- * to the catch-up of Desktop's first line (`desktopSeen`). Its callers do not await it,
- * and no render hook calls it, so no render waits. Never throws.
+ * the first end of each turn of the line), lets go of the timer, then, once Desktop drew a line, asks
+ * the one redraw. It reads no list. Its callers do not await it, and no render hook calls it, so no
+ * render waits. Never throws.
  */
 export async function endAs($: LineView, a: RosterAgent, s: EndState): Promise<void> {
   try {
@@ -253,28 +200,45 @@ export async function endAs($: LineView, a: RosterAgent, s: EndState): Promise<v
     releaseRedraw($, `line:${a.agentId}`)
     if (a.endState !== undefined && RANK[a.endState] >= RANK[s]) return
     a.endState = s
-    if (stamping.has(a)) return // the first end's read is in flight: its redraw draws this state too
+    const turn = lineTurns.get(a) ?? 0
+    if (stamping.get(a) === turn) return // this turn's end read is in flight: its redraw draws this state too
     if (a.endedAtMs === undefined) {
-      stamping.add(a)
+      stamping.set(a, turn)
       let t: unknown
       try {
         t = await $.clock.now()
       } catch {
         t = undefined
       }
-      stamping.delete(a)
+      if (stamping.get(a) === turn) stamping.delete(a)
       noteNow(t)
-      a.endedAtMs ??= typeof t === 'number' && Number.isFinite(t) ? t : seenNowMs
+      // A read of an earlier turn of the line, reopened by a wake while it was in flight (`lineWakes`), stamps nothing.
+      if ((lineTurns.get(a) ?? 0) === turn) a.endedAtMs ??= typeof t === 'number' && Number.isFinite(t) ? t : seenNowMs
     }
-    if (!isDesktopSeen) {
-      // The terminal draws nothing new: no read, no redraw. Desktop's first line, if one comes, reads once.
-      isCatchUpOwed = true
-      return
-    }
-    await noteTokens($, rosterAgents)
-    redraw($)
+    // The terminal draws nothing new: no redraw. Desktop's first line, if one comes, draws the end.
+    if (isDesktopSeen) redraw($)
   } catch {
     // An end path never fails on the line.
+  }
+}
+
+/**
+ * A woken turn adopted (release 1.1, P9b): the agent works again after its line ended `done` or
+ * `failed`. The line leaves that end: no end state, no end time, the timer held again as at a spawn
+ * (`lineStarts`), and one redraw. Its time counts on from the spawn; the woken turn's end stamps the
+ * new end with its own clock read: a read of the first end still in flight stamps nothing. A stopped
+ * line stays stopped. Never throws.
+ */
+export function lineWakes($: View, a: RosterAgent): void {
+  try {
+    if (a.endState === undefined || a.endState === 'stopped') return
+    lineTurns.set(a, (lineTurns.get(a) ?? 0) + 1)
+    a.endState = undefined
+    a.endedAtMs = undefined
+    lineStarts($, a)
+    redraw($)
+  } catch {
+    // A wake never fails on the line.
   }
 }
 
@@ -301,16 +265,13 @@ export function brokerEnd($: LineView, a: RosterAgent, endStatus?: string | null
 
 /**
  * The line state of a module instance, for a test that loads the mod's modules: nothing seen, held or
- * read; no tick read added, so no view held; no catch-up owed. No product path calls it.
+ * read. No product path calls it.
  */
 export function resetLineForTests(): void {
   isDesktopSeen = false
   lineHolders.clear()
   seenNowMs = undefined
   isReading = false
-  isTickNoted = false
-  isCatchUpOwed = false
-  resetTickForTests()
 }
 
 /** Starts one clock read the render does not wait for; a reading that moves the drawn second asks one redraw. */

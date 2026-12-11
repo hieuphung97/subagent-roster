@@ -114,6 +114,8 @@ import { codexRelayDenial, codexStampProblem } from './codex'
 import type { Escape } from './settings'
 import { approverShapeError, isApproveStepOn, logApproveStep, shown } from './approvestep'
 import { owesContinue } from './transcript'
+import { noteFacts } from './facts'
+import { noteBlocksOf } from './accountline'
 
 /** The relay tool's short name; the tool is `mcp__subagent-roster__approve`. */
 export const APPROVE_NAME = 'approve'
@@ -1371,7 +1373,11 @@ function startDrain($: EngineInterface, a: RosterAgent, model: string): { over: 
         end(TURN_OVER)
         return
       }
+      // A4 (feature fix round 1, I2): this page moves the cursor the carrier reads from, so its facts are noted here.
+      noteFacts(a, r.body.events, after)
       absorb(a, after, r.body, model)
+      // A5a Task 10 (fix round 1): every fold takes its blocks in its own step (none for a Codex agent).
+      void noteBlocksOf($, a)
       await noteCodexOf($, a)
       await answerRequests($, a, link)
     }

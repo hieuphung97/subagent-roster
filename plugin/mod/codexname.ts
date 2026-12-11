@@ -1,10 +1,9 @@
-// Way H (decision 0009 section 5; pane plan, Task P6): a Codex model named in the Agent call's own
-// `model` field, and an effort only Codex has, taken out before core sees the call.
+// Way H (decision 0009 section 5; pane plan, Task P6), as A5a changed it (design D8): a Codex model
+// and a Codex-only effort are named on the first lines of a Codex call's own prompt. A `model` field
+// and a Codex-only `effort` field are moved there in Bypass, before core sees the call; outside
+// Bypass the mod refuses the call (`roster.ts`, the Agent `tool.call` hook).
 //
-// - `takeCodexName` reads an Agent call. For `subagent_type: subagent-roster:codex` only, any `model`
-//   is taken out and kept as a Codex name, and an `effort` that is `max` or not one of Claude's five
-//   levels is taken out and kept. Every other call is returned as it came, key for key.
-// - A kept name or effort that fails its check gives `deny`, a fixed line that never quotes it.
+// - A name or effort that fails its check gives `deny`, a fixed line that never quotes it.
 // - `isCodexName` is the one check of a Codex name the mod places in text: Codex's rule, the name
 //   floor alone (`modelname.ts`; the broker's `codexmodels::valid_name`): 1 to 128 characters of
 //   ASCII letters, digits and `. - _ : / @ +`, the first a letter or a digit. It admits no control,
@@ -18,6 +17,13 @@
 //   no cap. A list an older broker cut ends `, and N more`, or `, and others` when its count cannot
 //   be read as plain digits; never a cut list that reads as whole. The pane's two lines keep the
 //   description line's caps (`cutList`).
+// - A5a (design D8): the first-line form. `readFirstLines` reads `[codex-model: NAME]` and
+//   `[codex-effort: LEVEL]` from the first lines of a Codex call's prompt; a bad form line is refused
+//   (`FIRST_LINE_DENY`, T10), never read as prompt text (S12). `withFirstLines` writes the form.
+//   `moveCodexName` moves a `model` field and a Codex-only `effort` into the form (in Bypass);
+//   `hasCodexField` says whether a call has one. An effort is Codex-only when it is not low, medium,
+//   high or xhigh (`max` is Codex-only: the lane's ruling). The refusals T10, T11 and the
+//   owner's words of 2026-12-09 are fixed texts that quote nothing; `DESCRIBE_LINE` is T13.
 
 import { isCodexFloorName } from './modelname'
 
@@ -27,8 +33,8 @@ const CODEX_TYPE = 'subagent-roster:codex'
 /** Claude's five effort levels, as the Agent tool's schema lists them. */
 export const CLAUDE_EFFORTS: readonly string[] = ['low', 'medium', 'high', 'xhigh', 'max']
 
-/** The plan's fixed sentence: the whole line when no list can be read. */
-export const DESCRIBE_LINE = 'For subagent_type subagent-roster:codex, `model` is a Codex model name; leave it out for the default.'
+/** T13 (A5a design D8): the fixed sentence that teaches the first-line form; the whole line when no list can be read. */
+export const DESCRIBE_LINE = 'For subagent_type subagent-roster:codex, name a Codex model on the first line of the prompt, as [codex-model: NAME]; leave the line out for the default. Do not put a Codex model in `model`.'
 
 /** At most this many names are listed in the description's line and the pane's: a Codex account lists about ten today. Never a refusal's cap. */
 export const MAX_LISTED = 32
@@ -62,36 +68,159 @@ export function isCodexEffort(x: unknown): x is string {
   return typeof x === 'string' && x.length <= 16 && EFFORT.test(x)
 }
 
-/** What `takeCodexName` gives: the call core sees, and what was kept from it. */
+/** What `moveCodexName` gives: the call core sees, and the model and effort moved into its prompt. */
 export type TakenName<T> = { call: T; model?: string; effort?: string; deny?: string }
 
+/** T10, first sentence: a bad first line (S12). It never quotes the line. */
+export const FIRST_LINE_DENY = 'Subagent Roster: the first line of the prompt looks like a Codex model line but is not valid, so no Codex agent was created. Write it as [codex-model: NAME], or remove it.'
+/** T10, second sentence: a `model` field and a first-line model that differ. */
+export const TWO_NAMES_DENY = "Subagent Roster: this call names two different Codex models, in `model` and on the prompt's first line, so no Codex agent was created. Name one."
+/** The owner's words of 2026-12-09: a Codex-only `effort` field and a first-line effort that differ. */
+export const TWO_EFFORTS_DENY = "Subagent Roster: this call names two different Codex efforts, in `effort` and on the prompt's first line, so no Codex agent was created. Name one."
+/** T11, first: a Codex call that names its model in `model` outside Bypass. */
+export const MODEL_FIELD_DENY = 'Subagent Roster: this Codex call names its model in `model`, which cannot be used here, so no Codex agent was created. Name the Codex model on the first line of the prompt, as [codex-model: NAME], and leave `model` out.'
 /**
- * Takes a Codex name and a Codex-only effort out of an Agent call. The call it gives never holds
- * either; on `deny` the call is still the scrubbed one.
+ * T11, for an effort: the same sentence for a Codex-only effort in `effort`.
+ * The design gives this text as T11's first sentence with two phrases changed.
+ * This constant also changes the model's word in two more places: "Name the Codex effort" and "leave `effort` out".
+ * With only the two changes, the sentence would name a model and a field the call does not have.
+ * The lane's ledger holds this ruling.
  */
-export function takeCodexName<T extends object>(given: T): TakenName<T> {
-  const e = given as Record<string, unknown>
-  if (e.subagent_type !== CODEX_TYPE) return { call: given }
-  const hasModel = Object.prototype.hasOwnProperty.call(e, 'model')
-  const effort = e.effort
-  const isKeptEffort = effort !== undefined && (typeof effort !== 'string' || effort === 'max' || !CLAUDE_EFFORTS.includes(effort))
-  if (!hasModel && !isKeptEffort) return { call: given }
-  const call = scrubCodexCall(given)
-  const out: TakenName<T> = { call }
-  if (hasModel && e.model !== undefined) {
-    if (!isCodexName(e.model)) return { call, deny: NAME_DENY }
-    out.model = e.model
-  }
-  if (isKeptEffort) {
-    if (!isCodexEffort(effort)) return { call, deny: EFFORT_DENY }
-    out.effort = effort
-  }
-  return out
+export const EFFORT_FIELD_DENY = 'Subagent Roster: this Codex call names its effort in `effort`, which cannot be used here, so no Codex agent was created. Name the Codex effort on the first line of the prompt, as [codex-effort: LEVEL], and leave `effort` out.'
+/** T11, last sentence: the `tool.call` hook failed, so the call could not be checked. */
+export const UNCHECKED_DENY = 'Subagent Roster: this Codex call could not be checked, so no Codex agent was created. Name the Codex model on the first line of the prompt, as [codex-model: NAME], and leave `model` out.'
+
+/** Claude's levels that stay in an Agent call's `effort` field (design D8). Every other value is Codex-only, `max` included. */
+const FIELD_EFFORTS: readonly string[] = ['low', 'medium', 'high', 'xhigh']
+
+/** Whether an Agent call's `effort` is one only Codex has: present and not one of `FIELD_EFFORTS` (`max` included). */
+function isCodexOnlyEffort(effort: unknown): boolean {
+  return effort !== undefined && !(typeof effort === 'string' && FIELD_EFFORTS.includes(effort))
+}
+
+/** What `readFirstLines` reads: the form's values, the prompt without the form's lines, or a refusal. */
+export type FirstLines = { model?: string; effort?: string; rest: string; deny?: string }
+
+const FORM_LINE = /^\[codex-(model|effort): (.*)\]$/s
+
+/** A line as the form reads it: a `\r` before its end removed, then spaces and tabs around it. */
+function formText(line: string): string {
+  return (line.endsWith('\r') ? line.slice(0, -1) : line).replace(/^[ \t]+|[ \t]+$/g, '')
 }
 
 /**
- * The call with `model` and any effort `takeCodexName` keeps removed, for the Codex type only. It
- * reads nothing it can fail on, so the hook's `.catch` builds the call core sees with it.
+ * The first-line form (A5a design D8). Leading empty lines are skipped. Then at most two lines,
+ * one `[codex-model: NAME]` and one `[codex-effort: LEVEL]`, in either order; spaces and tabs
+ * around a line are ignored and a `\r` before its end is removed. `NAME` must pass `isCodexName`
+ * and `LEVEL` `isCodexEffort`. A line that, so read, starts with `[codex-` and is not one of the
+ * two, or repeats one, gives `deny: FIRST_LINE_DENY` and `rest` the prompt as given (S12: nothing
+ * runs on the default model in its place). The first other line ends the form. With no form,
+ * `rest` is the prompt as given and no other key is set; with one, `rest` is the prompt after the
+ * form's last line.
+ */
+export function readFirstLines(prompt: string): FirstLines {
+  const lines = prompt.split('\n')
+  let i = 0
+  while (i < lines.length - 1 && formText(lines[i]!) === '') i++
+  let model: string | undefined
+  let effort: string | undefined
+  let read = 0
+  for (; i < lines.length; i++) {
+    const text = formText(lines[i]!)
+    if (!text.startsWith('[codex-')) break
+    const m = FORM_LINE.exec(text)
+    if (m === null) return { rest: prompt, deny: FIRST_LINE_DENY }
+    const value = m[2]!
+    if (m[1] === 'model') {
+      if (model !== undefined || !isCodexName(value)) return { rest: prompt, deny: FIRST_LINE_DENY }
+      model = value
+    } else {
+      if (effort !== undefined || !isCodexEffort(value)) return { rest: prompt, deny: FIRST_LINE_DENY }
+      effort = value
+    }
+    read = i + 1
+  }
+  if (model === undefined && effort === undefined) return { rest: prompt }
+  return { ...(model === undefined ? {} : { model }), ...(effort === undefined ? {} : { effort }), rest: lines.slice(read).join('\n') }
+}
+
+/**
+ * The prompt with `[codex-model: NAME]` then `[codex-effort: LEVEL]`, each on its own line, put
+ * before it. A line the prompt's form already holds with the same value is not written twice; a
+ * form line of another value is kept beside the new one, so the spawn's read refuses the repeat.
+ * Before a bad form the prompt's leading empty lines are dropped, so the bad line stays in the
+ * form and is still refused. A value that fails its check throws: a name that could break into
+ * lines is never written (the caller checks first; a hook's `.catch` refuses).
+ */
+export function withFirstLines(prompt: string, ask: { model?: string; effort?: string }): string {
+  if (ask.model !== undefined && !isCodexName(ask.model)) throw new Error('withFirstLines: a model name that fails isCodexName')
+  if (ask.effort !== undefined && !isCodexEffort(ask.effort)) throw new Error('withFirstLines: an effort that fails isCodexEffort')
+  if (ask.model === undefined && ask.effort === undefined) return prompt
+  const read = readFirstLines(prompt)
+  const out: string[] = []
+  if (ask.model !== undefined) out.push(`[codex-model: ${ask.model}]`)
+  if (read.deny === undefined && read.model !== undefined && read.model !== ask.model) out.push(`[codex-model: ${read.model}]`)
+  if (ask.effort !== undefined) out.push(`[codex-effort: ${ask.effort}]`)
+  if (read.deny === undefined && read.effort !== undefined && read.effort !== ask.effort) out.push(`[codex-effort: ${read.effort}]`)
+  const body = read.deny === undefined ? read.rest : prompt.replace(/^(?:[ \t]*\r?\n)+/, '')
+  return `${out.join('\n')}\n${body}`
+}
+
+/**
+ * The `model` field way, in Bypass (A5a design D8): for the Codex type, a `model` and a Codex-only
+ * `effort` are taken out of the fields and put in the prompt's first lines; `model` and `effort`
+ * of the result name what was moved. A call with neither field, or of another type, is returned as
+ * the same object. A bad `model` gives `NAME_DENY` and a bad effort `EFFORT_DENY`; a bad first
+ * line `FIRST_LINE_DENY`; a `model` and a first-line model that differ `TWO_NAMES_DENY`; a
+ * Codex-only effort and a first-line effort that differ `TWO_EFFORTS_DENY`. On `deny` the call is
+ * the scrubbed one, with its prompt as given. An `effort` of `FIELD_EFFORTS` stays in its field.
+ */
+export function moveCodexName<T extends object>(given: T): TakenName<T> {
+  if (!hasCodexField(given)) return { call: given }
+  const e = given as Record<string, unknown>
+  const scrubbed = scrubCodexCall(given)
+  let model: string | undefined
+  if (e.model !== undefined) {
+    if (!isCodexName(e.model)) return { call: scrubbed, deny: NAME_DENY }
+    model = e.model
+  }
+  let effort: string | undefined
+  if (isCodexOnlyEffort(e.effort)) {
+    if (!isCodexEffort(e.effort)) return { call: scrubbed, deny: EFFORT_DENY }
+    effort = e.effort
+  }
+  const prompt = typeof e.prompt === 'string' ? e.prompt : ''
+  const read = readFirstLines(prompt)
+  if (read.deny !== undefined) return { call: scrubbed, deny: read.deny }
+  if (model !== undefined && read.model !== undefined && read.model !== model) return { call: scrubbed, deny: TWO_NAMES_DENY }
+  if (effort !== undefined && read.effort !== undefined && read.effort !== effort) return { call: scrubbed, deny: TWO_EFFORTS_DENY }
+  if (model === undefined && effort === undefined) return { call: scrubbed }
+  const ask = { ...(model === undefined ? {} : { model }), ...(effort === undefined ? {} : { effort }) }
+  const call = { ...(scrubbed as Record<string, unknown>), prompt: withFirstLines(prompt, ask) } as T
+  return { call, ...ask }
+}
+
+/**
+ * The refusal of a call whose fields and its own first lines name two different Codex models
+ * (`TWO_NAMES_DENY`) or two different Codex efforts (`TWO_EFFORTS_DENY`), as `moveCodexName` finds
+ * it; undefined for every other call. Design D8: these two are refused in every mode, so the hook
+ * gives them before the refusal of a `model` field outside Bypass.
+ */
+export function fieldConflict<T extends object>(given: T): string | undefined {
+  const deny = moveCodexName(given).deny
+  return deny === TWO_NAMES_DENY || deny === TWO_EFFORTS_DENY ? deny : undefined
+}
+
+/** Whether an Agent call is of the Codex type and has `model`, or an `effort` only Codex has (every value but low, medium, high and xhigh). */
+export function hasCodexField(given: object): boolean {
+  const e = given as Record<string, unknown>
+  if (e.subagent_type !== CODEX_TYPE) return false
+  return Object.prototype.hasOwnProperty.call(e, 'model') || isCodexOnlyEffort(e.effort)
+}
+
+/**
+ * The call with `model` and any Codex-only effort removed, for the Codex type only; the call as
+ * given, the same object, when it has neither. It reads nothing it can fail on.
  */
 export function scrubCodexCall<T extends object>(given: T): T {
   const e = given as Record<string, unknown>
@@ -106,12 +235,6 @@ export function scrubCodexCall<T extends object>(given: T): T {
     out[k] = e[k]
   }
   return out as T
-}
-
-/** What a call kept (`takeCodexName`), as an agent carries it (`codexAsk`); undefined when nothing was kept. */
-export function codexAskOf(taken: TakenName<unknown>): { model?: string; effort?: string } | undefined {
-  if (taken.model === undefined && taken.effort === undefined) return undefined
-  return { ...(taken.model === undefined ? {} : { model: taken.model }), ...(taken.effort === undefined ? {} : { effort: taken.effort }) }
 }
 
 /** The checked names of a list, sorted and without duplicates; every failing name left out. */

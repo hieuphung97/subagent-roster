@@ -14,6 +14,7 @@ import { logCall, wordsOf, type RosterAgent } from './agent'
 import { call, type BrokerLink } from './broker'
 import { SHAPES, type AgentCreated } from './contract.gen'
 import { mismatch } from './ensure'
+import { followQueue } from './facts'
 import { beginTurn, newTranscript } from './transcript'
 
 /** What a find read: the created ids, a create that ran nothing (or ended at once), or no answer. */
@@ -78,6 +79,7 @@ export function recordCreated(a: RosterAgent, body: AgentCreated): void {
   a.isEndRead = undefined
   const kept = a.transcript.lines
   a.transcript = newTranscript(body.threadId, 0)
+  followQueue(a, 0)
   a.transcript.lines.push(...kept)
   beginTurn(a.transcript, body.turnId)
 }

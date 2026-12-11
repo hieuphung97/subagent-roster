@@ -100,8 +100,8 @@ import { describeVerdict, evaluate, isEnabled, verdictColor } from './gate'
 import { currentLink, runEnsure } from './link'
 import { tryVersionField } from './register'
 import { readMarker } from './pair'
-import { accountId, accountsSection, hhmm, pressOf, type AccountWrite, type PaneUi, type PressKind } from './paneaccounts'
-import { agentsSection, type NativeAgent } from './paneagents'
+import { accountId, accountsSection, hhmm, pressOf, resetAt, type AccountWrite, type PaneUi, type PressKind } from './paneaccounts'
+import { agentsSection, isDoneRow, type NativeAgent } from './paneagents'
 import { clearAccount, failedLine, msOf, NO_BROKER_LINE, orderAccounts, readAccounts, readCodexModels, readSessionAgents, readSettings, removeAccount, setReturn, SIGNIN_ENDED_LINE, switchAccount, writeSettings, type PaneRead } from './paneclient'
 import { paneContextOf, setPaneContext } from './paneidentity'
 import { bounded, makeLane, type After, type Lane, type Outcome } from './panelane'
@@ -643,7 +643,7 @@ export function readyWords(v: AccountsView, vendor?: string): string {
 
 /**
  * "Next reset" (design 2, O1): over the accounts whose state is a limit, the earliest reset time
- * Accounts draws ("limit · resets HH:MM"), then how many accounts are at a limit ("HH:MM · N
+ * Accounts draws ("limit · resets HH:MM", or "limit · resets Dec 6 HH:MM" on another day), then how many accounts are at a limit ("HH:MM · N
  * account(s)"); "none" when no account is; "none known" when one is and none has a reset time.
  */
 export function nextResetLine(v: AccountsView): string {
@@ -651,7 +651,8 @@ export function nextResetLine(v: AccountsView): string {
   if (limited.length === 0) return 'none'
   const times = limited.map((a) => msOf(a.limitUntilMs)).filter((ms): ms is number => ms !== undefined && hhmm(ms) !== undefined)
   if (times.length === 0) return 'none known'
-  return joinFields([hhmm(Math.min(...times))!, `${limited.length} ${limited.length === 1 ? 'account' : 'accounts'}`])
+  // Release 1.1, P9a-4: a reset on another day than the read's reads its day too.
+  return joinFields([resetAt(Math.min(...times), msOf(v.readAtMs))!, `${limited.length} ${limited.length === 1 ? 'account' : 'accounts'}`])
 }
 
 /** The version: the release marker's version and source, else `development build`. */
@@ -688,7 +689,8 @@ export function rosterLine(g: RosterGate | null, options: Options): string {
   const first = `${modeWord(isPoolMode(currentSettings(options)))} mode${accounts === undefined ? '' : ` · ${readyWords(accounts)}`}.`
   const off = capabilitiesOff(g)
   if (off === 0) return first
-  return `${first} ${off === 1 ? '1 capability is' : `${off} capabilities are`} off: Overview, Details.`
+  // Release 1.1, P9a-5 (answer 10): the count and a pointer; no section is named as a capability.
+  return `${first} ${off === 1 ? '1 capability is' : `${off} capabilities are`} off (see Details).`
 }
 
 /** What Overview and its Details draw from. */
@@ -758,7 +760,7 @@ function overviewSection(st: PaneStyle, isPool: boolean, d: OverviewData) {
     ])
   }
   const mine = [...agents.values()]
-  const running = mine.filter((a) => !a.isEnded).length
+  const running = mine.filter((a) => !isDoneRow(a)).length
   const done = mine.length - running
   const { accounts } = d
   const agentsWords = joinFields([`${running} running`, `${done} done`])

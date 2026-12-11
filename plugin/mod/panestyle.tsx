@@ -38,6 +38,10 @@
 // never `backgroundColor`, `inverse` or `color="suggestion"` (they draw nothing, or blue only with
 // the focus). Everywhere: never a colour that is not a theme key. A tab made active by `inverse`
 // drew wrongly on the terminal (frame `02-p2-open`).
+//
+// Plan A2 (each account's usage limits): an account's short limits (`AccountRowEntry.limits`) are
+// one grey line under its row on the terminal, starting under the name and never a press; on
+// Desktop they end the grey caption under the name.
 
 import type { EngineInterface, RenderChildren } from 'claude-code'
 
@@ -383,6 +387,8 @@ export type AccountRowEntry = AccountEntry & {
   title?: string
   /** Desktop (part B2): the caption line under the name: the system entry's address and the plan, as the one-line row drew them after the name; none when not given or empty. */
   caption?: string
+  /** Plan A2: the account's short limits, "5h 41% · 7d 12%"; none when it has no window named by its length. */
+  limits?: string
 }
 
 /**
@@ -515,10 +521,11 @@ export function paneStyle(ui: StyleUi, surface: string) {
    * `accountRow`'s Desktop row (J1 with L3b): the `plain` name Button, labelled "N. name" whole
    * (`dimColor` when off), and under it the caption (`caption`) inside a Box `paddingLeft` "xs", so
    * that its left edge meets the Button's label; the short state at the right, grey in every state
-   * (item 412). With no caption the row is one line.
+   * (item 412). With no caption the row is one line. Plan A2: the short limits (`limits`) end the
+   * caption, after what it holds (" · " between), or are the caption when it holds nothing.
    */
   const accountTwoLine = (a: AccountRowEntry): RenderChildren[] => {
-    const caption = a.caption ?? ''
+    const caption = joinFields([a.caption ?? '', a.limits ?? ''].filter((f) => f !== ''))
     return [
       twoLine(
         a.stateKey,
@@ -682,7 +689,12 @@ export function paneStyle(ui: StyleUi, surface: string) {
      * "…"), then the state in grey, right-aligned at column `LINE_MAX`, at least one space after the
      * name; an entry that is off has no mark and is all grey. Desktop (part B2): two lines, as the
      * probe's J1 with L3b: the name Button "N. `title`" over the grey caption (`caption`), the state
-     * at the right, grey (`accountTwoLine`).
+     * at the right, grey (`accountTwoLine`), the short limits ending the caption.
+     *
+     * Plan A2, on the terminal: when `limits` is set, ONE grey Text under the row, starting under
+     * the name (`4 + numberWidth + 2` spaces), in a column Box keyed `limits-<vendor>-<n>` (from
+     * `stateKey`), as `wrap` keys its line. It is not a Button and not inside the row's; a press on
+     * the row opens the account.
      */
     accountRow: (a: AccountRowEntry): RenderChildren[] => {
       if (!isTerminal) return accountTwoLine(a)
@@ -698,6 +710,13 @@ export function paneStyle(ui: StyleUi, surface: string) {
           {partText({ text: name, tone: a.isOn ? 'plain' : 'grey' })}
           {partText({ text: `${' '.repeat(pad)}${a.words}`, tone: 'grey' })}
         </Button>,
+        ...(a.limits === undefined
+          ? []
+          : [
+              <Box key={a.stateKey.replace(/^state-/, 'limits-')} flexDirection="column">
+                {partText({ text: `${' '.repeat(lead)}${a.limits}`, tone: 'grey' })}
+              </Box>,
+            ]),
       ]
     },
 
@@ -992,7 +1011,7 @@ export function paneStyle(ui: StyleUi, surface: string) {
     wrap,
 
     /**
-     * An open account's window ("five_hour: 100% used, …"). Terminal: exactly `wrap(key, text,
+     * An open account's window ("5-hour limit: 100% used, …"). Terminal: exactly `wrap(key, text,
      * 'grey')`. Desktop: a space-between row, as `pair`: the window's name with its ":" left, the
      * rest right in grey; a sentence with no ": " is one grey Text. No word is added or dropped.
      */

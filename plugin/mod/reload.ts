@@ -71,6 +71,7 @@ import type { HandbackState } from './handback'
 import type { RosterSessionRecord } from '../types/index.d.ts'
 import { parkAgent, recordNoRecord, recordStateEnd } from './stop'
 import { brokerEnd } from './agentline'
+import { factsOf, type TokenFacts } from './facts'
 import { canAct } from './capability'
 import { isReloadedInstance, startHeartbeat } from './session'
 import { CODEX_WORDS, isStepText, newTranscript, stepText, type Running, type UnsureWhy, type Words } from './transcript'
@@ -178,11 +179,12 @@ export type AgentCarry = {
    * and only when set, restored only beside `engine: 'claude'`: the continues this Claude turn started
    * (`continues`), the broker's park of a refusal that ended the turn (`brokerParked`), and the
    * refusal of a continue in flight or not yet posted (`refusal`; `final` is then left out, so the new
-   * instance posts the same turn again instead of emitting the refused text).
+   * instance posts the same turn again instead of emitting the refused text). A mode refusal keeps
+   * its `mode` mark (A5a Task 9), so its continue names `auto` again.
    */
   continues?: number
   brokerParked?: true
-  refusal?: { turnId: string; text: string; usage: unknown }
+  refusal?: { turnId: string; text: string; usage: unknown; mode?: true }
   /**
    * What the person was told of the Claude agent's moves and skips (claude-pool step 2, Task 5), each
    * written only for a Claude agent and only when set, restored only beside `engine: 'claude'`: the
@@ -201,6 +203,20 @@ export type AgentCarry = {
   backgroundJobs?: true
   awaitingWake?: true
   /**
+   * A5a Task 8 (design D5): the mod's record of the Claude worker's mode and its three marks, each
+   * written only for a Claude agent and only when set, restored only beside `engine: 'claude'`. So a
+   * reload while a worker runs in Auto after a change sends no `bypassPermissions` for its next turn,
+   * and an Up in flight at the reload stays unsure. `modeAskedAt` is not carried, nor is
+   * `modeUnverified`: every restore of a Claude record sets it (fix round 1, T8-1), and a record
+   * with no `workerMode` (written before it existed) is restored as `bypassPermissions` (T8-7).
+   */
+  workerMode?: 'bypassPermissions' | 'auto'
+  /** Fix round 3 (T8-20): the mode the last spawn named; a record written before it has the carried `workerMode` in its place. */
+  spawnMode?: 'bypassPermissions' | 'auto'
+  sawNotBypass?: true
+  downOwed?: true
+  upUnsure?: true
+  /**
    * The line under the Agent row (desktop plan, Task K1), each written only when set: the spawn
    * time, the end time, the end state and the moved flag. The flag names no account.
    */
@@ -208,6 +224,13 @@ export type AgentCarry = {
   endedAtMs?: number
   endState?: 'done' | 'failed' | 'stopped'
   isMoved?: true
+  /**
+   * A4: the facts on the record (`facts.ts`), each written only when set: the model and the effort
+   * the engine named, and the token facts. A carry with no token facts is restored with none.
+   */
+  runModel?: string
+  runEffort?: string
+  tokenFacts?: TokenFacts
   finalEmitted: boolean
   final?: { text: string; usage: unknown; end?: FinalEnd }
   handback?: HandbackState
@@ -218,8 +241,11 @@ export type AgentCarry = {
   turnSettings?: TurnSettings
   turnParentMode?: string
   isAutoSwitched?: boolean
-  /** A turn spawned but not yet started (a resume the old instance took: the Task 5d remediation, R3). */
-  pending?: PendingTurn
+  /**
+   * A turn spawned but not yet started (a resume the old instance took: the Task 5d remediation, R3).
+   * Its spawn period is this instance's alone and is never carried (A5a Task 8, fix round 4).
+   */
+  pending?: Omit<PendingTurn, 'period'>
   transcript: {
     rootThread: string
     turnId?: string
@@ -285,15 +311,23 @@ export function carryOf(a: RosterAgent): AgentCarry | undefined {
     ...(isClaude && a.kind !== undefined ? { kind: a.kind } : {}),
     ...(isClaude && a.continues !== undefined ? { continues: a.continues } : {}),
     ...(isClaude && a.brokerParked === true ? { brokerParked: true as const } : {}),
-    ...(refusal === undefined ? {} : { refusal: { turnId: refusal.turnId, text: refusal.text, usage: refusal.usage } }),
+    ...(refusal === undefined ? {} : { refusal: { turnId: refusal.turnId, text: refusal.text, usage: refusal.usage, ...(refusal.mode === true ? { mode: true as const } : {}) } }),
     ...(isClaude && a.accountSeq !== undefined ? { accountSeq: a.accountSeq } : {}),
     ...(isClaude && a.accountRows !== undefined ? { accountRows: a.accountRows.filter(([, line]) => !isNamingLine(line)).map(([id, line]): [string, string] => [id, line]) } : {}),
     ...(isClaude && a.backgroundJobs === true ? { backgroundJobs: true as const } : {}),
     ...(isClaude && a.awaitingWake === true ? { awaitingWake: true as const } : {}),
+    ...(isClaude && a.workerMode !== undefined ? { workerMode: a.workerMode } : {}),
+    ...(isClaude && a.spawnMode !== undefined ? { spawnMode: a.spawnMode } : {}),
+    ...(isClaude && a.sawNotBypass === true ? { sawNotBypass: true as const } : {}),
+    ...(isClaude && a.downOwed === true ? { downOwed: true as const } : {}),
+    ...(isClaude && a.upUnsure === true ? { upUnsure: true as const } : {}),
     ...(a.spawnedAtMs === undefined ? {} : { spawnedAtMs: a.spawnedAtMs }),
     ...(a.endedAtMs === undefined ? {} : { endedAtMs: a.endedAtMs }),
     ...(a.endState === undefined ? {} : { endState: a.endState }),
     ...(a.isMoved === true ? { isMoved: true as const } : {}),
+    ...(a.runModel === undefined ? {} : { runModel: a.runModel }),
+    ...(a.runEffort === undefined ? {} : { runEffort: a.runEffort }),
+    ...(a.tokenFacts === undefined ? {} : { tokenFacts: JSON.parse(JSON.stringify(a.tokenFacts)) as TokenFacts }),
     finalEmitted: a.finalEmitted,
     ...(a.final === undefined || refusal !== undefined ? {} : { final: { text: a.final.text, usage: a.final.usage, ...(a.final.end === undefined ? {} : { end: a.final.end }) } }),
     ...(a.handback === undefined ? {} : { handback: a.handback }),
@@ -304,7 +338,7 @@ export function carryOf(a: RosterAgent): AgentCarry | undefined {
     ...(a.turnSettings === undefined ? {} : { turnSettings: a.turnSettings }),
     ...(a.turnParentMode === undefined ? {} : { turnParentMode: a.turnParentMode }),
     isAutoSwitched: a.isAutoSwitched === true,
-    ...(a.pending === undefined ? {} : { pending: { ...a.pending } }),
+    ...(a.pending === undefined ? {} : { pending: carriedPending(a.pending) }),
     transcript: {
       rootThread: t.rootThread,
       ...(t.turnId === undefined ? {} : { turnId: t.turnId }),
@@ -396,7 +430,7 @@ export function restoreCarry(x: unknown): RosterAgent | undefined {
   if (isClaude && count(t.parksDue) !== undefined) tr.parksDue = count(t.parksDue)
   if (isClaude && typeof t.pendingContinue === 'string') tr.pendingContinue = t.pendingContinue
   const r = isClaude ? obj(e.refusal) : undefined
-  const pendingRefusal = r !== undefined && typeof r.turnId === 'string' && typeof r.text === 'string' ? { turnId: r.turnId, text: r.text, usage: obj(r.usage) ?? null } : undefined
+  const pendingRefusal = r !== undefined && typeof r.turnId === 'string' && typeof r.text === 'string' ? { turnId: r.turnId, text: r.text, usage: obj(r.usage) ?? null, ...(r.mode === true ? { mode: true as const } : {}) } : undefined
   const continues = isClaude ? count(e.continues) : undefined
   // What the person was told of its moves and skips (claude-pool step 2, Task 5): a Claude agent's only.
   const accountSeq = isClaude ? count(e.accountSeq) : undefined
@@ -437,10 +471,22 @@ export function restoreCarry(x: unknown): RosterAgent | undefined {
     ...(accountRows === undefined ? {} : { accountRows }),
     ...(isClaude && e.backgroundJobs === true ? { backgroundJobs: true as const } : {}),
     ...(isClaude && e.awaitingWake === true ? { awaitingWake: true as const } : {}),
+    // A5a Task 8, fix round 1 (T8-7): a Claude record written before these fields existed has the
+    // mode `bypassPermissions` until its next start names one (the plan). (T8-1): every restored
+    // Claude record is unverified until the broker answers a mode request or a start.
+    ...(isClaude ? { workerMode: e.workerMode === 'auto' ? ('auto' as const) : ('bypassPermissions' as const), modeUnverified: true as const } : {}),
+    // Fix round 3 (T8-20): the mode the last spawn named; for a record written before the field, the carried `workerMode`.
+    ...(isClaude ? { spawnMode: e.spawnMode === 'auto' || e.spawnMode === 'bypassPermissions' ? e.spawnMode : e.workerMode === 'auto' ? ('auto' as const) : ('bypassPermissions' as const) } : {}),
+    ...(isClaude && e.sawNotBypass === true ? { sawNotBypass: true } : {}),
+    ...(isClaude && e.downOwed === true ? { downOwed: true } : {}),
+    ...(isClaude && e.upUnsure === true ? { upUnsure: true } : {}),
     ...(time(e.spawnedAtMs) === undefined ? {} : { spawnedAtMs: time(e.spawnedAtMs) }),
     ...(time(e.endedAtMs) === undefined ? {} : { endedAtMs: time(e.endedAtMs) }),
     ...(e.endState === 'done' || e.endState === 'failed' || e.endState === 'stopped' ? { endState: e.endState } : {}),
     ...(e.isMoved === true ? { isMoved: true as const } : {}),
+    ...(str(e.runModel) === undefined ? {} : { runModel: str(e.runModel) }),
+    ...(str(e.runEffort) === undefined ? {} : { runEffort: str(e.runEffort) }),
+    ...(factsOf(e.tokenFacts) === undefined ? {} : { tokenFacts: factsOf(e.tokenFacts) }),
     transcript: tr,
     approvals: [],
     finalEmitted: e.finalEmitted === true,
@@ -469,6 +515,12 @@ export function restoreCarry(x: unknown): RosterAgent | undefined {
 function workflowRefOf(x: unknown): WorkflowRef | undefined {
   const w = obj(x)
   return w !== undefined && typeof w.runId === 'string' && typeof w.agentIndex === 'number' ? { runId: w.runId, agentIndex: w.agentIndex } : undefined
+}
+
+/** A pending turn as it is carried: without its spawn period, which is this instance's alone (A5a Task 8, fix round 4). */
+function carriedPending(p: PendingTurn): Omit<PendingTurn, 'period'> {
+  const { period: _period, ...carried } = p
+  return carried
 }
 
 /** A carried pending turn (a resume's prompt, mode and settings), or undefined when it is not of that shape. */

@@ -6,8 +6,8 @@
 //   vendor's list, starts THAT vendor's sign-in at once: ONE `POST /signins` with `again` false, no
 //   key, and the session's own config folder as `configDir` (`$.env.get`, as `roster.ts` reads it),
 //   or no `configDir` for the default login. No identity is asked for or sent with it (S6). There
-//   is no vendor step and no `Select`. The pane draws no pool note (owner item 337): the
-//   `accounts add` command says it once; the broker's checks of the sign-in (S1, S2) are unchanged.
+//   is no vendor step and no `Select`. Neither the pane nor the `accounts add` command shows a
+//   pool note (owner items 337, 419, 420); the broker's checks of the sign-in (S1, S2) are unchanged.
 // - "Sign in again…" (`againAction`), drawn only inside an open account that is not a system
 //   entry, sends ONE `POST /signins` with `again` true and that account's key, read from the view.
 //   The key is never drawn. Its press closes the open account: the sign-in's end draws the lists.

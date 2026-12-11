@@ -26,9 +26,10 @@ import { capabilityMatrix, doctorLines, fullStatusLine, needsLine, noteCodexRepo
 import { lastHealthCodex } from './ensure'
 import { rowLinesOf, waitLineOf } from './accountline'
 import { agents, eventLog, voidNobodyReadings } from './agent'
-import { codexTail, railBody, rowBody } from './agentrow'
+import { firstLine, railBody, rowBody } from './agentrow'
+import { shownEffort, shownModel, tokenCount } from './facts'
 import { registerAgentLine } from './agentline'
-import { noBackticks } from './safe'
+import { noBackticks, stripUnsafe } from './safe'
 import { toolLines, toolRowsOf, viewNow, type ToolLine } from './toolrows'
 import { writeLine } from './eventlog'
 import { runEnsure, setCoreSwap } from './link'
@@ -42,6 +43,7 @@ import { instanceReadState, isReloadRecord, noteReloaded, noteSessionStart, note
 import { beginAdoption, carryAtStart, OWNER_TAG, persist, settleAdoption, skipAdoption } from './reload'
 import { isM2cProbeOn, probeFirst, probeSessionStart } from './m2cprobe'
 import { isProbeOn, logRender, REMOTE_SURFACES, REMOTE_TOOL } from './render'
+import { isRelease, releaseOptions } from './options'
 
 
 // The carrier's rows (Task 5f.4, report F5a; row 119). Each carrier call is an ordinary MCP tool
@@ -202,7 +204,11 @@ async function unfinishedLine($: EngineInterface, options: Parameters<Register>[
   return `${n} sign-in ${n === 1 ? 'folder' : 'folders'} that did not finish ${n === 1 ? 'is' : 'are'} kept in Roster's store.`
 }
 
-export const register: Register = (on, options) => {
+export const register: Register = (on, given) => {
+  // A7 (`options.ts`): first, before any hook is registered or any option read. In a release every
+  // reader below, and every registration a probe switch decides, sees `codexModel` and `codexEffort`
+  // alone.
+  const options = releaseOptions(given, isRelease())
   on('session.start', async ($, e, next) => {
     // The adoption is pending from here until `carryAtStart` decides (the Task 5d remediation, R2): a
     // step, a resume or a new spawn's link that reaches this instance meanwhile waits for it.
@@ -419,27 +425,35 @@ export const register: Register = (on, options) => {
 
   // The agent row (`agentrow.ts`): a rewritten agent's row draws its kind and progress summary, time
   // and tokens in mode 2 (step 4, T1, part B). A Codex agent's row (step 4, T6, B-c) draws `Codex` in
-  // the kind's place, its model and its waiting steers, in either mode. Any other Claude agent's row
-  // draws `Claude` there, in either mode (owner item 259). An agent the model named keeps the engine's
-  // row, which draws its name in the type's place: the row's own `name` decides, not the mod's record,
-  // so the order of a spawn's reply and its first step cannot change it (fix round 2). A name equal
-  // to the agentId is the engine's own for a background agent spawned with none (measurement row 99).
+  // the kind's place and its waiting steers, in either mode. Any other Claude agent's row draws
+  // `Claude` there, in either mode (owner item 259). An agent the model named is decided by the row's
+  // own `name`, not the mod's record, so the order of a spawn's reply and its first step cannot change
+  // it (fix round 2). A name equal to the agentId is the engine's own for a background agent spawned
+  // with none (measurement row 99).
   // Pane P5: the row draws the agent's creation mode, never the current one: an agent the pool mode
   // rewrote keeps its kind on its record (`kind`), and only such an agent has one.
-  // Track D, Task K3: on `desktop` the body is `railBody`'s, `<kind>  <label>`; elsewhere `rowBody`'s.
+  // Track D, Task K3: on `desktop` the body is `railBody`'s, `<kind>  <label>`, and a named agent's
+  // rail row is passed on (decision 0010, section 3.2, limit 17; A4 keeps it); elsewhere `rowBody`'s.
+  // Plan A4, Task 5: on the terminal a named Roster agent's row is the mod's, its name (first line,
+  // made safe, trimmed; the kind word when that is empty) in the kind's place. The right part reads
+  // the record (`facts.ts`): the model the engine named, the effort, the count. Not `e.props.tokenCount`.
   on('ui.render', { component: 'AgentRow' }, async ($, e, next) => {
     if (e.component !== 'AgentRow') return next(e)
     const a = agents.get(e.props.id)
-    if (a === undefined || (e.props.name !== undefined && e.props.name !== e.props.id)) return next(e)
+    if (a === undefined) return next(e)
+    const isNamed = e.props.name !== undefined && e.props.name !== e.props.id
     const isCodex = a.engine !== 'claude'
-    const word = a.kind !== undefined ? a.kind : CLAUDE_CARRIER_NAME
+    const word = isCodex ? 'Codex' : a.kind !== undefined ? a.kind : CLAUDE_CARRIER_NAME
     // Track D, Task K3: on `desktop` the rail's row is `<kind>  <label>` only, with no clock read.
-    if (e.surface === 'desktop') return next({ ...e, props: { ...e.props, body: railBody(isCodex ? 'Codex' : word, e.props.label, isCodex) } })
+    if (e.surface === 'desktop') return isNamed ? next(e) : next({ ...e, props: { ...e.props, body: railBody(word, e.props.label, isCodex) } })
     // A clock that refuses (claude-pool step 4, T2): logged once, and the row passed on.
     const now = await viewNow($, 'render')
+    if (now === undefined) return next(e)
+    const name = isNamed ? noBackticks(stripUnsafe(firstLine(e.props.name) ?? '')).trim() : ''
     // The Codex label is text Codex controls: both helpers (clause 9; `rowBody` applies `stripUnsafe`).
-    const body = isCodex ? rowBody('Codex', { ...e.props, label: noBackticks(e.props.label) }, now ?? 0, codexTail(a.brokerId === undefined ? undefined : (a.runModel ?? a.model), a.queued?.length ?? 0)) : rowBody(word, e.props, now ?? 0)
-    return next(now === undefined ? e : { ...e, props: { ...e.props, body } })
+    const info = isCodex ? { ...e.props, label: noBackticks(e.props.label) } : e.props
+    const body = rowBody(name === '' ? word : name, info, now, { model: shownModel(a), effort: shownEffort(a), tokens: tokenCount(a), queued: a.queued?.length ?? 0 })
+    return next({ ...e, props: { ...e.props, body } })
   }).catch(($, e, next) => next(e))
 
   // The pane (pane plan, Task P3): its four sections, read only (`pane.tsx`).

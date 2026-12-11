@@ -5,8 +5,10 @@
 // sent explicitly, so a stale `~/.codex/config.toml` model never wins. No default and no usable
 // override: nothing is sent and a line says so. A Claude alias is never translated or sent.
 //
-// Effort: `codexEffort` as is when set; otherwise the Agent call's level when the chosen model
-// supports it; otherwise that model's `defaultReasoningEffort`.
+// Effort (release 1.1, owner item 446 (3)): a Codex-only effort the call named; else the Agent
+// call's level when the chosen model supports it; else `codexEffort` as is when set; else that
+// model's `defaultReasoningEffort`. So a call's low to xhigh comes before the option, and a level
+// the local list does not offer falls back to the option.
 //
 // When the list cannot be read, only what the user set is sent, with a line saying so.
 //
@@ -19,8 +21,8 @@
 //
 // Way H (pane P6): a Codex model name the Agent call named (`codexname.ts`) takes `codexModel`'s
 // place and is sent as named, listed here or not: the broker refuses a name no enabled account
-// lists. Its effort: the call's Codex-only effort, else `codexEffort`, else the call's level as
-// asked (the broker picks an account whose model offers it, or refuses with the levels), else the
+// lists. Its effort: the call's Codex-only effort, else the call's level, sent as asked even when
+// this list does not offer it (so the option never takes its place), else `codexEffort`, else the
 // named model's default when this list holds it. A Codex-only effort the call named (`minimal`,
 // `max`) is sent as named in every case: the broker refuses `max` with the chosen model's levels.
 
@@ -94,7 +96,7 @@ export function chooseModel(read: ModelListRead, codexModel: unknown, codexEffor
   const asLevel = typeof agentEffort === 'string' ? agentEffort : undefined
   if (asked.model !== undefined) {
     const named = read.ok ? findModel(read.models, asked.model) : undefined
-    return { model: asked.model, effort: asked.effort ?? setting(codexEffort) ?? asLevel ?? vendorEffort(named?.defaultReasoningEffort), lines: [] }
+    return { model: asked.model, effort: asked.effort ?? asLevel ?? setting(codexEffort) ?? vendorEffort(named?.defaultReasoningEffort), lines: [] }
   }
   const override = configuredName(codexModel)
   const effortOverride = asked.effort ?? setting(codexEffort)
@@ -122,12 +124,11 @@ export function chooseModel(read: ModelListRead, codexModel: unknown, codexEffor
   }
 
   let effort = effortOverride
-  if (effort === undefined && entry !== undefined) {
-    const asked = typeof agentEffort === 'string' ? agentEffort : undefined
+  if (asked.effort === undefined && entry !== undefined) {
     effort =
-      asked !== undefined && entry.supportedReasoningEfforts.includes(asked)
-        ? asked
-        : vendorEffort(entry.defaultReasoningEffort)
+      asLevel !== undefined && entry.supportedReasoningEfforts.includes(asLevel)
+        ? asLevel
+        : (effortOverride ?? vendorEffort(entry.defaultReasoningEffort))
   }
   return { model: entry?.model, effort, lines }
 }

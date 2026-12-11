@@ -48,7 +48,7 @@
 
 import type { EngineInterface, Timer } from 'claude-code'
 
-import { noteAccountsOf } from './accountline'
+import { noteFoldedOf } from './accountline'
 import { eventLog, logCall, markStopInFlight, resolveAgent, wordsOf, type Creation, type RosterAgent } from './agent'
 import { call, describe, type BrokerLink, type Reply } from './broker'
 import { MAX_WAIT_SECS, SHAPES, type AgentEnded, type AgentEventsPage, type AgentParked, type AgentState } from './contract.gen'
@@ -60,6 +60,7 @@ import { canAct } from './capability'
 import { endAs } from './agentline'
 import { ambiguityText, hasCodexAgent, resolveTarget } from './steer'
 import { CODEX_WORDS, describeLeftovers, ingest, isCleanPark, parkDoubt, type Words } from './transcript'
+import { noteFacts } from './facts'
 
 /** How long a stop waits for `agent/ended`: 5 s interrupt, 5 s archive, 10 s rounds, and margin. */
 export const STOP_WAIT_MS = 25_000
@@ -184,6 +185,9 @@ export async function awaitEnd($: EngineInterface, a: RosterAgent, link: BrokerL
     const wait = Math.max(1, Math.min(MAX_WAIT_SECS, Math.ceil((deadline - now) / 1000)))
     const p = await call<AgentEventsPage>($, link, 'GET', `/agents/${a.brokerId}/events?after=${cursor}&wait=${wait}`)
     if (p.kind === 'ok' && mismatch(SHAPES.AgentEventsPage, p.body) === undefined) {
+      // A4 (feature fix round 2, F4): the broker drops what this poll passes, and no reader may come
+      // after the end, so the page's facts are noted before the end is taken.
+      noteFacts(a, p.body.events, cursor)
       const ev = p.body.events.map((x) => x.data).find(isAgentEnded)
       if (ev !== undefined) return ended(ev)
       const c = Number(p.body.cursor)
@@ -299,9 +303,15 @@ export async function parkAgent($: EngineInterface, options: Options, a: RosterA
     const p = await call<AgentEventsPage>($, link, 'GET', `/agents/${a.brokerId}/events?after=${after}&wait=${wait}`)
     if (p.kind === 'ok' && mismatch(SHAPES.AgentEventsPage, p.body) === undefined) {
       const fresh = p.body.events.filter((x) => Number(x.seq) > a.transcript.cursor)
-      if (fresh.length > 0) ingest(a.transcript, Math.max(after, a.transcript.cursor), fresh, wordsOf(a), a.workflow !== undefined)
-      // A move or a skip this page told (claude-pool step 2, Task 5): a toast, never a line.
-      await noteAccountsOf($, a)
+      if (fresh.length > 0) {
+        const from = Math.max(after, a.transcript.cursor)
+        // A4 (feature fix round 1, I2): the next carrier reads after these events, so their facts are noted here.
+        noteFacts(a, fresh, from)
+        ingest(a.transcript, from, fresh, wordsOf(a), a.workflow !== undefined)
+      }
+      // A move or a skip this page told (claude-pool step 2, Task 5): a toast, never a line. A5a Task
+      // 10 (fix round 1, T10-2): its blocks first, in this step, for the call that serves now.
+      await noteFoldedOf($, a)
       const data = p.body.events.map((x) => x.data)
       const ended = data.find(isAgentEnded)
       if (ended !== undefined) {

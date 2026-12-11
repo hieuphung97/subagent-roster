@@ -70,6 +70,7 @@ import { resolveLost } from './created'
 import { stripUnsafe } from './safe'
 import { hasSessionEnded } from './session'
 import { brokerEnd } from './agentline'
+import { factsOf } from './facts'
 
 /** How long a hand-over waits for its claim (the broker's window; decision 0003 §5: about 160 s). */
 export const HANDOVER_WINDOW_MS = 160_000
@@ -360,6 +361,10 @@ export function handOverState(a: RosterAgent): Record<string, unknown> {
     mode: a.mode,
     model: a.model ?? null,
     effort: a.effort ?? null,
+    // A4: the facts on the record: the model and the effort the engine named, and the token facts.
+    runModel: a.runModel ?? null,
+    runEffort: a.runEffort ?? null,
+    tokenFacts: a.tokenFacts ?? null,
     firstTier: a.firstTier ?? null,
     firstAllowlist: a.firstAllowlist ?? null,
     isNetworkLimited: a.isNetworkLimited === true,
@@ -786,6 +791,10 @@ export function restoreClaimed(a: RosterAgent, c: ClaimedAgent): void {
   a.cwd = str(s.cwd) ?? a.cwd
   a.model = str(s.model) ?? a.model
   a.effort = str(s.effort) ?? a.effort
+  // A4: the facts ride the hand-over; a state with none leaves the record with none.
+  a.runModel = str(s.runModel) ?? a.runModel
+  a.runEffort = str(s.runEffort) ?? a.runEffort
+  a.tokenFacts = factsOf(s.tokenFacts)
   a.firstTier = s.firstTier === 'full' || s.firstTier === 'sandboxed' ? s.firstTier : c.tier === 'full' ? 'full' : 'sandboxed'
   a.firstAllowlist = str(s.firstAllowlist) ?? a.firstAllowlist
   a.isNetworkLimited = s.isNetworkLimited === true

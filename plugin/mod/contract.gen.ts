@@ -7,6 +7,9 @@ export const PROTOCOL_VERSION = 2 as const
 /** Longest long-poll slice the broker holds a request open for, in seconds. */
 export const MAX_WAIT_SECS = 20 as const
 
+/** The longest Auto rules a start carries, as the worker's JSON text `{"autoMode":{…}}`, in bytes (A5a, D11). */
+export const AUTO_RULES_MAX = 65536 as const
+
 /**
  * 200 of `steer`, `interrupt`, `approvals`, `inputs`: the broker passed it on.
  *
@@ -309,8 +312,9 @@ export type AgentEvent = {
   /**
    * One of the event bodies: [`ItemEvent`], [`ApprovalRequested`], [`InputRequested`],
    * [`AutoReviewEvent`], [`TurnEnded`], [`AgentEnded`], [`AgentParked`], [`AgentClaimed`], and,
-   * for a Claude agent only, [`SelfTurnStarted`]; [`AccountMoved`] and [`AccountSkipped`] for a
-   * Claude agent, and for a Codex agent of the pool (the Codex pool, part D). Its `type` names which.
+   * for a Claude agent only, [`SelfTurnStarted`] and [`WorkerBlocked`]; [`AccountMoved`] and
+   * [`AccountSkipped`] for a Claude agent, and for a Codex agent of the pool (the Codex pool,
+   * part D). Its `type` names which.
    */
   data: unknown
   /**
@@ -354,6 +358,11 @@ export type AgentEventsPage = {
  */
 export type AgentParked = {
   agentId: string
+  /**
+   * A5a, Task 6: `mode` on the park of a Claude worker whose change into `auto` did not take.
+   * Absent otherwise.
+   */
+  cause?: string | null
   /**
    * The park cannot say the agent's processes ended: its interrupt was not confirmed, a root or
    * child turn was still open when it completed, or its rounds did not finish clean.
@@ -532,6 +541,24 @@ export type AutoReviewEvent = {
 }
 
 /**
+ * The person's Auto rules (A5a, D11): Claude Code's `autoMode` settings key, joined from the
+ * layers `user`, `flag` and `policy`. The keys are the settings' own. Each list holds the
+ * entries as written, `"$defaults"` included; a present empty list is carried as empty. Absent
+ * means no layer set the key. The broker refuses an unknown key here (400), so nothing else of a
+ * person's settings reaches a worker (S17).
+ */
+export type AutoRules = {
+  allow?: string[] | null
+  /**
+   * `true` when one layer sets it `true`; else absent.
+   */
+  classifyAllShell?: boolean | null
+  environment?: string[] | null
+  hard_deny?: string[] | null
+  soft_deny?: string[] | null
+}
+
+/**
  * `POST /agents/claim` request body (decision 0003 §5, §8): a session claims an agent handed over
  * to it. Atomic and first-wins. 409 `not-handed-over` when no agent with this Claude agent id was
  * handed over from that Claude session id (none yet, another claim won, or the window passed).
@@ -611,6 +638,25 @@ export type ClaudeAgentKnown = {
    * The row's status: `active`, `detached`, or an end's.
    */
   status: string
+}
+
+/**
+ * `claude/model` (A4): the model id a Claude worker's first `system/init` named, when it is a
+ * model id. One for each worker of the agent (a resume, a continue or a move starts a new one),
+ * pushed at that frame, before any event of the worker's first served message. For the person's
+ * reading only: the mod never sends it as a model.
+ *
+ * Route: agent event data: claude/model.
+ */
+export type ClaudeModel = {
+  /**
+   * The model id the worker named.
+   */
+  model: string
+  /**
+   * Always `claude/model`.
+   */
+  type: string
 }
 
 /**
@@ -878,6 +924,10 @@ export type CodexUsage = {
  * Route: POST /agents/{id}/continue request body.
  */
 export type ContinueAgent = {
+  /**
+   * As [`CreateAgent::auto_rules`], for the worker this continue starts.
+   */
+  autoRules?: AutoRules
   claudeSandbox: ClaudeSandbox
   permissionMode?: string | null
   /**
@@ -899,6 +949,13 @@ export type CreateAgent = {
    * every other mode. Each request it raises carries `parityAsk: true`.
    */
   askCommands?: boolean | null
+  /**
+   * For a Claude agent (A5a, D11): the parent session's own Auto rules, joined from the
+   * settings layers `user`, `flag` and `policy`, which every worker this request starts gets
+   * as `--settings {"autoMode":…}` text. Absent means no rules. The text longer than
+   * [`AUTO_RULES_MAX`] bytes is 400 `auto-rules-too-long`. Ignored for a Codex agent.
+   */
+  autoRules?: AutoRules
   /**
    * For `engine: "claude"` ("The wake as native"): the worker may start background jobs and
    * stays alive past a turn's end while one runs. Absent means false: the worker gets Claude
@@ -954,8 +1011,8 @@ export type CreateAgent = {
   /**
    * Which agent runs it (decision 0008 §5 (b)): absent or `codex` is a Codex agent, `claude` a
    * Claude Code worker on one of the owner's own account folders. Any other value is 400. A
-   * Claude agent runs only in `bypassPermissions` with Claude's sandbox off (else 403
-   * `claude-needs-bypass`); it ignores `developerInstructions`, `denyRules` and
+   * Claude agent runs only in `bypassPermissions` or `auto` with Claude's sandbox off (else 403
+   * `claude-mode-refused`); it ignores `developerInstructions`, `denyRules` and
    * `askCommands`, and every later `StartTurn.cwd` (the worker keeps its create folder).
    */
   engine?: string | null
@@ -993,6 +1050,12 @@ export type CreditsView = {
  */
 export type ErrorBody = {
   /**
+   * With `claude-no-auto` only (A5a): the account's place among the Claude accounts of the
+   * pool, 1-based, the number the pane shows. Absent on every other error, and when the place
+   * cannot be read.
+   */
+  accountPosition?: number | null
+  /**
    * A stable machine-readable code where the contract names one (decision 0002 §14):
    * `no-active-turn`, `turn-active`, `profile-mismatch`, `engine-unavailable`,
    * `cwd-protected`, `project-untrusted`, `project-trust-unresolved`, `forbidden-peer`,
@@ -1004,8 +1067,16 @@ export type ErrorBody = {
    * not be recorded while a create or a resume booted it, or a follow-up's prompt could not
    * be written to it), `claude-unavailable` (503: its binary, account folder, user, folder or
    * `claude-tmp` folder is missing or not as required, or the worker could not start),
-   * `claude-needs-bypass` (403: not `bypassPermissions` with
-   * Claude's sandbox off), `not-limited` (409: a Claude agent's continue names a turn that
+   * `claude-mode-refused` (403: neither `bypassPermissions` nor `auto`, or Claude's sandbox
+   * on; A5a), `claude-no-auto` (502: a create or a turn start asked `auto` and the worker
+   * showed another mode; it was ended and no other account was tried; `accountPosition` names
+   * the account; A5a), `claude-park-unclean` (502: a turn start asked `auto` of a live worker,
+   * the change did not take, and the park for the mode left a process or could not tell; the
+   * agent stays parked, no worker was started, its `agent/parked` came first, and its next
+   * message resumes it; A5a, fix round 2), `auto-rules-too-long` (400: a Claude agent's `autoRules`, as the
+   * worker's JSON text, is longer than `AUTO_RULES_MAX` bytes; nothing was started; A5a),
+   * `agent-booting` (409: a Claude agent's mode change waited for its
+   * worker's boot past its bound; nothing was sent; A5a), `not-limited` (409: a Claude agent's continue names a turn that
    * is not its last limit-refused turn, or whose refusal ended at `none` or at a message;
    * claude-pool step 2, Task 3), `folder-busy` (409: a Claude agent's continue picked a
    * pool folder that another agent's move holds until its first request there is served;
@@ -1023,7 +1094,11 @@ export type ErrorBody = {
    * for this session) and `pool-busy` (503); and `accounts-out` (503: a create, Claude or Codex,
    * found every account of the vendor's pool that could serve the model at a usage limit that
    * has not passed, for the model or for the whole account; nothing was started; `untilMs`
-   * holds the earliest reset; item 302 (7)); for a Codex create that names a model or an
+   * holds the earliest reset; item 302 (7)); `codex-system-limit` (503: a Codex create that
+   * runs on the system ChatGPT account found that account at a usage limit that has not
+   * passed; nothing was started and no other account was tried; `untilMs` holds the reset and
+   * `otherAccounts` whether the pool holds another ChatGPT account that is switched on; A5a);
+   * for a Codex create that names a model or an
    * effort (decision 0009, way H; pane plan, Task P6), `codex-model-invalid` (400: the name is
    * not 1 to 128 characters of ASCII letters, digits and `. - _ : / @ +` with a letter or a digit
    * first; never echoed), `codex-models-unreadable` (503: no
@@ -1038,6 +1113,11 @@ export type ErrorBody = {
    */
   code?: string | null
   error: string
+  /**
+   * With `codex-system-limit` only (A5a): whether the pool holds a ChatGPT account, switched
+   * on, that is not the system login. Absent on every other error.
+   */
+  otherAccounts?: boolean | null
   protocolVersion: number
   /**
    * The same reason with no account label and no folder (pane plan, Task P2): the only part of
@@ -1045,8 +1125,9 @@ export type ErrorBody = {
    */
   safe?: string | null
   /**
-   * With `accounts-out` only: the earliest reset among the marks, in ms since the Unix epoch,
-   * as a string (64-bit). Absent on every other error.
+   * With `accounts-out`: the earliest reset among the marks; with `codex-system-limit` (A5a):
+   * the system ChatGPT account's reset. In ms since the Unix epoch, as a string (64-bit).
+   * Absent on every other error.
    */
   untilMs?: string | null
 }
@@ -1331,6 +1412,33 @@ export type LimitWindow = {
 }
 
 /**
+ * `POST /agents/{id}/mode` 200 (A5a, Task 6).
+ *
+ * Route: POST /agents/{id}/mode 200.
+ */
+export type ModeSet = {
+  agentId: string
+  /**
+   * `changed` (the worker took the change), `same` (the worker is in that mode; nothing was
+   * sent), `idle` (no live worker; nothing was sent), `stays` (a change into
+   * `bypassPermissions` did not take: the worker answered a refusal in time and stays in
+   * `auto`), `unconfirmed` (a change into `bypassPermissions` got no answer that confirms a
+   * mode in time: the worker's mode is not known, nothing more was sent and nothing was
+   * parked, and the next request for either mode is sent to the worker) or `parked` (a change
+   * into `auto` did not take: the worker was parked). A change into `bypassPermissions` never
+   * answers `parked`.
+   */
+  outcome: string
+  protocolVersion: number
+  /**
+   * For `parked`: the park ended a running turn of a request, whose `turn/ended` carries cause
+   * `mode` and which a continue starts again in `auto`. Otherwise: a turn was open when the
+   * change was answered.
+   */
+  turnActive: boolean
+}
+
+/**
  * A default model and effort, in a reply: it reads past an added field.
  */
 export type ModelDefault = {
@@ -1529,6 +1637,18 @@ export type SessionRegistered = {
 }
 
 /**
+ * `POST /agents/{id}/mode` request body (A5a, Task 6): change a live Claude worker's permission
+ * mode. `permissionMode` must be `bypassPermissions` or `auto`, with Claude's sandbox off, or the
+ * answer is 403 `claude-mode-refused`.
+ *
+ * Route: POST /agents/{id}/mode request body.
+ */
+export type SetMode = {
+  claudeSandbox: ClaudeSandbox
+  permissionMode: string
+}
+
+/**
  * The broker refuses this body with an unknown field, at any depth.
  *
  * `POST /settings` request body: a change against a known revision.
@@ -1633,6 +1753,11 @@ export type StartTurn = {
    * As [`CreateAgent::ask_commands`], for this turn and the next ones until a turn says otherwise.
    */
   askCommands?: boolean | null
+  /**
+   * As [`CreateAgent::auto_rules`], for a worker this turn start boots. A live worker keeps
+   * the rules it started with.
+   */
+  autoRules?: AutoRules
   claudeSandbox: ClaudeSandbox
   /**
    * Absolute working directory of this turn and the next ones.
@@ -1678,6 +1803,11 @@ export type TurnEnded = {
    */
   backgroundTasks?: number | null
   /**
+   * A5a, Task 6: `mode` on the `interrupted` end of a request's turn that a park for the mode
+   * ended (a change into `auto` that did not take). Absent otherwise.
+   */
+  cause?: string | null
+  /**
    * For a Codex agent: the reasoning effort the same replies last named (`reasoningEffort`;
    * dogfood D4, fix 1). Absent for a Claude agent, and when no reply named one.
    */
@@ -1702,8 +1832,8 @@ export type TurnEnded = {
    */
   model?: string | null
   /**
-   * The profile the turn ran under: a profile id, `danger-full-access`, or
-   * `bypassPermissions` for a Claude agent.
+   * The profile the turn ran under: a profile id, `danger-full-access`, or the worker's mode,
+   * `bypassPermissions` or `auto`, for a Claude agent.
    */
   profile: string
   /**
@@ -1746,8 +1876,22 @@ export type TurnLimit = {
 export type TurnStarted = {
   agentId: string
   /**
-   * The profile the turn runs under: a profile id, `danger-full-access`, or
-   * `bypassPermissions` for a Claude agent (decision 0008 §5 (b)).
+   * A5a, Task 6: the turn start parked a live Claude worker in `bypassPermissions`, whose change
+   * into `auto` did not take, and booted a new worker in `auto`. False for a Codex agent, and
+   * for a turn start in `bypassPermissions`, which never parks a worker. The broker always
+   * sends it; a reader takes its absence as false.
+   */
+  modeRestarted?: boolean
+  /**
+   * A5a, fix round 2 (WB-9): true only when this turn start asked `bypassPermissions` of a
+   * live Claude worker, the change it sent got no confirmation either way (the mode route's
+   * outcome `unconfirmed`), and the prompt was written to that worker. When it is true the
+   * profile still says `auto`. Absent in every other case.
+   */
+  modeUnconfirmed?: boolean | null
+  /**
+   * The profile the turn runs under: a profile id, `danger-full-access`, or the worker's mode,
+   * `bypassPermissions` or `auto`, for a Claude agent (decision 0008 §5 (b); A5a).
    */
   profile: string
   protocolVersion: number
@@ -1763,6 +1907,28 @@ export type Usage = {
   outputTokens: string
   reasoningOutputTokens: string
   totalTokens: string
+}
+
+/**
+ * `worker/blocked`: Auto mode's classifier blocked a tool call of a pooled Claude worker (A5a,
+ * D3). The worker's frame is a `system` frame with `subtype` `permission_denied` and
+ * `decision_reason_type` `classifier`; a block of the worker's own sub-agents counts too. The
+ * event carries nothing of the frame. `inARow` is the count of blocks in a row: a tool result
+ * that is no error starts it over; a tool error and a denial of another reason type leave it.
+ * The event changes no state, parks nothing and sends nothing to the worker (S25).
+ *
+ * Route: agent event data: worker/blocked.
+ */
+export type WorkerBlocked = {
+  agentId: string
+  /**
+   * The blocks in a row, this one included (1 or more).
+   */
+  inARow: number
+  /**
+   * Always `worker/blocked`.
+   */
+  type: string
 }
 
 /**
@@ -1788,6 +1954,7 @@ export const SHAPES = {
   Claim: { claudeAgentId: 'string', fromSessionId: 'string' },
   Claimed: { protocolVersion: 'integer', agentId: 'string', threadId: 'string', tier: 'string', cursor: 'string', pending: 'array', state: 'any' },
   ClaudeAgentKnown: { protocolVersion: 'integer', agentId: 'string', status: 'string' },
+  ClaudeModel: { type: 'string', model: 'string' },
   CodexAnomaly: { type: 'string', anomaly: 'string', method: 'string', answered: 'string' },
   CodexModelsView: { protocolVersion: 'integer', models: 'array', readable: 'integer', unreadable: 'integer' },
   CodexNotice: { type: 'string', method: 'string', message: 'string' },
@@ -1804,6 +1971,7 @@ export const SHAPES = {
   InputRequested: { type: 'string', inputId: 'string', method: 'string', threadId: 'string', params: 'any', timeoutMs: 'integer' },
   ItemEvent: { type: 'string', threadId: 'string', params: 'any' },
   LabelBody: { label: 'string' },
+  ModeSet: { protocolVersion: 'integer', agentId: 'string', outcome: 'string', turnActive: 'boolean' },
   ModelList: { protocolVersion: 'integer', models: 'array' },
   OrderAccounts: { vendor: 'string', labels: 'array' },
   RegisterSession: { nonceHash: 'string' },
@@ -1813,6 +1981,7 @@ export const SHAPES = {
   SessionAgentsView: { protocolVersion: 'integer', agents: 'array' },
   SessionEnded: { protocolVersion: 'integer', agents: 'array' },
   SessionRegistered: { protocolVersion: 'integer', registered: 'boolean' },
+  SetMode: { permissionMode: 'string', claudeSandbox: 'object' },
   SettingsPatch: { revision: 'string', reset: 'array' },
   ShutdownAck: { protocolVersion: 'integer', stopping: 'boolean' },
   SigninView: { protocolVersion: 'integer', id: 'string', vendor: 'string', label: 'string', phase: 'string' },
@@ -1822,4 +1991,5 @@ export const SHAPES = {
   SwitchAccount: { label: 'string', enabled: 'boolean' },
   TurnEnded: { type: 'string', agentId: 'string', threadId: 'string', turnId: 'string', status: 'string', usage: 'object', profile: 'string' },
   TurnStarted: { protocolVersion: 'integer', agentId: 'string', turnId: 'string', profile: 'string' },
+  WorkerBlocked: { type: 'string', agentId: 'string', inARow: 'integer' },
 } as const

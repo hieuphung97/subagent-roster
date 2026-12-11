@@ -34,7 +34,7 @@
 // pressable row, its name, its value, " ›" (`st.settingRow`); before a read the rows are not
 // pressable. The needs are "Permission mode" and "Sandbox" (`st.settingNeed`): met, a green ✔ and
 // the value; not met, a yellow ! and the value with what is needed (the permission mode's value
-// is not read, so it reads what is needed alone: "must be bypass permissions"); not known, no mark,
+// is not read, so it reads what is needed alone: "must be bypass permissions or auto"); not known, no mark,
 // all grey. A row's press opens that setting ALONE (`opened`, this module's memory): "← Settings"
 // first, its name, then its choices (`st.settingChoice`; the current one with a green ✔) or today's
 // Input and Reset; then its explanation in today's words (only the return switch has one: its two
@@ -68,7 +68,7 @@ import type { EngineInterface, RenderChildren } from 'claude-code'
 
 import type { AccountsView, CodexModelsView, RosterSettings, SettingsPatch } from './contract.gen'
 import type { PaneRead } from './paneclient'
-import { differences, emptyPatch, firstPatch, kindNames, workerConditions, type EffectiveSettings } from './rostersettings'
+import { differences, emptyPatch, firstPatch, kindNames, workerConditions, type EffectiveSettings, type WorkerConditions } from './rostersettings'
 import { paneContext } from './paneidentity'
 import { joinFields, type PaneStyle } from './panestyle'
 import { stripUnsafe } from './safe'
@@ -231,11 +231,17 @@ export const RETURN_OFF_WORDS = 'Current account until its limit'
 /** A need not known yet, as today. */
 const NOT_KNOWN = 'not known until a spawn'
 
-/** The two needs on the terminal (design 2, S3): the name, the value when met, the value with what is needed when not. */
+/**
+ * The two needs on the terminal (design 2, S3): the name, the value when met, the value with what is
+ * needed when not. The permission mode's value when met is the mode's own (A5a, T19).
+ */
 export const NEEDS = {
-  bypass: { name: 'Permission mode', met: 'bypass permissions', notMet: 'must be bypass permissions' },
+  mode: { name: 'Permission mode', met: { bypassPermissions: 'bypass permissions', auto: 'auto' }, notMet: 'must be bypass permissions or auto' },
   sandbox: { name: 'Sandbox', met: 'off', notMet: joinFields(['on', 'must be off']) },
 } as const
+
+/** The permission mode's need on Desktop (A5a, T19). */
+export const MODE_NEED_LABEL = 'bypassPermissions or auto'
 
 /** The settings a terminal view opens alone (design 2, S1). */
 export type SettingName = 'mode' | 'return' | 'claude-model' | 'claude-effort' | 'codex-model' | 'codex-effort'
@@ -275,10 +281,15 @@ function needRow(st: PaneStyle, key: string, words: string, isMet: boolean | und
   return st.check(key, n.mark, words, n.words)
 }
 
-/** A need's row on the terminal (`st.settingNeed`, design 2, S3). */
-function needLine(st: PaneStyle, key: string, need: (typeof NEEDS)[keyof typeof NEEDS], isMet: boolean | undefined) {
+/** A need's row on the terminal (`st.settingNeed`, design 2, S3): `met` is its value when met. */
+function needLine(st: PaneStyle, key: string, need: { name: string; notMet: string }, met: string, isMet: boolean | undefined) {
   const n = needState(isMet)
-  return st.settingNeed(key, n.mark, need.name, isMet === undefined ? NOT_KNOWN : isMet ? need.met : need.notMet)
+  return st.settingNeed(key, n.mark, need.name, isMet === undefined ? NOT_KNOWN : isMet ? met : need.notMet)
+}
+
+/** Whether the permission mode's need is met: undefined when no finished check read it. */
+function isModeMet(c: WorkerConditions | undefined): boolean | undefined {
+  return c === undefined ? undefined : c.mode !== undefined
 }
 
 /** The lines over the settings: not read yet, a failed read, an unusable file (both surfaces, as today). */
@@ -297,7 +308,8 @@ export const NOT_KNOWN_YET = 'not known yet'
 /**
  * The Codex models, read only (pane P6; decision 0009 section 5): the first enabled account's list,
  * a model another enabled account's readable list lacks marked "not on every account", then the
- * models only other accounts list; "not known yet" when the first account's list is unreadable.
+ * models only other accounts list; "not known yet" when the first account's list is unreadable, and
+ * no first line when it is readable and empty.
  * Each name passes `isCodexName`; one that fails is left out, never cleaned and drawn. Nothing is
  * drawn when the route failed, or when every readable list is empty (design 2, hidden in release 1).
  */
@@ -314,7 +326,13 @@ function codexModelsLine(st: PaneStyle, models: PaneRead<CodexModelsView> | unde
   const firstHead = 'Codex models: '
   const othersHead = `${isFirstKnown ? 'On other accounts only' : 'On other accounts'}: `
   const firstList = first.map((m) => (m.accounts < v.readable ? `${m.slug} (${NOT_ON_EVERY})` : m.slug))
-  const lines = [st.line(`${firstHead}${first.length > 0 ? (cutList(firstList, MAX_LINE - firstHead.length) ?? '') : NOT_KNOWN_YET}`)]
+  // Release 1.1 (P9a-1; the rule `docs/_plans/pane.md:371`): with every list read, an empty first
+  // list draws no first line. "Not known yet" is drawn when no model is on the first list and some
+  // list could not be read. The view holds only counts of readable and unreadable lists, so an empty,
+  // readable first list beside an unreadable sibling reads the same as an unreadable first list.
+  const lines: ReturnType<PaneStyle['line']>[] = []
+  if (first.length > 0) lines.push(st.line(`${firstHead}${cutList(firstList, MAX_LINE - firstHead.length) ?? ''}`))
+  else if (!isFirstKnown) lines.push(st.line(`${firstHead}${NOT_KNOWN_YET}`))
   if (others.length > 0) lines.push(st.line(`${othersHead}${cutList(others.map((m) => m.slug), MAX_LINE - othersHead.length) ?? ''}`))
   return lines
 }
@@ -477,7 +495,7 @@ function terminalList(st: PaneStyle, kit: SettingsUi, settings: PaneRead<RosterS
     if (kinds.length > 0) parts.push(st.blank('gap-kinds'), ...kinds)
     const c = workerConditions()
     parts.push(st.blank('gap-needs'), st.heading(NEEDS_HEADING))
-    parts.push(needLine(st, 'need-bypass', NEEDS.bypass, c?.bypass), needLine(st, 'need-sandbox', NEEDS.sandbox, c?.sandboxOff))
+    parts.push(needLine(st, 'need-mode', NEEDS.mode, NEEDS.mode.met[c?.mode ?? 'bypassPermissions'], isModeMet(c)), needLine(st, 'need-sandbox', NEEDS.sandbox, NEEDS.sandbox.met, c?.sandboxOff))
     parts.push(differenceNote(st, s, controls))
   }
   parts.push(...codexModelsLine(st, models))
@@ -604,7 +622,7 @@ function desktopSection(st: PaneStyle, kit: SettingsUi, settings: PaneRead<Roste
     // Each heading and its lines are one group.
     parts.push(...kindsPart(st, kit, isRead, s, controls))
     const c = workerConditions()
-    parts.push(st.group('group-needs', [...needRow(st, 'need-bypass', 'bypassPermissions', c?.bypass), ...needRow(st, 'need-sandbox', "Claude Code's sandbox off", c?.sandboxOff)], st.heading(NEEDS_HEADING)))
+    parts.push(st.group('group-needs', [...needRow(st, 'need-mode', MODE_NEED_LABEL, isModeMet(c)), ...needRow(st, 'need-sandbox', "Claude Code's sandbox off", c?.sandboxOff)], st.heading(NEEDS_HEADING)))
     parts.push(differenceNote(st, s, controls))
   }
   // The Codex models (pane P6): one group with no heading, so its lines stand `gap` 1 apart, as a

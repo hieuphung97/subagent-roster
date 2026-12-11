@@ -10,7 +10,7 @@ export type BrokerLink = { socket: string; nonce: string }
 
 export type Reply<T = unknown> =
   | { kind: 'ok'; status: 200; body: T }
-  | { kind: 'http'; status: number; code?: string; message: string; safe?: string; safeWhole?: string }
+  | { kind: 'http'; status: number; code?: string; message: string; safe?: string; safeWhole?: string; accountPosition?: number; untilMs?: string; otherAccounts?: boolean }
   | { kind: 'unauthorized'; status: 401; code?: string; message: string; safe?: string }
   | { kind: 'down'; message: string; cut?: true }
 
@@ -67,7 +67,16 @@ export async function call<T = unknown>($: Host, link: BrokerLink, method: strin
   // A 401 keeps its `safe` too (pane P3's fix round, A3): `describe` names it by the same rule.
   if (res.status === 401) return { kind: 'unauthorized', status: 401, message: text, ...(code === undefined ? {} : { code }), ...(safe === undefined ? {} : { safe }) }
   const said = res.status === 200 ? `a 200 reply that is not a JSON object` : text
-  return safe === undefined ? { kind: 'http', status: res.status, code, message: said } : { kind: 'http', status: res.status, code, message: said, safe, ...whole }
+  // A5a: `accountPosition` (a start refused `claude-no-auto`) when it is a positive integer,
+  // `untilMs` (`accounts-out`, `codex-system-limit`) when it is a string, and `otherAccounts`
+  // (`codex-system-limit`) when it is a boolean, in both forms.
+  const pos = obj?.accountPosition
+  const extra = {
+    ...(typeof pos === 'number' && Number.isInteger(pos) && pos > 0 ? { accountPosition: pos } : {}),
+    ...(typeof obj?.untilMs === 'string' ? { untilMs: obj.untilMs } : {}),
+    ...(typeof obj?.otherAccounts === 'boolean' ? { otherAccounts: obj.otherAccounts } : {}),
+  }
+  return safe === undefined ? { kind: 'http', status: res.status, code, message: said, ...extra } : { kind: 'http', status: res.status, code, message: said, safe, ...whole, ...extra }
 }
 
 /**
@@ -78,9 +87,10 @@ export const CONTRACT_CODES: ReadonlySet<string> = new Set([
   'no-active-turn', 'turn-active', 'profile-mismatch', 'engine-unavailable', 'cwd-protected', 'project-untrusted',
   'project-trust-unresolved', 'forbidden-peer', 'not-owner', 'agent-ended', 'agent-parking', 'not-handed-over',
   'codex-untested', 'instance-busy', 'create-key-used', 'create-abandoned', 'create-in-flight', 'create-unknown',
-  'not-claude', 'worker-refused', 'claude-unavailable', 'claude-needs-bypass', 'not-limited', 'folder-busy',
+  'not-claude', 'worker-refused', 'claude-unavailable', 'claude-mode-refused', 'claude-no-auto', 'auto-rules-too-long', 'agent-booting', 'not-limited', 'folder-busy',
   'self-turn-active', 'agent-detached', 'broker-stopping', 'accounts-refused', 'settings-changed', 'settings-busy',
   'identity-changed', 'signin-busy', 'signin-unknown', 'pool-busy', 'accounts-out',
+  'codex-system-limit',
 ])
 
 /**

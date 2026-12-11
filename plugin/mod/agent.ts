@@ -12,12 +12,13 @@
 import type { EngineInterface, TurnUsage } from 'claude-code'
 
 import type { Reply } from './broker'
-import type { AgentEventsPage, ApprovalRequested, TurnStarted, Usage } from './contract.gen'
+import type { AgentEventsPage, AgentParked, ApprovalRequested, TurnStarted, Usage } from './contract.gen'
 import { newLog, writeLine } from './eventlog'
+import type { TokenFacts } from './facts'
 import type { HandbackState } from './handback'
 import type { Binding } from './relay'
 import type { TurnSettings } from './settings'
-import { CLAUDE_WORDS, CODEX_WORDS, FAILED_LEAD, finalOfAgentEnded, finalOfTurn, foldedCount, ingest, type Transcript, type Words } from './transcript'
+import { CLAUDE_WORDS, CODEX_WORDS, FAILED_LEAD, finalOfAgentEnded, finalOfTurn, foldedCount, ingest, isModeEnded, MODE_STOPPED_LINE, type Transcript, type Words } from './transcript'
 import { addUsage, mapUsage } from './usage'
 
 /** A pending turn: what the next step 0 starts. */
@@ -35,6 +36,12 @@ export type PendingTurn = {
   isResume: boolean
   /** What the settings make this turn send (Task 4), read at its spawn or resume. */
   settings?: TurnSettings
+  /**
+   * The spawn period of this instance in which its mode was chosen (A5a Task 8, fix round 4; S8): a
+   * body that names `bypassPermissions` is posted as such only in that period (`postedMode`). An
+   * identity, kept by a spread and never carried over a reload: a restored turn has none.
+   */
+  period?: object
 }
 
 /** A Codex approval request waiting to be put to the person, and when the broker declines it. */
@@ -70,6 +77,12 @@ export type RosterAgent = {
   background: boolean
   /** The Agent call's effort level (a Claude level), joined by `tool_use_id`. */
   agentEffort?: string
+  /**
+   * A4: the Agent call's effort as given, a level or a number, joined by `tool_use_id` for a Claude
+   * spawn. A Claude create sends `workerEffort` of it (`roster.ts`); a record without it (a carried
+   * one) falls back to `agentEffort`.
+   */
+  callEffort?: string | number
   /** The broker's agent id, once created. */
   brokerId?: string
   threadId?: string
@@ -77,12 +90,12 @@ export type RosterAgent = {
   cwd?: string
   /** The mode sent with the latest create or turn. */
   mode: string
-  /** Way H (pane P6): the Codex model name and the Codex-only effort taken out of the Agent call, joined by `tool_use_id`. */
+  /** The Codex model name and effort its spawn's own prompt named on its first lines (A5a, design D8; `readFirstLines`). */
   codexAsk?: { model?: string; effort?: string }
   /** The first turn's model and effort as sent (absent: not sent). */
   model?: string
   effort?: string
-  /** Dogfood D4: the Codex model the thread ran on, as the broker last named it (the create's reply, a `turn/ended`). */
+  /** Dogfood D4: the Codex model the thread ran on, as the broker last named it (the create's reply, a `turn/ended`). A4: a Claude agent's, the model its worker named (`claude/model`, `facts.ts`); drawn text only, never sent. */
   runModel?: string
   /** Dogfood D4, fix 1: the Codex reasoning effort the broker last named (the create's reply, a `turn/ended`); the line uses it when no effort was sent. */
   runEffort?: string
@@ -345,13 +358,14 @@ export type RosterAgent = {
   brokerParked?: true
   /**
    * A continue is in flight (claude-pool step 2, Task 4), with the refusal it posts: `carryOf` writes
-   * it as `refusal`, since a carried agent has no `final` or `turnEnded` to rebuild it from.
+   * it as `refusal`, since a carried agent has no `final` or `turnEnded` to rebuild it from. `mode`
+   * (A5a Task 9): a mode refusal, whose continue names `auto`.
    * `turn.complete` sets `isCut` and parks; the carrier reads the mark it made, never this field.
    * While the continue waits for a reset (claude-pool step 2, Task 7), and only then, the mark also
    * holds the reset the broker named (`untilMs`) and the time the wait ends (`wakeAtMs`): the mark
    * stays set for the whole wait. Neither is carried.
    */
-  continuing?: { isCut: boolean; refusal: { turnId: string; text: string; usage: unknown }; untilMs?: number; wakeAtMs?: number }
+  continuing?: { isCut: boolean; refusal: { turnId: string; text: string; usage: unknown; mode?: true }; untilMs?: number; wakeAtMs?: number }
   /** Waits for a reset begun in this Claude turn (claude-pool step 2, Task 7): at most `MAX_WAITS`. Reset at step 0. Not carried. */
   waits?: number
   /**
@@ -367,8 +381,11 @@ export type RosterAgent = {
    * text a model reads. Not in `accountRows`. Not carried.
    */
   waitLine?: [string, string]
-  /** A refusal carried across a reload whose continue this instance has not posted yet (claude-pool step 2, Task 4). */
-  pendingRefusal?: { turnId: string; text: string; usage: unknown }
+  /**
+   * A refusal carried across a reload whose continue this instance has not posted yet (claude-pool
+   * step 2, Task 4). `mode` (A5a Task 9): a mode refusal, whose continue names `auto`.
+   */
+  pendingRefusal?: { turnId: string; text: string; usage: unknown; mode?: true }
   /** The highest `account/*` event's `seq` already told (claude-pool step 2, Task 5; `accountline.ts`). Carried. */
   accountSeq?: number
   /**
@@ -377,6 +394,17 @@ export type RosterAgent = {
    * model reads. Carried.
    */
   accountRows?: [string, string][]
+  /**
+   * A5a Task 8, fix round 1 (T8-8): the lines `noteRow` noted while no carrier call ran (a kept
+   * worker's watcher), the last 8, put beside the agent's next carrier call (`takePendingRows`). Not
+   * carried: a named limit.
+   */
+  pendingRows?: string[]
+  /**
+   * A5a Task 10: the highest `worker/blocked` event's `seq` already taken (`noteBlocksOf`). Not
+   * carried: a reload resumes the fold from the transcript's cursor, so no block is folded twice.
+   */
+  blockSeq?: number
   /** The carrier call whose `carry` runs now (claude-pool step 2, Task 5): the row an account line is drawn on. Not carried. */
   servingCallId?: string
   /**
@@ -456,8 +484,11 @@ export type RosterAgent = {
   endState?: 'done' | 'failed' | 'stopped'
   /** Set at the run's first account move (Task K1): the line reads `changed account`, naming no account. Carried. */
   isMoved?: true
-  /** The engine's last `tokenCount` above 0 for this agent in `$.agent.list()` (Task K2, `noteTokens`): the line's tokens. Kept when the agent leaves the list. */
-  lastTokens?: number
+  /**
+   * A4: the token facts from the engine's own reports (`facts.ts`). A spawn's record gets an empty
+   * one; a record a carry or a hand-over brought with none has none, and draws no count. Carried.
+   */
+  tokenFacts?: TokenFacts
   /** Mode 2 (step 4): the built-in kind a spawn asked for (`Explore`), rewritten to the Claude type; a resume reads it here, never from its own type. */
   kind?: string
   /** Mode 2 (step 4, part C): its Agent call asked `isolation: "worktree"`, so its worker runs only in the worktree `$.agent.list()` names. */
@@ -508,14 +539,61 @@ export type RosterAgent = {
   wokenTurn?: string
   /** The generation of the watcher that polls for its self turns. */
   watching?: number
+  /**
+   * A5a Task 8 (design D5): the mode of the Claude worker, in the mod's own record. The mode of the
+   * last start the mod sent (a spawn's, or a start's answer), then the mode of each change the
+   * broker answered `changed` or `same` (or `idle`). Per-turn records (`turnSettings`,
+   * `turnParentMode`) cannot hold it: a woken turn clears them. Carried across a reload.
+   */
+  workerMode?: 'bypassPermissions' | 'auto'
+  /** A5a Task 8 (S8): a Not Bypass reading came for this agent since its last spawn. Carried. */
+  sawNotBypass?: boolean
+  /**
+   * A5a Task 8, fix round 3 (T8-20; S8): the mode the agent's last spawn named, the creating one or a
+   * resume. A start with no spawn of its own names `bypassPermissions` on a Bypass reading only after
+   * a Not Bypass reading since that spawn, or when that spawn named it. Carried; a record carried
+   * before this field existed restores the carried `workerMode` in its place.
+   */
+  spawnMode?: 'bypassPermissions' | 'auto'
+  /**
+   * A5a Task 8 (S4): a Not Bypass reading came while the record was `bypassPermissions` (or an Up
+   * was unsure), and no request into Auto has been answered since. A Bypass reading clears it, and
+   * so does an answer `changed`, `same`, `idle` or `parked` to a request into Auto. Carried.
+   */
+  downOwed?: boolean
+  /**
+   * A5a Task 8: a request into Bypass was sent and no answer to it was read, so the worker may be in
+   * Bypass while the record says `auto`. An answer of the broker to that request clears it, and so
+   * does an answer to a later request into Auto; a failed request leaves it. Carried.
+   */
+  upUnsure?: boolean
+  /**
+   * A5a Task 8, fix round 1 (T8-1): a restored Claude agent's mode record is not yet verified. A
+   * reload can come between a change the broker took and the record's next write, which may defer
+   * (`reload.ts` `ownership`), so the restored record may be older than the worker. Set by every
+   * restore, so it is not carried. Set again by every post of a request that can change the mode
+   * (fix round 3, T8-19), and cleared only by an answer that confirms the record. While it is set, a Not Bypass reading posts a Down whatever the
+   * record says; an unreadable reading before a start names `auto`; an unreadable reading in a wait
+   * posts a Down only when the record says `auto`.
+   */
+  modeUnverified?: true
+  /** A5a Task 8: the mod's clock at the last mode query for this agent (`MODE_QUERY_MS`). Not carried. */
+  modeAskedAt?: number
   /** The seq of this engine turn's own `turn/ended`, as the carrier read it: a keep's watcher starts there. */
   endSeq?: { turnId: string; seq: number }
   /**
    * A message's turn refused while a self turn ran (409 `self-turn-active`): its carrier calls wait
    * for that self turn's end, from `cursor`, until `until` (ms), then post `start` again; `started`
-   * takes the turn it starts.
+   * takes the turn it starts. `cut`: an automatic start's end when its repost's last check fails
+   * (`roster.ts`; fix round 2, rule 3; fix round 4, G3); `isOwn` is read when it is called (fix round 5).
    */
-  selfWait?: { start: () => Promise<Reply<TurnStarted>>; started: (body: TurnStarted, lines: string[]) => void; cursor: number; until: number }
+  selfWait?: { start: (signal?: AbortSignal) => Promise<Reply<TurnStarted>>; started: (body: TurnStarted, lines: string[]) => void; cursor: number; until: number; cut?: (isOwn: boolean) => void }
+  /**
+   * Fix round 2 (SF-7): a turn start the broker refused `claude-park-unclean`: the next carrier call
+   * folds the park's `agent/parked` (the first one other than `parked`, the park read before the
+   * post) and ends the turn with T9's fourth line (`roster.ts` `uncleanParkEnd`). Per Claude turn; not carried.
+   */
+  uncleanPark?: { parked: AgentParked | undefined }
 }
 
 /** A Workflow agent's run and its index in it, from the spawn's `workflow` (2.1.328 d.ts). */
@@ -744,7 +822,10 @@ export function settle(a: RosterAgent, model: string): void {
   if (t.agentEnded !== undefined) {
     a.isEnded = true
     const lead = t.turnEnded?.status === 'failed' ? FAILED_LEAD : ''
-    a.final = { text: `${lead}${finalOfAgentEnded(t.agentEnded, wordsOf(a))}`, usage: mapUsage(addUsage(a.switchedUsage, t.turnEnded?.usage), model), end: 'ended' }
+    // A5a Task 9 (T9-1): the followed turn's park for the mode, read with the agent's end, is a
+    // restart that cannot follow: the end's notice, then T9's fourth line.
+    const stopped = isModeEnded(t) ? `\n\n${MODE_STOPPED_LINE}` : ''
+    a.final = { text: `${lead}${finalOfAgentEnded(t.agentEnded, wordsOf(a))}${stopped}`, usage: mapUsage(addUsage(a.switchedUsage, t.turnEnded?.usage), model), end: 'ended' }
     return
   }
   if (t.turnEnded !== undefined) {

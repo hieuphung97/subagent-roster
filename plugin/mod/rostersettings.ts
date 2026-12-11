@@ -27,7 +27,8 @@
 //   keeps that older sample from replacing the newer one (S5).
 // - `firstPatch`: the pane's first write stores the whole effective set (the broker knows no
 //   option), so later option changes no longer apply; `differences` names the options that differ
-//   from the stored values (the pane's difference note).
+//   from the stored values (the pane's difference note); the mode only when `claudePool` is among
+//   the options given, so a release, whose filter drops it, never names it.
 // - The kinds (measurement 5, `.dely/local/spikes/pane-points-20261129/RUN.md`, section 5):
 //   every name `agent.offer` raised in this instance (`noteKind`), and every kind with a stored
 //   default.
@@ -215,8 +216,12 @@ export function kindNames(s: EffectiveSettings): string[] {
   return names
 }
 
-/** The two conditions a Claude worker needs; `sandboxOff` undefined when the sandbox's state is not known. */
-export type WorkerConditions = { bypass: boolean; sandboxOff: boolean | undefined }
+/**
+ * The two conditions a Claude worker needs; `sandboxOff` undefined when the sandbox's state is not
+ * known. `mode` (A5a, D1): the parent's mode when it is `bypassPermissions` or `auto` and the
+ * translated mode equals it; undefined otherwise, which is not met.
+ */
+export type WorkerConditions = { mode: 'bypassPermissions' | 'auto' | undefined; sandboxOff: boolean | undefined }
 
 /** A spawn's check starts (V6): the two conditions are not known until it finishes. Returns its number. */
 export function startWorkerCheck(): number {
@@ -257,12 +262,16 @@ export function firstPatch(s: EffectiveSettings): SettingsPatch {
   }
 }
 
-/** The options whose value differs from the stored one, by name: the pane's difference note. */
+/**
+ * The options whose value differs from the stored one, by name: the pane's difference note. The
+ * mode is compared only when `claudePool` is among the options given (after the release filter,
+ * which drops it in a release), so the note never names an option the plugin does not show.
+ */
 export function differences(s: EffectiveSettings, options: Options): string[] {
   if (s.source !== 'store') return []
   const o = fromOptions(options)
   const out: string[] = []
-  if (o.mode !== s.mode) out.push('claudePool')
+  if (Object.hasOwn(options, 'claudePool') && o.mode !== s.mode) out.push('claudePool')
   if (o.codex.model !== undefined && o.codex.model !== s.codex.model) out.push('codexModel')
   if (o.codex.effort !== undefined && o.codex.effort !== s.codex.effort) out.push('codexEffort')
   return out

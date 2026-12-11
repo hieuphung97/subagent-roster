@@ -31,7 +31,7 @@
 // account's way back is `st.backTo` ("Back" last on the terminal, "← Accounts" first on Desktop, one
 // key and one press; the style file writes the arrow); its actions are `st.actions` (one row of pills on Desktop) in part 2's order;
 // the confirm's presses are `st.confirm` ("Cancel" before "Remove" on Desktop); its windows and
-// credits are one `st.group`, with neither no group. On the terminal each draws what it drew. A
+// credits are one `st.group` (since plan A2 every open account has one). On the terminal each draws what it drew. A
 // window is `st.windowLine` (the UI round's tail, call 8: a pair on Desktop, `wrap` on the terminal).
 //
 // Fix round 2. Fix 1: a sign-in's end (the identity slot, the reason) is drawn under the lists
@@ -47,8 +47,8 @@
 // draws the name, then its organisation and plan grey on their own line (`detailsOf`, K3), the
 // state, a blank line, the actions, a blank line and "Remove…" apart with its confirm, last (K2;
 // `st.accountActions`); every view of the section ends with a blank line and the grey hint (O3,
-// `st.hint`). On both surfaces: an account with no window draws no Limits line (K4). Desktop draws
-// as before.
+// `st.hint`). On both surfaces: an account with no window draws no Limits line in the list (K4;
+// an open one draws `NO_LIMITS` since plan A2). Desktop draws as before.
 //
 // Fix round 1 of design round 2. V2: an open account's heading (both surfaces), the system entry's
 // address there, and the Remove confirmation draw the WHOLE cleaned name (`wholeName`), wrapped; the
@@ -64,6 +64,23 @@
 // grey line under it, when the whole name is exactly those; a name that holds any part the grey line
 // does not draw keeps today's heading, the whole name. Desktop's heading is as before: the whole name
 // and its plan in brackets.
+//
+// Plan A2 (each account's usage limits; its second plan, decisions 8 and 13): a window is named by
+// its length (`windowLength`: `<n>_minute`, `<n>_hour` or `<n>_day`, `<n>` digits from 1 to 99,999
+// with no leading zero, or `five` or `seven`). An account with such a window gets its short limits,
+// `5h 41% · 7d 12%` (`limitsShort`), every length window the shortest first, under its row: one
+// grey line on the terminal, starting under the name and never a press, holding the parts that fit
+// whole in its 48 cells and none after the first that does not; the end of the grey caption on
+// Desktop, every part. An account with none draws its row as before.
+//
+// Plan A2, Task 6: an open account names each window (`windowName`: `5-hour limit`, `7-day limit`,
+// `90-minute limit`; any other kind its cleaned text, each `_` a space, `thirty day`), the length
+// windows first, the shortest first, then the others in the reply's order: `<name>: <n>% used,
+// resets at <t>`, an expired one `<name>: reset`.
+// Each time is `resetAt` against the read's time, so a time on another day carries its day. Then
+// one grey line `as of <t>` (`open-asof`), the oldest seen time of its windows; none when no seen
+// time can be read. An open account with no window draws the one grey line `NO_LIMITS`
+// (`open-nolimits`) where the windows go.
 //
 // `AccountView` is read as P2 made it (P2's handoff, fix 1): off is `enabled: false`; `state` keeps
 // `refused` or `signedOut` when the entry is off; `state: "off"` is an off entry with no such
@@ -83,7 +100,6 @@
 import type { EngineInterface } from 'claude-code'
 
 import type { AccountView, AccountsView, LimitWindow } from './contract.gen'
-import { localOffset } from './accountline'
 import { msOf, type PaneRead } from './paneclient'
 import { identitySlot } from './paneidentity'
 import { addAction, againAction, isSigninWaiting, signinSlot } from './panesignin'
@@ -98,6 +114,9 @@ export const SYSTEM_NAME = 'System default'
 
 /** The words for an account whose name cannot be read. */
 export const ANOTHER_ACCOUNT = 'another account'
+
+/** The one line of an open account with no limit window (plan A2). */
+export const NO_LIMITS = 'Limits: not known yet.'
 
 /** The credits note (decision 0009, S5). */
 export const CREDITS_NOTE = "Codex may spend these credits past the plan's limit; Roster does not stop it."
@@ -180,8 +199,34 @@ export function nameOfKey(view: AccountsView | undefined, label: string | null |
 /** `HH:MM` in local time, or undefined for a value that is no time. */
 export function hhmm(ms: number | undefined): string | undefined {
   if (ms === undefined) return undefined
-  const d = new Date(ms + localOffset(ms) * 60_000)
-  return `${String(d.getUTCHours()).padStart(2, '0')}:${String(d.getUTCMinutes()).padStart(2, '0')}`
+  // Local getters on the instant itself: an offset added first can leave the `Date` range (release 1.1, P9a fix 1).
+  const d = new Date(ms)
+  if (Number.isNaN(d.getTime())) return undefined
+  return `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`
+}
+
+/** The months' short names, for a reset on another day. */
+const MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec']
+
+/**
+ * A reset time as the pane draws it (release 1.1, P9a-4): `HH:MM` in local time when it falls on
+ * the local day of `nowMs`, else the day and the time, `Dec 6 11:44`. With no `nowMs` (the read's
+ * time not known) the day is always drawn: the pane never lets another day pass as today.
+ * Undefined for a value that is no time.
+ */
+export function resetAt(ms: number | undefined, nowMs: number | undefined): string | undefined {
+  const t = hhmm(ms)
+  if (ms === undefined || t === undefined) return undefined
+  const day = (x: number) => {
+    const d = new Date(x)
+    return { y: d.getFullYear(), m: d.getMonth(), d: d.getDate() }
+  }
+  const r = day(ms)
+  if (nowMs !== undefined) {
+    const n = day(nowMs)
+    if (n.y === r.y && n.m === r.m && n.d === r.d) return t
+  }
+  return `${MONTHS[r.m]} ${r.d} ${t}`
 }
 
 /** The state words of an account. */
@@ -230,7 +275,7 @@ export function stateWords(a: AccountView, all: readonly AccountView[]): string 
  * for ready and in use, `attention` for a state that waits or needs the person, none for a state
  * not known or an entry that is off (off with a record: the short words, then " · off").
  */
-export function shortState(a: AccountView, all: readonly AccountView[]): { mark: keyof typeof MARK | undefined; words: string } {
+export function shortState(a: AccountView, all: readonly AccountView[], nowMs?: number): { mark: keyof typeof MARK | undefined; words: string } {
   let mark: keyof typeof MARK | undefined = 'attention'
   let words: string
   switch (a.state) {
@@ -243,7 +288,7 @@ export function shortState(a: AccountView, all: readonly AccountView[]): { mark:
       words = joinFields(['in use', `${a.inUse} ${a.inUse === 1 ? 'agent' : 'agents'}`])
       break
     case 'limit': {
-      const t = hhmm(msOf(a.limitUntilMs))
+      const t = resetAt(msOf(a.limitUntilMs), nowMs)
       words = t === undefined ? 'limit reached' : joinFields(['limit', `resets ${t}`])
       break
     }
@@ -280,17 +325,85 @@ function percentOf(w: LimitWindow): number {
   return Math.max(0, Math.min(100, Math.round(p)))
 }
 
-/** An open account's lines in their three parts: the models it does not offer, the limits (each window; none drawn when it has none, design round 2, K4), the credits. */
-type OpenParts = { ineligible: string[]; windows: string[]; credits: string[] }
+/** A window's length as the pane reads it from its kind. */
+type WindowLength = { n: number; unit: 'm' | 'h' | 'd'; minutes: number }
 
-/** The lines an open account draws: models it does not offer, windows, credits. */
-export function openLines(a: AccountView): string[] {
-  const p = openParts(a)
-  return [...p.ineligible, ...p.windows, ...p.credits]
+/** The minutes of each unit a kind can end with. */
+const UNIT_MINUTES = { minute: 1, hour: 60, day: 1440 } as const
+
+/**
+ * A window's length from its kind (A2's second plan, decision 13): `<number>_minute`, `_hour` or
+ * `_day`. The number is digits with no leading zero, from 1 to 99,999, or the word `five` or
+ * `seven`, the two the store holds. Anything else (`thirty_day`, `0_day`, `007_hour`, a number past
+ * 99,999, `seven_day_opus`) has none: the open account draws it by its cleaned text.
+ */
+export function windowLength(kind: string): WindowLength | undefined {
+  const m = /^(five|seven|[1-9][0-9]{0,4})_(minute|hour|day)$/.exec(kind)
+  if (m === null) return undefined
+  const n = m[1] === 'five' ? 5 : m[1] === 'seven' ? 7 : Number(m[1])
+  const unit = m[2] as keyof typeof UNIT_MINUTES
+  return { n, unit: unit === 'minute' ? 'm' : unit === 'hour' ? 'h' : 'd', minutes: n * UNIT_MINUTES[unit] }
 }
 
-/** `openLines`, its three parts apart (one group holds the windows and the credits). */
-function openParts(a: AccountView): OpenParts {
+/**
+ * The list's short limits of an account (A2's second plan): every window with a length
+ * (`windowLength`), the shortest first whatever the reply's order, each `<n><unit> <n>%`
+ * (`5h 41% · 7d 12%`, `30d 12%`); an expired window reads `<n><unit> reset`. Any other kind is
+ * left out (the open account shows it). With `room` (the terminal's cells after the lead), parts
+ * are added while the joined text takes at most `room` cells; the first part that does not fit
+ * ends the line, and no later part is tried (ruling 8). None when no part is in, or no `windows`.
+ */
+export function limitsShort(a: { windows?: readonly LimitWindow[] }, room?: number): string | undefined {
+  const windows = Array.isArray(a.windows) ? a.windows : []
+  const sized = windows.flatMap((w) => {
+    const len = windowLength(w.kind)
+    return len === undefined ? [] : [{ w, len }]
+  })
+  // A stable sort: two windows of one length keep the reply's order.
+  sized.sort((x, y) => x.len.minutes - y.len.minutes)
+  const parts: string[] = []
+  for (const { w, len } of sized) {
+    const word = `${len.n}${len.unit}`
+    const part = w.expired ? `${word} reset` : `${word} ${percentOf(w)}%`
+    if (room !== undefined && cellWidth(joinFields([...parts, part])) > room) break
+    parts.push(part)
+  }
+  return parts.length === 0 ? undefined : joinFields(parts)
+}
+
+/**
+ * An open account's lines in their parts: the models it does not offer; the limits (each window,
+ * then `asOf`, the oldest seen time; `none` when it has no window, plan A2); the credits.
+ */
+type OpenParts = { ineligible: string[]; windows: string[]; asOf: string | undefined; none: boolean; credits: string[] }
+
+/**
+ * A window's name as the pane draws it (A2's second plan): `<n>-minute limit`, `<n>-hour limit` or
+ * `<n>-day limit` for a kind with a length (`5-hour limit`, `7-day limit`, `30-day limit`); any
+ * other kind its cleaned text, each `_` a space (`thirty day`, ruling 9).
+ */
+export function windowName(kind: string): string {
+  const len = windowLength(kind)
+  if (len !== undefined) return `${len.n}-${len.unit === 'm' ? 'minute' : len.unit === 'h' ? 'hour' : 'day'} limit`
+  return capClusters(stripUnsafe(kind).replace(/_/g, ' '), 40)
+}
+
+/** A window's place in an open account: its length's minutes; a kind with no length after every length (a stable sort keeps the reply's order). */
+function windowRank(kind: string): number {
+  return windowLength(kind)?.minutes ?? Number.POSITIVE_INFINITY
+}
+
+/**
+ * The lines an open account draws: models it does not offer, windows, the `as of` line or
+ * `NO_LIMITS`, credits. `nowMs` is the read's time: a time on another day carries its day.
+ */
+export function openLines(a: AccountView, nowMs?: number): string[] {
+  const p = openParts(a, nowMs)
+  return [...p.ineligible, ...p.windows, ...(p.asOf === undefined ? [] : [p.asOf]), ...(p.none ? [NO_LIMITS] : []), ...p.credits]
+}
+
+/** `openLines`, its parts apart (one group holds the windows and the credits). */
+function openParts(a: AccountView, nowMs: number | undefined): OpenParts {
   const lines: string[] = []
   for (const m of a.ineligible) {
     const t = hhmm(msOf(m.untilMs))
@@ -298,24 +411,29 @@ function openParts(a: AccountView): OpenParts {
     lines.push(t === undefined ? `does not offer ${model}` : `does not offer ${model} until ${t}`)
   }
   const windows: string[] = []
-  for (const w of a.windows) {
-    const kind = capClusters(stripUnsafe(w.kind), 40)
-    const asOf = hhmm(msOf(w.seenAtMs))
-    const tail = asOf === undefined ? '' : `, as of ${asOf}`
+  // A reply with no `windows` key has none (as `limitsShort` reads it). A stable sort: the others keep the reply's order.
+  const all = Array.isArray(a.windows) ? a.windows : []
+  const ordered = [...all].sort((x, y) => windowRank(x.kind) - windowRank(y.kind))
+  let oldest: number | undefined
+  for (const w of ordered) {
+    const seen = msOf(w.seenAtMs)
+    if (seen !== undefined && hhmm(seen) !== undefined && (oldest === undefined || seen < oldest)) oldest = seen
+    const name = windowName(w.kind)
     if (w.expired) {
-      windows.push(`${kind}: reset${tail}`)
+      windows.push(`${name}: reset`)
       continue
     }
-    const resets = hhmm(msOf(w.resetsAtMs))
-    windows.push(`${kind}: ${percentOf(w)}% used${resets === undefined ? '' : `, resets at ${resets}`}${tail}`)
+    const resets = resetAt(msOf(w.resetsAtMs), nowMs)
+    windows.push(`${name}: ${percentOf(w)}% used${resets === undefined ? '' : `, resets at ${resets}`}`)
   }
+  const asOf = oldest === undefined ? undefined : `as of ${resetAt(oldest, nowMs)}`
   const credits: string[] = []
   if (a.vendor === 'codex') {
     if (a.credits === undefined || a.credits === null) credits.push('Credits: not known')
     else if (a.credits.on) credits.push(`Credits: on. ${CREDITS_NOTE}`)
     else credits.push('Credits: off')
   }
-  return { ineligible: lines, windows, credits }
+  return { ineligible: lines, windows, asOf, none: all.length === 0, credits }
 }
 
 /** The address of an account's open button: its vendor and position, never its key. */
@@ -554,15 +672,21 @@ function actionRows(st: PaneStyle, view: AccountsView, a: AccountView, c: Accoun
 
 /**
  * One open account, in place of both lists: its way back (`st.backTo`), its name, its state in full,
- * its open lines (one group, `open-head`), its actions. The windows and the credits are one group
- * (`open-card`); with neither there is no group.
+ * its open lines (one group, `open-head`), its actions. The windows (with their `as of` line, or
+ * `NO_LIMITS` in their place; plan A2) and the credits are one group (`open-card`).
  */
 function openAccount(st: PaneStyle, view: AccountsView, a: AccountView, c: AccountControls | undefined, back: () => void, noted: ReturnType<PaneStyle['wrap']> | undefined) {
   const heading = distinctName(view, a, st.isTerminal, 'open')
-  const short = shortState(a, view.accounts)
-  const p = openParts(a)
+  const short = shortState(a, view.accounts, msOf(view.readAtMs))
+  const p = openParts(a, msOf(view.readAtMs))
   const line = (l: string, i: number) => st.wrap(`open-line-${i}`, l, 'grey')
-  const card = [...p.windows.map((l, i) => st.windowLine(`open-line-${p.ineligible.length + i}`, l)), ...p.credits.map((l, i) => line(l, p.ineligible.length + p.windows.length + i))]
+  // The windows, then the `as of` line or `NO_LIMITS` in their place (plan A2), then the credits.
+  const card = [
+    ...p.windows.map((l, i) => st.windowLine(`open-line-${p.ineligible.length + i}`, l)),
+    ...(p.asOf === undefined ? [] : [st.wrap('open-asof', p.asOf, 'grey')]),
+    ...(p.none ? [st.wrap('open-nolimits', NO_LIMITS, 'grey')] : []),
+    ...p.credits.map((l, i) => line(l, p.ineligible.length + p.windows.length + i)),
+  ]
   const actions = actionRows(st, view, a, c, back)
   // The facts, then the note and the actions in `st.accountBody`'s order: on the terminal the note
   // with the facts, then a blank line and the actions (design round 2, K2; fix round 1, V4).
@@ -598,11 +722,11 @@ function vendorRows(st: PaneStyle, view: AccountsView, vendor: 'claude' | 'codex
       : list.flatMap((a) => {
           const name = shownName(a, false, st.isTerminal)
           const plan = planOf(a, name, st.isTerminal)
-          const short = shortState(a, view.accounts)
+          const short = shortState(a, view.accounts, msOf(view.readAtMs))
           // Desktop's two lines (part B2): the name alone on the Button; the system entry's address and the plan, as the one line drew them, under it.
           const title = nameOf(a, MAX_NAME, st.isTerminal)
           const caption = `${systemAddress(a, false, st.isTerminal) ?? ''}${plan}`.trimStart()
-          return st.accountRow({ key: openKey(a), stateKey: `state-${a.vendor}-${a.position}`, lead: `${a.position}.`, name: `${name}${plan}`, bare: name, title, caption, number: a.position, numberWidth: width, isOn: a.enabled, mark: short.mark, words: short.words, onPress: () => toggle(accountId(a)) })
+          return st.accountRow({ key: openKey(a), stateKey: `state-${a.vendor}-${a.position}`, lead: `${a.position}.`, name: `${name}${plan}`, bare: name, title, caption, limits: limitsShort(a, st.isTerminal ? LINE_MAX - (4 + width + 2) : undefined), number: a.position, numberWidth: width, isOn: a.enabled, mark: short.mark, words: short.words, onPress: () => toggle(accountId(a)) })
         })
   const out = [st.group(`vendor-${vendor}`, lines, st.heading(vendorWord(vendor), readyOf(list)))]
   // "+ Add account…" under the list, also an empty one (point 5), outside its group.

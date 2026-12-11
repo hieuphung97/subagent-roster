@@ -33,6 +33,9 @@
 //
 // A move is also kept for the pane's Agents section (`panemoves.ts`), by key, in memory only.
 //
+// A5a Task 10: a block of Auto mode (`worker/blocked`) is drawn on the carrier row as one of T20's two
+// fixed lines (`noteBlocksOf`), never with anything of the event.
+//
 // No step, final, tool result, hand-back message, Workflow relay or TaskStop outcome reads a notice,
 // `accountRows`, `waitLine` or a line built here.
 
@@ -293,6 +296,91 @@ export async function noteAccountsOf($: EngineInterface, a: RosterAgent): Promis
   } catch {
     // Telling a move never fails the hook that read it.
   }
+}
+
+/**
+ * One line into the agent's view (A5a Task 8; T9, T20): added to `accountRows` beside the carrier
+ * call that runs now (`servingCallId`), under the same cap as an account line, and written to the
+ * event log at once. No toast. With no carrier call running (a kept worker's watcher; fix round 1,
+ * T8-8), the line waits on the agent (`pendingRows`, under the same cap) and goes beside the
+ * agent's next carrier call, in order (`takePendingRows`). A named limit: the waiting lines are not
+ * carried over a reload, so a reload before that call drops them (the event log keeps them). Never
+ * throws.
+ */
+export async function noteRow($: EngineInterface, a: RosterAgent, line: string): Promise<void> {
+  const callId = a.servingCallId
+  if (callId !== undefined) pushRow(a, callId, line)
+  else {
+    const waiting = (a.pendingRows ??= [])
+    waiting.push(line)
+    if (waiting.length > MAX_ACCOUNT_ROWS) waiting.splice(0, waiting.length - MAX_ACCOUNT_ROWS)
+  }
+  try {
+    await writeLine($, eventLog, { t: 'noteRow', agentId: a.agentId, line, callId: callId ?? null })
+  } catch {
+    // A line that cannot be logged never fails its caller.
+  }
+}
+
+/** A5a, T20: the line for a block of Auto mode, the first or second in a row. */
+export const BLOCK_LINE = 'Auto mode blocked an action of this agent. The agent goes on without it.'
+/** A5a, T20: the line for the third block in a row. */
+export const BLOCKS_LINE = 'Auto mode blocked three actions in a row. This agent cannot ask you, so it goes on without them. To allow them, switch to Bypass permissions.'
+
+/**
+ * Tells each block of Auto mode the fold kept (A5a Task 10, D3; T20), in the same synchronous step
+ * as the fold, before any await (fix round 1: T10-1, T10-2), so the call that serves at the fold
+ * owns them: a count of 1 or 2 notes `BLOCK_LINE`, 3 notes `BLOCKS_LINE`, more
+ * notes nothing. The line is fixed: nothing of the event reaches it (S27). A block folded while no
+ * carrier call serves the agent waits on it as a pending row (`noteRow`; fix pass B, WB-6) and is
+ * shown once, beside the agent's next carrier call (`takePendingRows`). The blocks are taken,
+ * `blockSeq` moved past each, and every row pushed before any await, so a drain that starts
+ * meanwhile tells none twice. No toast. Never throws.
+ */
+export async function noteBlocksOf($: EngineInterface, a: RosterAgent): Promise<void> {
+  const t = a.transcript
+  const taken = t.blocks ?? []
+  t.blocks = undefined
+  const lines: string[] = []
+  for (const b of taken) {
+    if (b.seq <= (a.blockSeq ?? 0)) continue
+    a.blockSeq = b.seq
+    if (b.inARow === 1 || b.inARow === 2) lines.push(BLOCK_LINE)
+    else if (b.inARow === 3) lines.push(BLOCKS_LINE)
+  }
+  if (lines.length === 0) return
+  // Each `noteRow` pushes its row (or its pending row) before its first await, so every row lands
+  // beside the call that serves now, or waits for the next one.
+  await Promise.all(lines.map((line) => noteRow($, a, line)))
+}
+
+/**
+ * What a fold kept, told right after it (A5a Task 10, fix round 1: T10-2): the blocks first, taken
+ * and given to the call that serves now in this synchronous step (`noteBlocksOf`, not awaited), then
+ * the account notices, whose awaits can let another carrier start. Never throws.
+ */
+export async function noteFoldedOf($: EngineInterface, a: RosterAgent): Promise<void> {
+  void noteBlocksOf($, a)
+  await noteAccountsOf($, a)
+}
+
+/** `line` on the carrier row of `callId`, under the account lines' cap. */
+function pushRow(a: RosterAgent, callId: string, line: string): void {
+  const rows = (a.accountRows ??= [])
+  rows.push([callId, line])
+  if (rows.length > MAX_ACCOUNT_ROWS) rows.splice(0, rows.length - MAX_ACCOUNT_ROWS)
+}
+
+/**
+ * The lines `noteRow` kept while no carrier call ran (fix round 1, T8-8), put beside the carrier call
+ * that runs now (`servingCallId`), in order; called when it is set. Nothing with no call running.
+ */
+export function takePendingRows(a: RosterAgent): void {
+  const callId = a.servingCallId
+  const waiting = a.pendingRows
+  if (callId === undefined || waiting === undefined) return
+  a.pendingRows = undefined
+  for (const line of waiting) pushRow(a, callId, line)
 }
 
 /** The account lines drawn on the carrier row of `toolUseId`, in order; empty when none. */

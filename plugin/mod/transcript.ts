@@ -27,6 +27,8 @@
 //   notices (`accounts`) for `accountline.ts` to tell the person: a toast, a dim line on the
 //   carrier row, the event log. They are never lines and never the answer, so no label, folder,
 //   reset or move reaches a model. A Codex agent's fold ignores them.
+// - A Claude agent's `worker/blocked` (A5a Task 10) is kept as its seq and count only (`blocks`), for
+//   `accountline.ts` to draw one fixed line on the carrier row. Never a line, never the answer.
 // - A Claude agent's view (claude-pool step 4, T2): the worker's text before a tool call (the
 //   broker's `agentText` item, a Claude agent's only, of the followed turn and of the followed
 //   thread by the rows' check, `ownThread`) is a line of its own, each of its lines
@@ -151,6 +153,12 @@ export type Transcript = {
    * here reaches a model. Never set for a Codex agent.
    */
   accounts?: AccountNotice[]
+  /**
+   * A5a Task 10: each `worker/blocked` event's `seq` and count of blocks in a row, not told yet.
+   * `noteBlocksOf` (`accountline.ts`) takes them after each fold. Nothing else of the event is kept,
+   * and nothing here reaches a model. Never set for a Codex agent.
+   */
+  blocks?: { seq: number; inARow: number }[]
   /**
    * The Codex pool, part D: a moved Codex agent's turn runs on a new thread (the fork), so the first
    * event that names the followed turn gives the root thread.
@@ -293,10 +301,27 @@ function turnNamed(data: Record<string, unknown>): string | undefined {
   return str(obj(data.params)?.turnId) ?? str(data.turnId)
 }
 
-/** Whether an event is the end of turn `turnId`, refused at a usage limit: a refusal the carrier continues (`roster.ts` `refusalOf`). */
-function isLimitEnd(data: Record<string, unknown>, turnId: string | undefined): boolean {
-  return turnId !== undefined && data.type === 'turn/ended' && data.turnId === turnId && data.status === 'failed' && data.limit != null
+/**
+ * Whether an event is the end of turn `turnId` as a refusal the carrier continues (`roster.ts`
+ * `refusalOf`): refused at a usage limit (`failed`, `limit` set), or ended by a park for the mode
+ * (A5a Task 9: `interrupted`, `cause` `mode`, a change into Auto that did not take).
+ */
+function isRefusedEnd(data: Record<string, unknown>, turnId: string | undefined): boolean {
+  if (turnId === undefined || data.type !== 'turn/ended' || data.turnId !== turnId) return false
+  return (data.status === 'failed' && data.limit != null) || (data.status === 'interrupted' && data.cause === 'mode')
 }
+
+/**
+ * Whether the followed turn ended by a park for the mode (A5a Task 9): its end, read for `t.turnId`,
+ * is `interrupted` with `cause` `mode`. Pure.
+ */
+export function isModeEnded(t: Transcript): boolean {
+  const ended = t.turnEnded
+  return ended !== undefined && ended.turnId === t.turnId && ended.status === 'interrupted' && ended.cause === 'mode'
+}
+
+/** T9, fourth line (A5a Task 9): the restart in Auto did not start; the refusal's text, the agent's final only when no continue follows. */
+export const MODE_STOPPED_LINE = 'The session left Bypass permissions, and this agent could not be restarted in Auto mode, so it was stopped. Send it a message to continue.'
 
 /**
  * Dogfood E4, fix round 2: how many events of a page the fold takes, from its first. A page may hold
@@ -329,21 +354,21 @@ export function foldedCount(t: Transcript, events: readonly AgentEvent[], mayCon
     const named = turnNamed(data)
     const opens = data.type === 'account/moved' || data.type === 'turn/started' || (named !== undefined && moved.has(named))
     if (owed !== undefined && opens && named !== undefined && named !== owed) return i
-    if (owed === undefined && isLimitEnd(data, t.turnId)) owed = t.turnId
+    if (owed === undefined && isRefusedEnd(data, t.turnId)) owed = t.turnId
   }
   return events.length
 }
 
 /**
- * Dogfood E4, fix round 2: whether a page ends the followed turn `t.turnId` at a usage limit, with no
- * agent's end read: a refusal only the carrier's fold continues. A reader that cannot continue it
+ * Dogfood E4, fix round 2: whether a page ends the followed turn `t.turnId` at a usage limit (or, A5a
+ * Task 9, by a park for the mode), with no agent's end read: a refusal only the carrier's fold continues. A reader that cannot continue it
  * (the relay's drain) leaves such a page unread for the carrier's poll. Pure.
  */
 export function owesContinue(t: Transcript, events: readonly AgentEvent[]): boolean {
   if (t.agentEnded !== undefined || events.some((x) => str(obj(x.data)?.type) === 'agent/ended')) return false
   return events.some((x) => {
     const data = obj(x.data)
-    return data !== undefined && isLimitEnd(data, t.turnId)
+    return data !== undefined && isRefusedEnd(data, t.turnId)
   })
 }
 
@@ -576,6 +601,18 @@ function autoReviewLine(t: Transcript, type: string, data: Record<string, unknow
 }
 
 /**
+ * The events the broker dropped before a page asked from `after`: its first `seq` past `after + 1`
+ * is a gap (the broker's queue keeps at most `BROKER_QUEUE` events). 0 when none. The one gap signal:
+ * the transcript's line (`ingest`) and the facts' unknown count (`facts.ts` `noteFacts`) read it.
+ */
+export function droppedBefore(after: number, events: readonly Pick<AgentEvent, 'seq'>[]): number {
+  const first = events[0]
+  if (first === undefined) return 0
+  const seq = Number(first.seq)
+  return Number.isSafeInteger(seq) && seq > after + 1 ? seq - after - 1 : 0
+}
+
+/**
  * Folds one page of events in. `after` is the cursor the page was asked from: a first `seq`
  * past `after + 1` is a gap. Returns the number of events dropped (0 when none). `isWorkflow`: a
  * Workflow agent's park lines promise no resume, since nothing resumes one (claude-pool step 5, Task 5).
@@ -593,22 +630,17 @@ export function ingest(t: Transcript, after: number, events: readonly AgentEvent
   const mayHold = mayContinue && t.agentEnded === undefined && !events.some((x) => str(obj(x.data)?.type) === 'agent/ended')
   // Dogfood E4, fix round 2: the carrier folds no event of a turn its owed continue has not named yet.
   const taken = events.slice(0, foldedCount(t, events, mayContinue))
-  let dropped = 0
-  const first = taken[0]
-  if (first !== undefined) {
-    const seq = Number(first.seq)
-    if (Number.isSafeInteger(seq) && seq > after + 1) {
-      dropped = seq - after - 1
-      // Any command running across the gap may have completed in it (Task 5h.C review, M3).
-      for (const id of [...t.open.keys(), ...t.background.keys()]) t.unsure.set(id, 'dropped')
-      t.gapped = true
-      t.answerAfterGap = false
-      // A Claude worker asks nothing (claude-pool step 5, Task 3, M1): its line has no sentence about a request.
-      const asks = w.engine === '' ? '' : ' An approval or input request among them may be lost; the broker denies it after its timeout.'
-      t.lines.push(
-        `${dropped} ${w.engine}event${dropped === 1 ? ' was' : 's were'} dropped by the broker's ${BROKER_QUEUE}-event queue before this agent read ${dropped === 1 ? 'it' : 'them'}.${asks}`,
-      )
-    }
+  const dropped = droppedBefore(after, taken)
+  if (dropped > 0) {
+    // Any command running across the gap may have completed in it (Task 5h.C review, M3).
+    for (const id of [...t.open.keys(), ...t.background.keys()]) t.unsure.set(id, 'dropped')
+    t.gapped = true
+    t.answerAfterGap = false
+    // A Claude worker asks nothing (claude-pool step 5, Task 3, M1): its line has no sentence about a request.
+    const asks = w.engine === '' ? '' : ' An approval or input request among them may be lost; the broker denies it after its timeout.'
+    t.lines.push(
+      `${dropped} ${w.engine}event${dropped === 1 ? ' was' : 's were'} dropped by the broker's ${BROKER_QUEUE}-event queue before this agent read ${dropped === 1 ? 'it' : 'them'}.${asks}`,
+    )
   }
   for (const ev of taken) {
     const seq = Number(ev.seq)
@@ -659,9 +691,10 @@ export function ingest(t: Transcript, after: number, events: readonly AgentEvent
       if (ended.backgroundTasks === 0) t.jobs = undefined
       if (t.quietTurn !== undefined && ended.turnId !== t.quietTurn) t.quietTurn = undefined
       if (t.turnId !== undefined && ended.turnId === t.turnId) {
-        // A Claude turn refused at a usage limit (claude-pool step 2, Task 4): its background lines are
-        // held while the continue runs, its chain's parks write no line, and the refusal's own park is due.
-        const isRefused = mayHold && w === CLAUDE_WORDS && ended.status === 'failed' && ended.limit != null
+        // A Claude turn refused at a usage limit (claude-pool step 2, Task 4), or ended by a park for
+        // the mode (A5a Task 9): its background lines are held while the continue runs, its chain's
+        // parks write no line, and the refusal's own park is due.
+        const isRefused = mayHold && w === CLAUDE_WORDS && isRefusedEnd(data, t.turnId)
         // The quiet window's park lines are held beside the background lines (`releaseHeld`).
         if (isRefused) t.held ??= []
         for (const [id, r] of t.open) {
@@ -673,7 +706,7 @@ export function ingest(t: Transcript, after: number, events: readonly AgentEvent
         t.open.clear()
         t.turnEnded = ended
         // Dogfood E4, fix round 2: the carrier owes this refusal a continue, either vendor's.
-        if (mayHold && isLimitEnd(data, t.turnId)) t.pendingContinue = ended.turnId
+        if (mayHold && isRefusedEnd(data, t.turnId)) t.pendingContinue = ended.turnId
         if (isRefused) {
           t.quietTurn = ended.turnId
           t.parksDue = 1
@@ -691,8 +724,8 @@ export function ingest(t: Transcript, after: number, events: readonly AgentEvent
       const parked = data as unknown as AgentParked
       const commands = [...t.background.entries(), ...t.open.entries()]
       const resumes = isWorkflow ? '' : ', so a resume continues it'
-      // Within a refused turn's quiet window (claude-pool step 2, Task 4) the park writes no line: its
-      // lines are held while the refusal's lines are (`releaseHeld`), and dropped after.
+      // Within a refused turn's quiet window (claude-pool step 2, Task 4) a clean park writes no line:
+      // its lines are held while the refusal's lines are (`releaseHeld`), and dropped after.
       const lines: string[] = []
       if (isCleanPark(parked)) {
         for (const [, r] of commands) lines.push(`Ended by the park: \`${shown(r)}\`.`)
@@ -708,7 +741,17 @@ export function ingest(t: Transcript, after: number, events: readonly AgentEvent
       const isQuiet = t.routinePark === 'due' && isCleanPark(parked) && commands.length === 0
       if (t.routinePark === 'due') t.routinePark = isQuiet ? 'quiet' : undefined
       if (isQuiet) lines.length = 0
-      if (t.quietTurn === undefined) t.lines.push(...lines)
+      // A5a Task 9: outside a quiet window, a clean park for the mode writes no line: T9's third line
+      // tells the person (a kept worker parked with no turn running, or in a turn of its own). Fix
+      // pass B (SF-1): a park that is not clean writes its line whatever its cause, so a leftover
+      // it reports is never dropped.
+      // Inside a quiet window, a park that reports a leftover writes its line at once rather than
+      // holding it, so a continue that moves the turn on, or an end that drops the held lines,
+      // cannot lose it. Any other park there is held as before.
+      const isLeftover = Array.isArray(parked.leftovers) && parked.leftovers.length > 0
+      if (t.quietTurn === undefined) {
+        if (parked.cause !== 'mode' || !isCleanPark(parked)) t.lines.push(...lines)
+      } else if (isLeftover) t.lines.push(...lines)
       else if (t.held !== undefined) for (const line of lines) t.held.push([null, line])
       t.agentParked = parked
       if (t.parksDue !== undefined && t.parksDue > 0) t.parksDue -= 1
@@ -718,6 +761,11 @@ export function ingest(t: Transcript, after: number, events: readonly AgentEvent
       // `parksDue`). A Codex agent of the pool has them too since the Codex pool, part D.
       const notice = accountNotice(type, seq, data)
       if (notice !== undefined) (t.accounts ??= []).push(notice)
+    } else if (type === 'worker/blocked') {
+      // A5a Task 10: a block of Auto mode, told to the person only (`accountline.ts`): its count,
+      // nothing else of the event. Never a line, never the answer, and it touches no other state.
+      const inARow = data.inARow
+      if (Number.isSafeInteger(seq) && typeof inARow === 'number' && Number.isSafeInteger(inARow) && inARow > 0) (t.blocks ??= []).push({ seq, inARow })
     } else if (type === 'agent/ended') {
       for (const r of [...t.background.values(), ...t.open.values()]) {
         t.lines.push(`Ended by the stop: \`${shown(r)}\`.`)
@@ -904,6 +952,9 @@ export const FAILED_LEAD = 'FAILED: '
 
 /** The final answer of a turn that ended: Codex's last root message, or the failure. */
 export function finalOfTurn(t: Transcript, ended: TurnEnded, w: Words = CODEX_WORDS): string {
+  // A5a Task 9: a turn a park for the mode ended is a refusal; its text is the agent's final only
+  // when no continue follows (S26).
+  if (ended.status === 'interrupted' && ended.cause === 'mode') return MODE_STOPPED_LINE
   if (ended.status === 'failed') {
     return `${FAILED_LEAD}${w.failed} ${typeof ended.error === 'string' && ended.error !== '' ? ended.error : w.noErrorText}`
   }
