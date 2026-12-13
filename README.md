@@ -92,4 +92,4 @@ Apache-2.0. See `LICENSE`. Third-party licences are in `THIRD-PARTY-NOTICES`.
 
 Subagent Roster is not affiliated with Anthropic or OpenAI.
 
-Version 0.2.0, from source commit `b546a54feb1ca01b3932a4179a6455ac8e68d31c`. See `SOURCE`.
+Version 0.3.0, from source commit `a0e08dc07afb683574dd2ebc7bf0f01ab7d83bfc`. See `SOURCE`.

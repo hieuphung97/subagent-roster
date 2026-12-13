@@ -25,9 +25,8 @@
 // - The spawn time is the mod's clock where the record is made from its spawn (the spawn's reply or
 //   its first step), read without waiting.
 // - A running line Desktop draws holds the timer at that draw, however its record came to be (a
-//   spawn, a carry, a claim), when it has a time part; a line with no spawn time needs no timer.
-// - An end the mod learns from the broker with no end path (the heartbeat, a reload, a hand-over's
-//   cancel) ends the line through `brokerEnd`, the one mapping of a broker end to the line.
+//   spawn, a claim), when it has a time part; a line with no spawn time needs no timer.
+// - An end the mod learns from the broker with no end path (the heartbeat) ends the line through `brokerEnd`, the one mapping of a broker end to the line.
 // - Every text the line draws that is not a fixed word of the mod (the model, the effort, the kind,
 //   the wait line) is cut before its first line break of any kind, then cleaned.
 // - The tokens (plan A4, Task 6): the record's count (`facts.ts` `tokenCount`: the latest request's
@@ -253,8 +252,7 @@ export function brokerEndState(endStatus: string | null | undefined): EndState {
 }
 
 /**
- * An end the mod learned from the broker with no end path (the heartbeat, a reload, a hand-over's
- * cancel): the line ends by `brokerEndState`, through `endAs`, while it is still open. A line that
+ * An end the mod learned from the broker with no end path (the heartbeat): the line ends by `brokerEndState`, through `endAs`, while it is still open. A line that
  * already ended keeps its state: a broker end read after the run's own end (an idle agent's lease,
  * a session's end) is not the end of the run the line draws.
  */

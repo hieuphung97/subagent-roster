@@ -14,7 +14,7 @@
 // - A gap (feature fix round 1, I1): a page whose first `seq` is past its `after + 1` lost events
 //   to the broker's queue (`droppedBefore`, the transcript's own signal). A lost event may have held
 //   output that no later request restores, so the count is unknown from then on (`lost`), across
-//   turns, a reload and a hand-over. Model events still apply.
+//   turns. Model events still apply.
 //   Feature fix round 2, F2: the gap is judged from the highest `seq` the facts already applied, when
 //   that is past `after`. A reader whose cursor is behind (another reader acknowledged the events
 //   between) lost nothing the facts lack.
@@ -229,34 +229,4 @@ export function shownModel(a: RosterAgent): string {
 export function shownEffort(a: RosterAgent): string {
   if (a.brokerId === undefined) return ''
   return codexModelText(a.engine === 'claude' ? a.effort : (a.effort ?? a.runEffort))
-}
-
-/** Carried or handed-over facts as `TokenFacts`; undefined for anything not of that shape. */
-export function factsOf(x: unknown): TokenFacts | undefined {
-  if (x === null || typeof x !== 'object' || Array.isArray(x)) return undefined
-  const r = x as Record<string, unknown>
-  const whole = (n: unknown): n is number => Number.isSafeInteger(n) && (n as number) >= 0
-  if (!whole(r.ended) || typeof r.seq !== 'string' || !SEQ.test(r.seq) || !Array.isArray(r.open)) return undefined
-  if (r.input !== undefined && !whole(r.input)) return undefined
-  if (r.inputKey !== undefined && typeof r.inputKey !== 'string') return undefined
-  if (r.turn !== undefined && typeof r.turn !== 'string') return undefined
-  if (r.lost !== undefined && r.lost !== true) return undefined
-  if (r.modelDue !== undefined && r.modelDue !== true) return undefined
-  if (r.settled !== undefined && r.settled !== true) return undefined
-  const open: [string, number][] = []
-  for (const p of r.open) {
-    if (!Array.isArray(p) || p.length !== 2 || typeof p[0] !== 'string' || !whole(p[1])) return undefined
-    open.push([p[0], p[1]])
-  }
-  return {
-    ...(r.input === undefined ? {} : { input: r.input }),
-    ...(r.inputKey === undefined ? {} : { inputKey: r.inputKey as string }),
-    ended: r.ended,
-    ...(r.turn === undefined ? {} : { turn: r.turn as string }),
-    open,
-    seq: r.seq,
-    ...(r.lost === true ? { lost: true as const } : {}),
-    ...(r.modelDue === true ? { modelDue: true as const } : {}),
-    ...(r.settled === true ? { settled: true as const } : {}),
-  }
 }

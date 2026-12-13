@@ -14,24 +14,21 @@
 //   `$.process.run` (`$.fs` gives no mode), once per instance, two callers awaiting one check, after
 //   the links passed (`ensureExecutable`). It runs no `xattr` and strips no quarantine. A marker that
 //   is there but unreadable is taken as none, and a failed start names it.
-// - The pair. The broker path, the plugin root and the protocol number the session started with. A
-//   first instance takes them at its first ready `ensure`; a reloaded instance takes them from the
-//   record (`reload.ts`, record `v: 2`) while its own protocol number equals the record's, so after
-//   `/reload-plugins` the session stays on the broker it started with, and starts it again from that
-//   path if it ended idle (`link.ts` `runEnsure`). The record's path is taken only when this plugin
-//   can give it (`reload.ts`).
+// - The pair. The broker path, the plugin root and the protocol number the session started with. An
+//   instance takes them at its first ready `ensure`, and starts that broker again from that path if
+//   it ended idle (`link.ts` `runEnsure`). Since V2 (Task 1) a reloaded instance carries nothing from
+//   the one before it: it takes its own pair.
 // - The blocks. Two cases start no new agent in the session, each said once in one line on the
 //   status line (after the needs active then, by `capability.ts`'s composing; V7) and in the transcript: a reload to a mod of another protocol number (`PROTOCOL_LINE`),
 //   and a pair whose shipped broker file an update removed (`FILES_LINE`), read when a start fails
 //   and at each create, even while that broker still runs. Only a read that answers "no file" says
 //   so; a refused read is unknown (`isGone`). Nothing running is failed by either: the
-//   link stays, and the heartbeat and the polls go on. Neither sends a request to a broker. The record
-//   carries the lines told (`told`), so a later reload tells none of them again.
-// - The update notice (`UPDATE_LINE`), once per session in all, on the status line after the needs
-//   active then (V7), and in the transcript (the record carries that it was told,
-//   so a reload does not tell it again): raised when a reloaded instance's own root is not the
-//   record's root, or when the instance's own root holds `.orphaned_at` (Claude Code's mark on a
-//   replaced version folder; M1a), read at the session's start and at a create, at most once a minute.
+//   link stays, and the heartbeat and the polls go on. Neither sends a request to a broker. Since V2
+//   (Task 1) nothing raises `PROTOCOL_LINE`: it came from release 2's reload carry.
+// - The update notice (`UPDATE_LINE`), once per instance in all, on the status line after the needs
+//   active then (V7), and in the transcript: raised when the instance's own root holds `.orphaned_at`
+//   (Claude Code's mark on a replaced version folder; M1a), read at the session's start and at a
+//   create, at most once a minute.
 //   Claude Code gives a mod no event for an update (`READING-m2.md`); its own line "Plugin updated: …
 //   Run /reload-plugins to apply" stays as it is.
 
@@ -238,7 +235,7 @@ export function currentPair(): Pair | undefined {
   return pair
 }
 
-/** Records the pair: a first instance's first ready `ensure`, or a reloaded instance's record. */
+/** Records the pair: the instance's first ready `ensure`. */
 export function setPair(p: Pair): void {
   pair = p
 }
@@ -246,21 +243,6 @@ export function setPair(p: Pair): void {
 /** The line that keeps new agents from starting in this session, or undefined. */
 export function sessionBlock(): string | undefined {
   return block
-}
-
-/**
- * The block lines and the notice this session was already told (Install, C3): the record carries them
- * (`reload.ts`, `told`), so a later reload tells none of them again.
- */
-export function toldLines(): string[] {
-  return [...said]
-}
-
-/** The record says the session was told these lines: this instance does not tell them again. */
-export function noteTold(lines: unknown): void {
-  if (!Array.isArray(lines)) return
-  for (const x of lines) if (x === PROTOCOL_LINE || x === FILES_LINE || x === UPDATE_LINE) said.add(x)
-  if (said.has(UPDATE_LINE)) isUpdateTold = true
 }
 
 /**
@@ -292,16 +274,6 @@ async function sayOnce($: Ui, line: string): Promise<void> {
 export async function blockSession($: Ui, line: string): Promise<void> {
   block ??= line
   await sayOnce($, line)
-}
-
-/** Whether this session was already told of an update (the record carries it across a reload). */
-export function updateTold(): boolean {
-  return isUpdateTold
-}
-
-/** The record says the session was told: this instance does not tell it again. */
-export function noteUpdateTold(): void {
-  isUpdateTold = true
 }
 
 /** Tells the session once, in all, that an update is installed. */

@@ -1,7 +1,6 @@
 // The session's link to the broker: the nonce, the broker `ensure` last found ready, and the
 // gate's `coreSwap` as read at `session.start`. Module state, shared by the status pane and the
-// Roster agents. A reload of the module makes a new nonce, which the next `ensure` registers, unless
-// the reloaded instance carries the broker session across the reload (M2c Task 5d; `reload.ts`).
+// Roster agents. A reload of the module makes a new nonce, which the next `ensure` registers.
 
 import { atom, update } from 'claude-code'
 import type { EngineInterface } from 'claude-code'
@@ -20,10 +19,7 @@ export const broker = atom({ plugin: 'subagent-roster', key: 'broker' } as const
 let session: ReturnType<typeof newSession> | undefined
 // The broker the last `ensure` found ready, which the Roster agents call with the nonce.
 let ready: BrokerLink | undefined
-// Whether `ready` is the link a reloaded instance's adoption verified (`adoptSessionLink`): a failed
-// `ensure` keeps it (Install, C3; review focus 4), until a ready `ensure` replaces it.
-let isAdoptedLink = false
-// The session nonce's SHA-256: the broker's name for this session (the reload record names it).
+// The session nonce's SHA-256: the broker's name for this session.
 let sessionHash: string | undefined
 // The gate's `coreSwap` as read at `session.start`; off until then.
 let coreSwapOn = false
@@ -40,20 +36,7 @@ export type SandboxHold = { readonly seen: readonly string[] | undefined; readon
 const NO_HOLD: SandboxHold = { seen: undefined, wasEnabled: false, held: false, newly: [] }
 let sandboxHold: SandboxHold = NO_HOLD
 
-/**
- * A reloaded instance continues the broker session its record names (M2c Task 5d; owner decision
- * 38; `reload.ts`): the same nonce, so the next `ensure` registers the same session again, and the
- * same socket until then. Only `reload.ts` calls it, once the record is verified.
- */
-export function adoptSessionLink(link: BrokerLink, nonceHash: string): void {
-  linkEpoch++
-  session = Promise.resolve({ nonce: link.nonce, nonceHash })
-  sessionHash = nonceHash
-  ready = link
-  isAdoptedLink = true
-}
-
-/** The session nonce's SHA-256 once `ensure` ran (or a reload adopted it); undefined before. */
+/** The session nonce's SHA-256 once `ensure` ran; undefined before. */
 export function currentNonceHash(): string | undefined {
   return sessionHash
 }
@@ -63,14 +46,177 @@ export function currentLink(): BrokerLink | undefined {
   return ready
 }
 
+/** How long a call to the spawn hook waits for the mod's start at most (issue #126): 5 s, V1's `ADOPTION_WAIT_MS`. */
+export const START_WAIT_MS = 5_000
+
 export function isCoreSwapOn(): boolean {
   return coreSwapOn
 }
 
-export function setCoreSwap(on: boolean, version = ''): void {
+/** Sets the gate's verdict, from a start of this instance or a unit test's call. */
+export function setCoreSwap(on: boolean, version = '', start = 0): void {
   coreSwapOn = on
   engineVersion = version
   if (!on) sandboxHold = NO_HOLD
+  isGateSet = true
+  gateStart = start
+  // The start that sets the gate is in flight as it does (V2-T2-21).
+  isGateStartDone = false
+  wakeGateWaiters()
+}
+
+// Issue #126: until a start of this instance sets the gate, `coreSwapOn` is no verdict. Until the
+// first verdict, a call to the spawn hook waits at the hook's entry (`awaitStartInFlight`), at most
+// the bound its caller names, before the hook reads anything: in the instance's first window (from
+// the instance's start, as its `instance` line records it, before any start began: the live order,
+// where a resume came 28 ms after the instance's start and `session.start` began at 43 ms), and while
+// a start is in flight. A start is in flight until it has finished: until its `done` settles (set
+// after its own `ensure` and its registration of the agent types (V2-T2-19), or in its `finally`
+// when it throws), not when it sets the gate (6R-22).
+// Once the start whose gate is in use has ended (its `ensure` included; V2-T2-1, V2-T2-24), no call
+// waits at its arrival until a later start sets the gate again: a later start (a `/clear`, a second
+// full start) is not waited for before its gate, and the base admits on the earlier verdict (V1's named limit, 6R-1 to 6R-3; its pins were rows of the hand-over
+// family's test files, which V2 removed). Starts are counted, not kept (6R-19): only the newest
+// one's state is held. A call that need not wait does not yield: the hook's body runs in the
+// microtask the call came in, as at 3036eb9a (6R-24).
+/** Whether a start of this instance has set the gate (`setCoreSwap`; a unit test's call counts). */
+let isGateSet = false
+/** The number of the start that set the gate last (`setCoreSwap`'s `start`); 0 for none, or for a unit test's call. */
+let gateStart = 0
+/**
+ * Whether that start (`gateStart`) has ended (V2-T2-1, V2-T2-17, V2-T2-21, V2-T2-24). Until then, a
+ * call waits for it, even once it has set the gate: it has not run its `ensure` yet. Only that start
+ * settles it, at its own end: another start that ends meanwhile settles nothing. A start that sets
+ * the gate later takes over, and clears it.
+ */
+let isGateStartDone = false
+/** The number of the newest start of this instance that began (`beginStart`); 0 before the first. */
+let newestStart = 0
+/** Whether the newest start has finished: its `done` settled. */
+let isNewestDone = false
+/**
+ * When this instance started, on the wall clock: its event log's `startedAt`, which its `instance`
+ * line records (`openFirstWindow`, 6R-23). Before any instance, no window is open.
+ */
+let instanceStartedAt = Number.NEGATIVE_INFINITY
+/**
+ * The newest start's number when the first window opened (`openFirstWindow`): the starts up to it
+ * began before the window. A start that began before it and failed with no verdict does not close
+ * the window (6R-25).
+ */
+let windowBase = 0
+/**
+ * Whether the instance's first window has closed with no start heard: a waiter's bound passed
+ * before any start began. The window also closes once a start begins, and at the bound after the
+ * instance's start.
+ */
+let isFirstWindowShut = false
+/** Wakes every waiter to look again; replaced at each wake. */
+let wakeAll: () => void = () => undefined
+let gateChanged = new Promise<void>((resolve) => (wakeAll = resolve))
+
+function wakeGateWaiters(): void {
+  const wake = wakeAll
+  gateChanged = new Promise<void>((resolve) => (wakeAll = resolve))
+  wake()
+}
+
+/** Whether a start of this instance has set the gate: `isCoreSwapOn` is then its verdict. */
+export function isGateKnown(): boolean {
+  return isGateSet
+}
+
+/**
+ * `registerRoster` only, as the instance's event log opens: the instance started at `at` (its
+ * `instance` line's `startedAt`). Its first window is measured from then (6R-23). While no start has
+ * set the gate, the window is the registration's own: a start that began before it does not close
+ * it (6R-25). Once a verdict is set, nothing waits, and the window's base stays as it was (6R-3).
+ */
+export function openFirstWindow(at: number): void {
+  instanceStartedAt = at
+  isFirstWindowShut = false
+  if (!isGateSet) windowBase = newestStart
+}
+
+/**
+ * `session.start` only, before anything it awaits: a start of this instance is in flight until
+ * `done`, the start's own promise that it finished, settles. Returns its number. An older start's
+ * finish never ends a wait for a newer one (6R-18, 6R-21).
+ */
+export function beginStart(done: Promise<unknown>): number {
+  const start = ++newestStart
+  isNewestDone = false
+  const finished = () => {
+    if (start === newestStart) isNewestDone = true
+    if (start === gateStart) isGateStartDone = true
+    wakeGateWaiters()
+  }
+  void done.then(finished, finished)
+  wakeGateWaiters()
+  return start
+}
+
+/**
+ * Whether a start is in flight: the newest start has not finished, or the start whose gate is in use
+ * has not finished (V2-T2-21). The one test of both `mustWaitAtEntry` and `awaitStartInFlight`. So a
+ * newer start that ends, a throw before its gate included, does not end a wait for the start that
+ * set the gate and has not run its `ensure`; and an older start that ends does not end a wait for a
+ * newer one (6R-18, 6R-21).
+ */
+function isStartInFlight(): boolean {
+  return (newestStart > 0 && !isNewestDone) || (gateStart > 0 && !isGateStartDone)
+}
+
+/** Whether a call that arrives now is in the instance's first window: no start began in it yet, within `ms` of the instance's start. */
+function isInFirstWindow(ms: number): boolean {
+  if (newestStart > windowBase || isFirstWindowShut) return false
+  if (Date.now() - instanceStartedAt >= ms) isFirstWindowShut = true
+  return !isFirstWindowShut
+}
+
+/**
+ * Whether a call that reaches the spawn hook now must wait at its entry (issue #126): no start has
+ * set the gate, and a start is in flight or the call is in the instance's first window; or the start
+ * whose gate is in use has not ended (between its gate and its `ensure`; V2-T2-1, V2-T2-24), the
+ * test the wait itself uses. Decided at once, with no await, so a call that need not wait runs the hook in the
+ * microtask it came in (6R-24).
+ */
+export function mustWaitAtEntry(ms: number): boolean {
+  if (isGateSet) return !isGateStartDone && isStartInFlight()
+  return isStartInFlight() || isInFirstWindow(ms)
+}
+
+/**
+ * The spawn hook's wait at its entry, for a call that `mustWaitAtEntry` holds. It waits until the
+ * newest start and the start whose gate is in use have finished (`isStartInFlight`; before any start
+ * began in the first window, until the first verdict),
+ * or until `ms` from the call, whichever comes first. A start that begins during the wait is waited
+ * for in the same bound: the wait is never longer than `ms`. A bound that passes with no start heard
+ * in the window shuts the first window. Returns whether the bound ended the wait with the start
+ * still unfinished, or no bound could be armed (V2-T2-20): that call takes the startup refusal,
+ * whatever a start sets later (6R-9, 6R-21). Never throws.
+ */
+export async function awaitStartInFlight($: Pick<EngineInterface, 'clock'>, ms: number): Promise<boolean> {
+  // While a start is in flight, the call waits for its finish; before any start began in the first
+  // window, for the first verdict.
+  const isWaiting = () => isStartInFlight() || (newestStart === windowBase && !isGateSet)
+  let isPast = false
+  let timer: { cancel(): void } | undefined
+  try {
+    timer = $.clock.after(ms, () => {
+      isPast = true
+      if (newestStart === windowBase) isFirstWindowShut = true
+      wakeGateWaiters()
+    })
+    while (!isPast && isWaiting()) await gateChanged
+    return isWaiting()
+  } catch {
+    // No timer, so no bound (V2-T2-20): the call counts as one whose wait reached its bound, and is
+    // refused. It never goes on as if it need not wait.
+    return true
+  } finally {
+    timer?.cancel()
+  }
 }
 
 /** What the mod keeps of Claude's sandbox-enabled reading (`settings.ts` `noteSandboxHold`). */
@@ -96,7 +242,6 @@ export function currentEngineVersion(): string {
 /** Unit tests only: the broker link as if `ensure` had found it ready (undefined: none); the status line's broker part forgotten. */
 export function adoptLinkForTests(link: BrokerLink | undefined): void {
   ready = link
-  isAdoptedLink = false
   isBrokerDown = false
 }
 
@@ -120,9 +265,6 @@ function noteBrokerDown($: EngineInterface, isDown: boolean): void {
 
 /** Runs `ensure` against the session's pair, or the configured, shipped or development broker, and stores what it found. */
 export async function runEnsure($: EngineInterface, configured: unknown): Promise<RosterBroker> {
-  // No session is minted while a reloaded instance's adoption is pending (the Task 5d remediation,
-  // R2): the adoption may carry the session, and this `ensure` then registers the carried nonce.
-  if (adoptionGate !== undefined) await bounded($, adoptionGate)
   // Install, C3 (`pair.ts`): a session whose pair an update broke starts nothing and runs nothing.
   const blocked = sessionBlock()
   if (blocked !== undefined) {
@@ -131,7 +273,7 @@ export async function runEnsure($: EngineInterface, configured: unknown): Promis
     noteBrokerDown($, false)
     return failed
   }
-  // The session's pair once known: the broker it started with, after a reload too. Else the option,
+  // The session's pair once known: the broker it started with. Else the option,
   // the shipped broker (with a release's marker; its bit checked before its first start), or the
   // development build.
   const own = currentPair()
@@ -162,10 +304,8 @@ export async function runEnsure($: EngineInterface, configured: unknown): Promis
     before = was
     return { state: 'starting', path }
   })
-  const epoch = linkEpoch
   session ??= newSession()
   const { nonce, nonceHash } = await session
-  if (epoch !== linkEpoch) return overtaken(path)
   sessionHash = nonceHash
   const ensured = await ensure($, path, nonceHash)
   // A dispatch a person's stop cut (M2c Task 7j, the Task 7i review's LC7i-1; `broker.ts`
@@ -179,15 +319,12 @@ export async function runEnsure($: EngineInterface, configured: unknown): Promis
   // A marker that is there but could not be read was taken as none (spec 5.2): a failed start says so.
   const result: RosterBroker =
     ensuredResult.state === 'failed' && isMarkerUnreadable ? { ...ensuredResult, reason: `${ensuredResult.reason}; ${MARKER_UNREADABLE}` } : ensuredResult
-  // An adoption that landed while this `ensure` ran keeps its link: a late `ensure` never overwrites it.
-  if (epoch !== linkEpoch) return overtaken(path)
   // The pair's shipped broker file is gone (an update's clean-up removed the old version folder):
   // this session starts no new agent, and says so once (`pair.ts` `FILES_LINE`).
   const isFilesGone = result.state !== 'ready' && own !== undefined && isShipped(own) && (await isGone($, own.path))
   if (result.state === 'ready') {
     ready = { socket: result.socket, nonce }
-    isAdoptedLink = false
-  } else if (!(own !== undefined && ready !== undefined && (isFilesGone || isAdoptedLink))) ready = undefined
+  } else if (!(own !== undefined && ready !== undefined && isFilesGone)) ready = undefined
   // Else the link is kept (review focus 4): the broker it names may still serve the work already
   // running, whose heartbeat and polls go on there; a new create is refused by the block.
   if (result.state === 'ready' && own === undefined) setPair({ path, root: $.plugin.root, protocol: PROTOCOL_VERSION })
@@ -199,41 +336,6 @@ export async function runEnsure($: EngineInterface, configured: unknown): Promis
 
 /** What a `runEnsure` through a cut dispatch answers: the link and the broker state are left as they were. */
 const CUT_REASON = "a person's stop cut this dispatch, so its broker calls failed for that alone; the link is kept as it was"
-
-/** What a `runEnsure` an adoption overtook answers: the adopted link's broker, its own result dropped. */
-function overtaken(path: string): RosterBroker {
-  if (ready === undefined) return { state: 'failed', path, reason: 'an adoption replaced the session while ensure ran' }
-  return { state: 'ready', path, socket: ready.socket, buildId: '', registered: 'registered' }
-}
-
-/** Set while a reloaded instance's adoption is pending (`reload.ts` `beginAdoption`); `runEnsure` waits for it. */
-let adoptionGate: Promise<void> | undefined
-/** Counts adoptions, so a `runEnsure` an adoption overtook keeps the adopted link. */
-let linkEpoch = 0
-
-/**
- * The adoption's wait, bounded: `session.start` settles it once `carryAtStart` decides, and always in
- * its `finally`, so it ends; the bound only keeps a `session.start` that never returns from holding
- * every `ensure` for good. Never throws.
- */
-async function bounded($: Pick<EngineInterface, 'clock'>, gate: Promise<void>): Promise<void> {
-  let timer: { cancel(): void } | undefined
-  try {
-    await Promise.race([gate, new Promise<void>((resolve) => (timer = $.clock.after(ADOPTION_GATE_MS, () => resolve())))])
-  } catch {
-    // No timer: the gate alone.
-  } finally {
-    timer?.cancel()
-  }
-}
-
-/** How long `runEnsure` waits for a pending adoption at most. */
-const ADOPTION_GATE_MS = 10_000
-
-/** `reload.ts` only: the pending adoption `runEnsure` waits for, or undefined once it is decided. */
-export function setAdoptionGate(gate: Promise<void> | undefined): void {
-  adoptionGate = gate
-}
 
 /**
  * Runs `ensure` again with the session's nonce hash; the link once the broker is ready, marked

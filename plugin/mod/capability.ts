@@ -1,6 +1,7 @@
 // Capability state per process (decision 0003 §3; plan M2c Task 2). Each capability of the
 // registry (`registry.ts`) reads, for this process:
-// - `measured`: the running Claude Code version is one every deciding dependency was measured on;
+// - `measured`: the running Claude Code version is one every deciding dependency with no run-time
+//   check was measured on (an entry with a check lists no version: its check decides; V2 Task 4);
 // - `checked`: its run-time check passed in this process (only from `assumed` or `unverified`);
 // - `assumed`: neither, on a release version at or above the floor (decision 0007 §1);
 // - `unverified`: neither, on a version below the floor or one that does not read;
@@ -42,11 +43,11 @@ import type { EngineInterface } from 'claude-code'
 import { eventLog, type RosterAgent } from './agent'
 import { probeStatusWords } from './approvestep'
 import { writeLine } from './eventlog'
-import { compareVersions, describeVerdict, evaluate, isEnabled, parseVersion, statusLine, TESTED } from './gate'
+import { compareVersions, describeVerdict, evaluate, isEnabled, parseVersion, statusLine, TESTED, type VersionCheck } from './gate'
 import { brokerDownLine, currentEngineVersion } from './link'
 import { sessionBlock } from './pair'
 import type { RosterGate } from '../types/index.d.ts'
-import { CAPABILITIES, capabilityOf, CODEX_DEPENDENCIES, codexCapabilityOf, DEPENDENCIES, failureOn, measuredOn, passSignalVersions, type Capability, type CapabilityId, type CheckId } from './registry'
+import { CAPABILITIES, capabilityOf, CODEX_DEPENDENCIES, codexCapabilityOf, DEPENDENCIES, dependenciesOf, failureOn, isDecidedByCheck, measuredOn, passSignalVersions, type Capability, type CapabilityId, type CheckId } from './registry'
 import { applyReport, CODEX_TOAST_MS, codexChangeLine, codexRowStates, codexStateOf, codexStatusWords, codexView } from './codex'
 
 /** The prefix the mod's own toast texts open with. */
@@ -92,6 +93,15 @@ export type CapabilityChange = { id: CapabilityId; label: string; from: Capabili
 /** How long a capability change's toast stays, in milliseconds (the gate's toast's). */
 export const CHANGE_TOAST_MS = 10_000
 
+/**
+ * Keeps `session-version`'s check result for `/roster doctor` (V2 Task 6, fix round 1, T6-1). Core
+ * swap is the gate's, not a capability with a state here: the gate's own verdict acts on the same
+ * reply, and turns core swap off wherever this check fails.
+ */
+export function noteVersionCheck(r: VersionCheck): void {
+  results.set('coreSwap:sessionVersionReply', { state: r.state, why: r.why })
+}
+
 /** Unit tests only: forgets every check result of this module instance. */
 export function resetCapabilitiesForTests(): void {
   overrides.clear()
@@ -107,7 +117,9 @@ function versionNow(version?: string): string {
  * A capability's state on the running version (or the one given), in this order: a failure in
  * this process, a failure the registry records on this version, measured, checked, then `assumed`
  * on a release version at or above the floor (read by `parseVersion`, so a development build or
- * any other spelling stays `unverified`).
+ * any other spelling stays `unverified`). Measured needs the version in `measuredOn` and every
+ * run-time check that decides one of the capability's entries passed in this process
+ * (`isMeasuredHere`).
  */
 export function stateOf(id: CapabilityId, version?: string): CapabilityState {
   const o = overrides.get(id)
@@ -115,12 +127,25 @@ export function stateOf(id: CapabilityId, version?: string): CapabilityState {
   const v = versionNow(version)
   // A reading measured to fail on this version (the registry's `failedOn`; the Task 5 remediation).
   if (failureOn(id, v) !== undefined) return 'failed'
-  if (measuredOn(id).includes(v)) return 'measured'
+  if (isMeasuredHere(id, v)) return 'measured'
   if (o?.state === 'checked') return 'checked'
   const parsed = parseVersion(v)
   const floor = parseVersion(TESTED.coreSwap.min)
   if (parsed !== null && floor !== null && compareVersions(parsed, floor) >= 0) return 'assumed'
   return 'unverified'
+}
+
+/**
+ * Whether the capability is measured on `v`: its listed entries name `v`, and each run-time check
+ * that decides one of its entries (`isDecidedByCheck`) has passed in this process (V2 Task 4, fix
+ * round 1; the Task 4 review's T4-6). `measuredOn` leaves the checked entries out, so a capability
+ * with both kinds (the deny-rule mirror, the hand-back) waits for its checks. A canary only fails,
+ * so a capability whose checked entry is a canary is not measured by it.
+ */
+function isMeasuredHere(id: CapabilityId, v: string): boolean {
+  if (!measuredOn(id).includes(v)) return false
+  const checks = new Set(dependenciesOf(id).filter((d) => d.decides !== false && isDecidedByCheck(d)).map((d) => d.check))
+  return [...checks].every((c) => results.get(`${id}:${c}`)?.state === 'checked')
 }
 
 /** Why the state is what it is: the check's or canary's words, or the version's. */
@@ -134,6 +159,7 @@ export function whyOf(id: CapabilityId, version?: string): string {
   const on = measuredOn(id)
   const shown = v === '' ? 'an unreadable Claude Code version' : `Claude Code ${v}`
   if (s === 'measured') return `measured on ${shown}`
+  if (on.includes(v)) return `measured on ${shown}, except a reading its run-time check decides, which has not passed in this session`
   return on.length === 0 ? 'measured on no version yet' : `measured on ${inWords(on)}, not on ${shown}`
 }
 
@@ -158,7 +184,7 @@ export function canAct(id: CapabilityId, version?: string): boolean {
   }
 }
 
-async function announce($: EngineInterface, id: CapabilityId, from: CapabilityState, why: string, a?: RosterAgent): Promise<void> {
+async function announce($: EngineInterface, id: CapabilityId, from: CapabilityState, why: string, a?: RosterAgent, isPass = false): Promise<void> {
   const to = stateOf(id)
   if (to === from) return
   const change: CapabilityChange = { id, label: capabilityOf(id).label, from, to, why, version: currentEngineVersion() }
@@ -166,9 +192,10 @@ async function announce($: EngineInterface, id: CapabilityId, from: CapabilitySt
   if (a !== undefined) a.transcript.lines.push(changeLine(change))
   try {
     $.ui.status(needsLine(evaluate(currentEngineVersion())))
-    // Claude-pool step 4, T5c: a check that passed raises no toast; every other change does.
+    // Claude-pool step 4, T5c: a check that passed raises no toast; every other change does. A pass
+    // that makes a capability measured (V2 Task 4, fix round 1) is a check that passed too.
     // Track D, Task K6, site S3: the toast alone drops the prefix on Desktop alone.
-    if (to !== 'checked') $.ui.toast(toastText(changeLine(change), await toastSurfaces($)), { timeoutMs: CHANGE_TOAST_MS })
+    if (to !== 'checked' && !isPass) $.ui.toast(toastText(changeLine(change), await toastSurfaces($)), { timeoutMs: CHANGE_TOAST_MS })
   } catch {
     // Announcing never fails the hook that found the change.
   }
@@ -326,7 +353,7 @@ export async function markChecked($: EngineInterface, id: CapabilityId, check: C
   const o = overrides.get(id)
   if (o?.state === 'failed' && o.isSticky) return
   overrides.set(id, { state: 'checked', why, isSticky: false, check })
-  await announce($, id, from, why, a)
+  await announce($, id, from, why, a, true)
 }
 
 /**
@@ -431,8 +458,7 @@ export function degradedLine(version?: string): string | undefined {
   const v = versionNow(version)
   const parts: string[] = []
   // A capability off on this version by a measured failure (the Task 5 remediation) changes nothing an
-  // agent's turn does: the status line names it, and its own site says so where it acts (the abort's
-  // line for the hand-over).
+  // agent's turn does: the status line names it, and its own site says so where it acts.
   const failed = CAPABILITIES.filter((c) => c.class !== 'render' && stateOf(c.id, v) === 'failed' && !isVersionFailed(c.id, v))
   if (failed.length > 0) parts.push(`failed in this process: ${failed.map((c) => `${c.label}, so ${c.outcome}`).join('; ')}`)
   const closed = CAPABILITIES.filter((c) => c.class === 'safety' && !checksBeforeUse(c) && isUntested(stateOf(c.id, v)) && isReached(c.id, v))
@@ -487,7 +513,7 @@ export function matrixLine(r: MatrixRow): string {
 /**
  * `/roster doctor`: the registry checked against this process's Claude Code version, one line per
  * dependency (measured here or not, its rows, its run-time check and what this process found), then
- * the version lists: the gate's floor and the version Subagent Roster was built on, with the
+ * the version lists: the gate's floor, the pinned version (V2 Task 3), with the
  * versions the core-swap dependencies were measured on, and the approval relay's pin (`pinned`, `PASS_SIGNAL_VERSIONS`, which the caller
  * passes: relay.ts imports this module) against the pass sentence's.
  */
@@ -496,14 +522,14 @@ export function doctorLines(version?: string, pinned?: readonly string[]): strin
   const shown = v === '' ? 'an unreadable version' : v
   const out = [`Subagent Roster doctor: Claude Code ${shown}, ${DEPENDENCIES.length} registered dependencies.`]
   for (const d of DEPENDENCIES) {
-    const here = d.versions.includes(v) ? 'measured here' : d.versions.length === 0 ? 'measured on no version' : `not measured here (measured on ${inWords(d.versions)})`
+    // V2 Task 4: an entry with a run-time check lists no version; its check decides on every version.
+    const here = isDecidedByCheck(d) ? 'decided by its run-time check on every version' : d.versions.includes(v) ? 'measured here' : d.versions.length === 0 ? 'measured on no version' : `not measured here (measured on ${inWords(d.versions)})`
     const cap = d.capability === 'coreSwap' ? 'core swap' : `${capabilityOf(d.capability).label}: ${stateOf(d.capability, v)}`
     const check = d.check === null ? 'no run-time check' : `check ${d.check}: ${checkResult(d)}`
     const rows = d.rows.length === 0 ? 'no row' : `rows ${d.rows.join(', ')}`
-    const kind = d.decides !== false ? '' : d.gates !== undefined ? `, decides no capability; its versions decide ${d.gates.what}` : ', observed only'
-    out.push(`- ${d.id} [${cap}${kind}]: ${here}; ${rows}; ${check}.`)
-    if (d.gates !== undefined) out.push(`  on this version: ${d.versions.includes(v) ? d.gates.measured : d.gates.elsewhere}`)
-    if (d.recheck !== undefined) out.push(`  recheck on a new version: ${d.recheck}`)
+    // V2 Task 4 deleted the entries that decided no capability (`decides: false`, with `gates` and
+    // `recheck`), so every entry here decides its capability.
+    out.push(`- ${d.id} [${cap}]: ${here}; ${rows}; ${check}.`)
     for (const f of d.failedOn ?? []) out.push(`  failed on ${f.version}${f.version === v ? ' (this version)' : ''}: ${f.reading} (${f.basis})`)
   }
   out.push(PLUGIN_RESIDUAL)
@@ -542,7 +568,7 @@ export function codexDoctorLines(): string[] {
 export function agreementLines(pinned?: readonly string[]): string[] {
   const swap = measuredOn('coreSwap')
   const sorted = [...swap].sort((a, b) => compareSpelled(a, b))
-  const lines = [`Version lists: the gate admits Claude Code from the floor ${TESTED.coreSwap.min}; Subagent Roster was built on ${TESTED.coreSwap.max}; the core-swap dependencies were measured on ${inWords(sorted)}.`]
+  const lines = [`Version lists: the gate admits Claude Code from the floor ${TESTED.coreSwap.min}, the pinned version; the core-swap dependencies were measured on ${inWords(sorted)}.`]
   if (pinned !== undefined) {
     const pass = passSignalVersions()
     const same = pinned.length === pass.length && pinned.every((x) => pass.includes(x))
@@ -561,7 +587,7 @@ function compareSpelled(a: string, b: string): number {
 
 /** What this process's run of a dependency's check found, for its own capability. */
 function checkResult(d: (typeof DEPENDENCIES)[number]): string {
-  if (d.capability === 'coreSwap' || d.check === null) return 'not run'
+  if (d.check === null) return 'not run'
   const r = results.get(`${d.capability}:${d.check}`)
   if (r === undefined) return 'not run in this process'
   return `${r.state} (${r.why})`

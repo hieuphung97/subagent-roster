@@ -9,7 +9,7 @@
 //   account was at its limit, resets 5pm`; a skip `an account was skipped: not signed in`; a failed
 //   move `the move to another account failed (class: text); waiting on its own account`. While a
 //   carrier call runs (`servingCallId`), it is kept beside that call's id (`accountRows`, the last 8)
-//   and the call's row draws it, dim (`rowLinesOf`, `register.tsx`). `reload.ts` carries it as it is.
+//   and the call's row draws it, dim (`rowLinesOf`, `register.tsx`).
 // - the toast's and the event log's line (`nameOf`): each account named by its name, `account
 //   <name>`, read from the accounts view (`GET /accounts`) when a toast or an event-log line needs one
 //   and kept `NAMES_KEEP_MS` (Control, O16), or `another account` when it cannot be read: `account

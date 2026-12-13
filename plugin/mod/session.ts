@@ -15,21 +15,10 @@
 //   `session.start`) starts the heartbeat again.
 // - Known limit: leftovers after `session.end`, a lease expiry or a shutdown reach only the
 //   broker's ledger (decision 0002, owner decision 2).
-// - `/clear` carries the agents across on the CLI (M2c Task 4b; owner decision 36; decision 0003 §4).
-//   A `session.end` with reason `clear` ends the conversation, while the process, the mod instance,
-//   its broker session and the lease go on (row 184). Claude Code lets a running agent's turn run on
-//   across it and admits the model's SendMessage afterwards (row 184, Task 4b's readings), so on the CLI the mod
-//   keeps the session's Roster agents: no EndSession, the heartbeat goes on, a running agent runs
-//   on and a parked one stays parked, and their later turns are taken under the new session id as
-//   any other. That holds only on a Claude Code version where it was measured
-//   (`CLEAR_CARRY_VERSIONS`: 2.1.322 and 2.1.323; Task 4b remediation, R1), and only where the
-//   surface is the CLI's terminal: this mod instance's
-//   `session.start` read an interactive `terminal`, no other surface attached since, and
-//   `$.session.surfaces()` at the end reads exactly `terminal` (`clearCarries`). Anywhere else (Desktop,
-//   a remote surface, a run with no surface, a read that fails) `/clear` ends them through EndSession,
-//   as before: Desktop's half is not measured (the owner's rule), so that is the strict side. The
-//   process's own end, the lease and the broker's shutdown still end every agent (decision 0002 §7),
-//   a carried one included.
+// - `/clear`, a plugin reload (`unload`) and a continuation end the session's Roster agents through
+//   EndSession, as any other `session.end` does (V2, Task 1: the hand-over family, the carry across
+//   `/clear` and the reload carry are gone). The process's own end, the lease and the broker's
+//   shutdown still end every agent (decision 0002 §7).
 // - Interactive (claude-pool step 2, Task 7): `isInteractiveSession` tells whether a pooled agent may
 //   wait at a usage limit, as native's Workflow waits only in an interactive session. It reads this
 //   instance's `session.start` (`isInteractive: true`; a reload replays it), and in an instance that
@@ -37,17 +26,14 @@
 
 import type { EngineInterface, Timer } from 'claude-code'
 
-import { agents, eventLog, logCall, markBrokerRestarted } from './agent'
+import { agents, eventLog, logAgentRecords, logCall, markBrokerRestarted } from './agent'
 import { call } from './broker'
 import { SHAPES, type AgentState, type SessionEnded } from './contract.gen'
 import { mismatch } from './ensure'
 import { writeLine } from './eventlog'
-import { currentEngineVersion, currentLink, reEnsure, retryUnreachedTold } from './link'
-import { CLEAR_CARRY_VERSIONS } from './registry'
+import { currentLink, reEnsure, retryUnreachedTold } from './link'
 import { recordStateEnd } from './stop'
 import { brokerEnd } from './agentline'
-import { isSuperseded, noteClearSeen, persist, stillOwns, takeLate } from './reload'
-import { cancelHandOvers, handedForTakeBack, resetTakeBack } from './handover'
 
 /** The heartbeat's period: one third of the broker's fixed 90 s lease (§8). */
 export const HEARTBEAT_MS = 30_000
@@ -65,16 +51,14 @@ export function hasSessionEnded(): boolean {
 }
 
 // What this mod instance read of its surface (Task 4b): `session.start`'s surface and whether a
-// person is at the prompt, and whether a surface other than the terminal ever attached.
+// person is at the prompt.
 let startSurface: string | null | undefined
 let isStartInteractive = false
-let isOtherSurfaceSeen = false
 
 /** `session.start`: the surface it names and whether it is interactive (`terminal` and true under the CLI's REPL). */
 export function noteSessionStart(e: { surface?: unknown; isInteractive?: unknown; cwd?: unknown }): void {
   startSurface = typeof e.surface === 'string' ? e.surface : null
   isStartInteractive = e.isInteractive === true
-  if (startSurface !== null && startSurface !== 'terminal') isOtherSurfaceSeen = true
   if (typeof e.cwd === 'string' && e.cwd.startsWith('/')) startCwd = e.cwd
 }
 
@@ -105,120 +89,21 @@ export async function isInteractiveSession($: EngineInterface): Promise<boolean>
   }
 }
 
-// What this instance's own `session.start` read of an earlier instance's record in `$.state` (M2c
-// Task 5; the Task 5 remediation, R6): `unread` until a read settles, `first` once one read no
-// earlier record (a process's first instance: a continuation's new process starts with `$.state`
-// empty), `reloaded` once one read another instance's record or could not be read (a reload: the
-// record survives it, and the reload replays `session.start` into the new instance; Task 5's reload
-// rows). `reloaded` is sticky for the module instance: a later `session.start` that reads this
-// instance's own record never clears it.
-let instanceRead: 'unread' | 'first' | 'reloaded' = 'unread'
-
 /**
- * Whether the instance record `session.start` read means a reload (M2c Task 5): a record of another
- * tag; none (`null`, never written in this process) is a first start; one that is not a record of
- * this shape counts as a reload (the strict side: no claim).
+ * How many `session.end`s this instance has begun (M2c Task 7e: a create compares it across its
+ * flight). A count, not a flag: a `/clear` ends a session and the process goes on.
  */
-export function isReloadRecord(prior: unknown, ownTag: string): boolean {
-  if (prior === null || prior === undefined) return false
-  const tag = (prior as { tag?: unknown }).tag
-  return typeof tag !== 'string' || tag !== ownTag
+let sessionEnds = 0
+
+/** How many times this instance's session end began. */
+export function sessionEndCount(): number {
+  return sessionEnds
 }
 
-/**
- * Records what a `session.start` read of the instance record (`register.tsx`): a reload, or a read
- * that failed, marks the instance reloaded for good; a read of no earlier record makes a first
- * instance of one not yet read, and changes nothing else.
- */
-export function noteReloaded(reloaded: boolean): void {
-  if (reloaded) instanceRead = 'reloaded'
-  else if (instanceRead === 'unread') instanceRead = 'first'
+/** The `session.end` hook's first act (any reason). */
+export function noteSessionEndBegun(): void {
+  sessionEnds++
 }
-
-/**
- * Whether this mod instance came from a reload (M2c Task 5): a `session.start` of this instance read
- * another instance's record in `$.state`, which survives a reload but not a process change, or could
- * not read it. A reloaded instance takes today's path for an agent it has no record of, with the line
- * saying why (`reload.ts` `reloadLine`), and never claims; it continues the broker session its
- * record names instead (M2c Task 5d).
- */
-export function isReloadedInstance(): boolean {
-  return instanceRead === 'reloaded'
-}
-
-/**
- * Whether this instance may claim a handed-over agent (the Task 5 remediation, R6): only once its own
- * `session.start` read no earlier instance's record, and never after a reload was read. Before that
- * read settles (an `agent.spawn` that comes first, or an instance that saw no `session.start`), it
- * may not: today's answer, with `START_UNREAD_LINE`.
- */
-export function mayClaim(): boolean {
-  return instanceRead === 'first'
-}
-
-/** The instance record's reading, for the `instanceRead` line. */
-export function instanceReadState(): 'unread' | 'first' | 'reloaded' {
-  return instanceRead
-}
-
-/** Unit rows only: a fresh module instance's reading. */
-export function resetInstanceReadForTests(): void {
-  instanceRead = 'unread'
-}
-
-/** `session.attach`: any surface but the terminal (Desktop's `desktop`, a phone) keeps `/clear` ending the agents. */
-export function noteSurfaceAttach(surface: unknown): void {
-  if (surface !== 'terminal') isOtherSurfaceSeen = true
-}
-
-/** What `clearCarries` decided, for the `session.end` line. */
-export type ClearCarry = { carry: boolean; why: string; surfaces: readonly string[] | null }
-
-/**
- * Whether this `session.end` carries the session's agents across (owner decision 36): reason
- * `clear` on the CLI's terminal only, else the strict side (EndSession). Never throws.
- */
-export async function clearCarries($: Pick<EngineInterface, 'session'>, reason: string): Promise<ClearCarry> {
-  if (reason !== 'clear') return { carry: false, why: `reason ${reason}`, surfaces: null }
-  let surfaces: readonly string[]
-  try {
-    const read: unknown = await $.session.surfaces()
-    if (!Array.isArray(read) || !read.every((s) => typeof s === 'string')) return { carry: false, why: 'the surfaces could not be read', surfaces: null }
-    surfaces = read as string[]
-  } catch {
-    return { carry: false, why: 'the surfaces could not be read', surfaces: null }
-  }
-  // Only where it was measured (owner decision 36; decision 0003 §3; Task 4b remediation, R1).
-  const v = currentEngineVersion()
-  if (!CLEAR_CARRY_VERSIONS.includes(v)) return { carry: false, why: `not measured on this version: carrying the agents across /clear is measured on Claude Code ${CLEAR_CARRY_VERSIONS.join(' and ')} only, not on ${v === '' ? 'an unreadable version' : v}`, surfaces }
-  if (startSurface !== 'terminal' || !isStartInteractive) return { carry: false, why: `session.start read ${startSurface === undefined ? 'nothing' : `surface ${String(startSurface)}${isStartInteractive ? '' : ', not interactive'}`}`, surfaces }
-  if (isOtherSurfaceSeen) return { carry: false, why: 'a surface other than the terminal attached', surfaces }
-  if (surfaces.length !== 1 || surfaces[0] !== 'terminal') return { carry: false, why: `the surfaces read ${JSON.stringify(surfaces)}`, surfaces }
-  return { carry: true, why: "the CLI's terminal", surfaces }
-}
-
-/**
- * `/clear` on the CLI (owner decision 36): the session's agents are carried across. Nothing is sent
- * to the broker; the heartbeat goes on while a live agent remains, and the marker says so.
- */
-export async function carrySession($: EngineInterface, c: ClearCarry): Promise<void> {
-  // The store this `/clear` clears after its dispatch (row 207) is this instance's to write again (the
-  // Task 5d remediation, R1): no instance that did not read the `/clear` takes a cleared record.
-  noteClearSeen()
-  const live = [...agents.values()].filter((a) => a.brokerId !== undefined && !a.isEnded)
-  await writeLine($, eventLog, { t: 'session.end', reason: 'clear', outcome: 'carried', why: c.why, surfaces: c.surfaces, agents: live.length, parked: live.filter((a) => a.isParked === true).length })
-  // `/clear` clears the mod's `$.state` after this dispatch (2.1.323; M2c Task 5d's reading 1): the
-  // broker-session record and the instance mark are written again shortly after, under the new
-  // session id, so a reload after the carried `/clear` still continues the session (owner decision 38).
-  try {
-    $.clock.after(CLEAR_REWRITE_MS, () => void persist($, 'clear'))
-  } catch {
-    // No timer: the next heartbeat or main-loop turn writes them.
-  }
-}
-
-/** How long after a carried `/clear` the broker-session record is written again. */
-export const CLEAR_REWRITE_MS = 2_000
 
 /**
  * Starts the heartbeat if it is not running. Called once the broker has taken a create or a turn,
@@ -227,7 +112,6 @@ export const CLEAR_REWRITE_MS = 2_000
  */
 export function startHeartbeat($: EngineInterface, options: Options): void {
   isSessionEnded = false
-  resetTakeBack()
   if (heartbeat !== undefined && !isHeartbeatCut) return
   runHeartbeat($, options)
 }
@@ -270,20 +154,9 @@ export function isHeartbeatRunning(): boolean {
 async function beat($: EngineInterface, options: Options): Promise<void> {
   try {
     if (isSessionEnded) return stopHeartbeat()
-    // The broker-session record first (M2c Task 5d; `reload.ts`): written again after a `/clear`
-    // cleared it, and an instance a reload superseded stops here, renewing nothing (row 185: an old
-    // instance's timer may fire once after a reload).
-    const wrote = await persist($, 'heartbeat')
-    if (isSuperseded()) return stopHeartbeat()
-    // A cleared record this instance did not see cleared, or a stale read (M2c Task 7a remediation,
-    // R1): nothing is renewed this period, and the next period reads again (a newer instance that
-    // cleared it writes it within 2 s, and this one is superseded then).
-    if (wrote === 'deferred') return
-    // An agent an older instance created after the reload, from its late note (the Task 5d
-    // remediation, R3): this instance follows it from here, so no Codex agent runs unfollowed.
-    await takeLate($)
-    // A handed-over agent belongs to its claimer (M2c Task 5; decision 0003 §5): no heartbeat of it.
-    const a = [...agents.values()].find((x) => x.brokerId !== undefined && !x.isEnded && x.isHandedOver !== true)
+    // The event log's `agentRecord` line first (V2 Task 1).
+    await logAgentRecords($, 'heartbeat')
+    const a = [...agents.values()].find((x) => x.brokerId !== undefined && !x.isEnded)
     if (a === undefined) return stopHeartbeat()
     const link = currentLink()
     if (link === undefined) return
@@ -322,22 +195,9 @@ async function beat($: EngineInterface, options: Options): Promise<void> {
  * The session ends: cancel the heartbeat, post `POST /sessions/end` (bounded), write the marker.
  * Never runs `ensure`, and never throws.
  */
-export async function endSession($: EngineInterface, reason: string, carry?: ClearCarry): Promise<void> {
+export async function endSession($: EngineInterface, reason: string): Promise<void> {
   isSessionEnded = true
   stopHeartbeat()
-  // The engine clears the plugin store after a `session.end` (row 207 for `/clear`, row 210 for
-  // `/resume`; the 2.1.323 binary's session-end function clears it in its `finally`, whatever the
-  // reason), and the process goes on after `clear` and `resume`: the store cleared after this end is
-  // this instance's to write again (M2c Task 7a; the Task 5d review's I1). Whatever the reason, a
-  // cleared read never supersedes an instance: only a record whose writer is newer does
-  // (`reload.ts` `ownership`; M2c Task 7a remediation, R1).
-  noteClearSeen()
-  // Read afresh (the Task 5d remediation, R1): an instance older than the record's writer ends nothing.
-  if (!(await stillOwns($, 'session.end'))) {
-    // A reloaded instance continues this broker session (M2c Task 5d): an old instance ends nothing.
-    await writeLine($, eventLog, { t: 'session.end', reason, outcome: 'superseded' })
-    return
-  }
   let outcome = 'no broker'
   const link = currentLink()
   if (link !== undefined) {
@@ -345,12 +205,6 @@ export async function endSession($: EngineInterface, reason: string, carry?: Cle
     const late = new Promise<'late'>((resolve) => {
       timer = $.clock.after(SESSION_END_POST_MS, () => resolve('late'))
     })
-    // Taking back each hand-over no claim took (owner decision 39): its own route, beside EndSession,
-    // which no longer covers a handed-over agent (decision 0003 §5). A HandOver still in flight is
-    // waited for (bounded), and one answered after the bound takes itself back (M2c Task 7b, the
-    // Task 7a review's M1).
-    // Beside EndSession, never before it: the wait does not delay EndSession.
-    const cancels = handedForTakeBack($, agents.values(), SESSION_END_POST_MS).then((handed) => (handed.length === 0 ? undefined : cancelHandOvers($, link, handed)))
     try {
       const r = await Promise.race([call<SessionEnded>($, link, 'POST', '/sessions/end'), late])
       if (r === 'late') {
@@ -365,8 +219,6 @@ export async function endSession($: EngineInterface, reason: string, carry?: Cle
     } finally {
       timer?.cancel()
     }
-    await Promise.race([cancels, new Promise<void>((resolve) => $.clock.after(SESSION_END_POST_MS, () => resolve()))])
   }
-  // A `/clear` that ended the agents says why it did not carry them (Task 4b).
-  await writeLine($, eventLog, { t: 'session.end', reason, outcome, ...(carry === undefined || reason !== 'clear' ? {} : { carried: false, why: carry.why, surfaces: carry.surfaces }) })
+  await writeLine($, eventLog, { t: 'session.end', reason, outcome })
 }

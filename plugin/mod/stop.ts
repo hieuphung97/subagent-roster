@@ -417,16 +417,11 @@ export async function serveTaskStop<R>($: EngineInterface, e: StopEvent, next: (
   const log = (outcome: string, core: CoreStop) => writeLine($, eventLog, { t: 'stop', agentId: a.agentId, brokerId: a.brokerId ?? null, core, outcome })
   // A recreate in flight is not an ended agent, though its old Codex agent may have ended (re-review R1).
   if (a.isForeign === true || (a.isEnded && a.creating === undefined)) {
-    // A claim in flight for this agent (M2c Task 5) is cut off: one that lands after this TaskStop
-    // is not followed, and its Codex agent is parked (the Task 5 remediation, R4, as amended: `claimStep`).
-    if (a.claiming !== undefined) a.claiming.cut ??= 'a TaskStop of this agent came first'
     // Nothing to stop through the broker: core stops its task, and the result says why.
     const r = await next(e)
     const outcome =
-      a.claiming !== undefined
-        ? "this Claude Code process was still claiming this agent's Codex agent from the earlier process of this conversation; if the claim lands, this process parks it (its thread kept, so a later resume starts a turn on it)"
-        : a.isForeign === true
-        ? "this Claude Code process has no record of this agent's Codex agent (another process of this conversation started it), so no stop could be sent; it ends when that earlier session ends or within about 90 s of its last heartbeat, or, when that session handed it over at a continuation and no process claimed it, when the hand-over's window passes, about 160 s after the hand-over"
+      a.isForeign === true
+        ? "this Claude Code process has no record of this agent's Codex agent (another process of this conversation started it), so no stop could be sent; it ends when that earlier session ends or within a few minutes of its last heartbeat"
         : a.brokerId === undefined
           ? `no ${wordsOf(a).agent} was running for this agent (its create failed, or was never sent)`
           : alreadyEnded(a)

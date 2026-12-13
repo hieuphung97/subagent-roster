@@ -14,8 +14,7 @@
 // A start that reports `started` forked a new broker, which keeps every earlier Claude agent detached
 // with its event queue started again; so `ensure` marks every live Claude agent for a claim before
 // its next turn (`agent.ts` `markClaudeRestarted`), whoever called it: `link.ts` `runEnsure` (and so
-// `reEnsure`, the panel's Check broker button and `session.start`) and the reload's restart of the
-// record's broker (`reload.ts`, whose carried agents the mark reaches too).
+// `reEnsure`, the panel's Check broker button and `session.start`).
 
 import type { EngineInterface } from 'claude-code'
 import type { RosterBroker } from '../types/index.d.ts'

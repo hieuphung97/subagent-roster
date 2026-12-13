@@ -45,8 +45,7 @@ import { writeLine } from './eventlog'
 import { currentLink } from './link'
 import { flushAnswers } from './relay'
 import { canAct, markFailed } from './capability'
-import { hasSessionEnded } from './session'
-import { continuationOnCreate, handOverOnAbort } from './handover'
+import { hasSessionEnded, sessionEndCount } from './session'
 import { codexCostActs } from './codex'
 import { resolveLost } from './created'
 
@@ -370,8 +369,8 @@ export const CREATE_HOLD_MS = 2_000
 
 /**
  * Step 0's wait, before it sends its create, for an abort reading Claude Code's status (A2, M2c Task
- * 7g). Bounded at `CREATE_HOLD_MS`: the abort's read is one `$.agent.list()`, which the hand-over's
- * trigger bounds at `TRIGGER_READ_MS` (1 s) beside one event-log write; twice that keeps a read that
+ * 7g). Bounded at `CREATE_HOLD_MS`: the abort's read is one `$.agent.list()`, which the continuation
+ * read bounds at `CONTINUATION_READ_MS` (1 s) beside one event-log write; twice that keeps a read that
  * never answers from holding the create for good, and the abort reads again what went out past it.
  * Loops while a newer abort set a newer hold. Never throws.
  */
@@ -389,8 +388,129 @@ export async function awaitCreateHold($: Pick<EngineInterface, 'clock'>, a: Rost
 }
 
 /**
+ * How long the continuation read's `$.agent.list()` may take (was `handover.ts` `TRIGGER_READ_MS`): a
+ * read that never answers is no continuation (the strict side).
+ */
+export const CONTINUATION_READ_MS = 1_000
+
+/** What one bounded `$.agent.list()` read answered for an agent (`listEntryOf`). */
+type ListEntry = 'absent' | 'listed' | 'unreadable' | 'late'
+
+/**
+ * `$.agent.list()` read once for one agent, within `CONTINUATION_READ_MS`: `absent` for an array
+ * without the agent, `listed`, `unreadable` for a throw (any text, "no session is bound in this
+ * process" included) or an answer that is not a list, `late` past the bound. Never throws.
+ */
+async function listEntryOf($: Pick<EngineInterface, 'agent' | 'clock'>, agentId: string): Promise<ListEntry> {
+  let timer: { cancel(): void } | undefined
+  let fire: () => void = () => undefined
+  const late = new Promise<'late'>((resolve) => (fire = () => resolve('late')))
+  try {
+    timer = $.clock.after(CONTINUATION_READ_MS, () => fire())
+  } catch {
+    // No timer: the read stands unbounded.
+  }
+  try {
+    const l: unknown = await Promise.race([$.agent.list(), late])
+    return l === 'late' ? 'late' : !Array.isArray(l) ? 'unreadable' : l.some((x) => (x as { id?: unknown }).id === agentId) ? 'listed' : 'absent'
+  } catch {
+    return 'unreadable'
+  } finally {
+    timer?.cancel()
+  }
+}
+
+/**
+ * Whether `$.agent.list()` reads, within `CONTINUATION_READ_MS`, an array without the agent: at a
+ * continuation the old process's first read is an empty list (row 163). A throw, an answer that is not
+ * a list, and a read past its bound are not. Logs `continuationRead`. Never throws.
+ */
+async function isUnlistedNow($: EngineInterface, a: RosterAgent, turnId: string | null): Promise<boolean> {
+  const read = await listEntryOf($, a.agentId)
+  await writeLine($, eventLog, { t: 'continuationRead', agentId: a.agentId, turnId, read })
+  return read === 'absent'
+}
+
+/**
+ * The aborted turn's first read (V2 Task 1, fix round 4; T1-38): f7d9467a read `$.agent.list()` once
+ * here, before the deny flush and the Interrupt, for a live Codex agent with nothing else under way
+ * (`handover.ts` `handOverOnAbort` and `readTrigger`, f7d9467a lines 398-449, bounded at
+ * `TRIGGER_READ_MS`, 1 s). On every version but those of its hand-over, what that read answered
+ * handed nothing over and decided nothing: a listed agent, a throw (no throw was held outside 2.1.323
+ * and 2.1.325) and a late read went on to today's path, and an absent one too, its hand-over refused
+ * for a launcher outside 2.1.323 and 2.1.325. The read is kept, and its answer only logged, so that
+ * the status reads below read the host's replies in f7d9467a's order: with the replies running,
+ * running and killed, the third, read after the Interrupt, parks the agent. Never throws.
+ */
+async function firstRead($: EngineInterface, a: RosterAgent, link: unknown, turnId: string | null): Promise<void> {
+  const isCandidate =
+    link !== undefined &&
+    a.brokerId !== undefined &&
+    !a.isEnded &&
+    a.transcript.agentEnded === undefined &&
+    a.isParked !== true &&
+    a.isForeign !== true &&
+    a.stopInFlight !== true &&
+    a.creating === undefined &&
+    a.endingStop === undefined &&
+    a.isKilled !== true
+  if (!isCandidate) return
+  const read = await listEntryOf($, a.agentId)
+  await writeLine($, eventLog, { t: 'abortFirstRead', agentId: a.agentId, turnId, read })
+}
+
+/**
+ * A create still in flight when a continuation aborts the agent's turn (the integration review's A2;
+ * decision 0003 §4): the old process must never leave the new Codex agent running with nobody
+ * following it. Claude Code's list is read now; when it no longer names the agent (a continuation),
+ * or `force` says Claude Code no longer lists it and this instance's session end has not begun
+ * meanwhile, the landing, whenever it comes, is parked (`park`, the kill's own path: a park, or a
+ * stop where the park cannot act). A create that fails leaves nothing to follow. Answers whether it
+ * took the landing; the landing's outcome is handled detached, and logged `createAtContinuation`.
+ * Since V2 (Task 1) nothing is handed over: this is the path every version the removed hand-over
+ * did not list took.
+ */
+export async function parkAtContinuation($: EngineInterface, a: RosterAgent, creating: Creation, turnId: string | null, park: (how: 'park' | 'stop') => void, force?: string): Promise<boolean> {
+  const endsBefore = sessionEndCount()
+  const isUnlisted = await isUnlistedNow($, a, turnId)
+  // `force` (M2c Task 7e, A2 (b)): the read saw no continuation, but Claude Code no longer lists the
+  // agent: the landing is parked, never left running unfollowed. Not where this instance's session
+  // end began meanwhile (a removal: the session's end ends it).
+  if (!isUnlisted && (force === undefined || sessionEndCount() !== endsBefore || hasSessionEnded())) return false
+  void (async () => {
+    try {
+      await creating.settled
+      const base = { t: 'createAtContinuation', agentId: a.agentId, turnId, outcome: creating.outcome ?? null, ...(isUnlisted ? {} : { forced: force }) }
+      // A1: a create whose reply was lost is looked for from this dispatch, which is not the aborted one.
+      const isFound = creating.outcome === 'lost' && (await resolveLost($, a, currentLink()))
+      if ((creating.outcome !== 'landed' && !isFound) || a.brokerId === undefined) {
+        await writeLine($, eventLog, { ...base, then: 'nothing to follow' })
+        return
+      }
+      // A TaskStop that came meanwhile owns the landing, unless core denied it (the re-review's
+      // a2-a4-lifecycle F6, item 3): its decision is waited for, and a denied one leaves the landing here.
+      if (a.stopDecision !== undefined && !(await a.stopDecision) && creating.isStopHandedOver !== true) a.stopInFlight = false
+      // A kill that came meanwhile owns it too: it is stopped by that path.
+      if (creating.isStopHandedOver === true || a.isEnded || a.stopInFlight === true) {
+        await writeLine($, eventLog, { ...base, then: 'stopped by its own path' })
+        return
+      }
+      const how = canAct('park') ? 'park' : 'stop'
+      a.isKilled = true
+      park(how)
+      await writeLine($, eventLog, { ...base, then: how })
+    } catch {
+      // Never throws: an unread landing is left to the session's end and the lease.
+    }
+  })()
+  return true
+}
+
+/**
  * A Roster agent's Claude turn ended: nothing is held past it. An aborted turn (Task 3; Task 5h.B,
  * owner decision 15) runs in this fixed order:
+ * 0. one bounded `$.agent.list()` read for a live Codex agent with nothing else under way, logged
+ *    only (`firstRead`; f7d9467a's hand-over trigger, without the hand-over; V2 Task 1, fix round 4);
  * 1. the guards: a stop in flight, a create in flight, the agent's end, no Codex agent or broker;
  * 2. the unsent deny answers, an answer still in flight among them, all within one bound
  *    (`flushAnswers`; row 128), also on the guards' early returns whenever a broker link exists;
@@ -412,26 +532,6 @@ export async function onTurnComplete($: EngineInterface, e: CompleteEvent, stopK
   // The turn is over: a switch to auto mode it recorded is never continued (Task 5j.B review, I2).
   // A switch step still waiting reads this and starts no turn.
   a.autoSwitch = undefined
-  // A claimed turn continued under this process's policy (M2c Task 7i, LC7h-1): its step sends
-  // nothing more once this turn ends. On an abort, a fallback park that step started through its own
-  // (now cut) dispatch is waited for, and when it did not park, its marks are cleared, so the
-  // abort's own path below parks or hands the agent over from this dispatch.
-  const pw = a.policyWindow
-  a.policyWindow = undefined
-  if (pw !== undefined) {
-    pw.cut ??= e.reason === 'aborted' ? 'this Claude turn was aborted first' : 'this Claude turn ended first'
-    if (e.reason === 'aborted' && pw.parking !== undefined) {
-      const o = await pw.parking
-      const isCleared = o.isParked !== true && !o.isEnding && !a.isEnded
-      if (isCleared) {
-        a.stopInFlight = undefined
-        a.endingStop = undefined
-        a.endingKind = undefined
-        a.isKilled = undefined
-      }
-      await writeLine($, eventLog, { t: 'policyWindow', agentId: a.agentId, turnId: e.turnId, parked: o.isParked === true, ending: o.isEnding, cleared: isCleared })
-    }
-  }
   // The reason is classified (remediation M4): one outside the documented four fails the stop and
   // kill mapping for the process, and the turn is read as not aborted, as before.
   if (!TURN_REASONS.includes(e.reason)) {
@@ -445,32 +545,19 @@ export async function onTurnComplete($: EngineInterface, e: CompleteEvent, stopK
     if (isLostUnread(a) && stopKilled !== undefined) void afterLostCreate($, a, LOST_SETTLED, (how) => stopKilled(a, how), e.turnId)
     return
   }
-  // A resume still claiming its handed-over agent (M2c Task 5) is cut off: a claim that lands after
-  // this abort is not followed, and its Codex agent is parked (the Task 5 remediation, R4, as the
-  // integration remediation amended it: `roster.ts` `claimStep`).
-  if (a.claiming !== undefined) {
-    a.claiming.cut ??= 'this Claude turn was aborted first'
-    await writeLine($, eventLog, { t: 'abort', agentId: a.agentId, turnId: e.turnId, interrupt: false, why: 'claim in flight' })
-    return
-  }
   const link = currentLink()
-  // The hand-over's trigger (M2c Task 5; decision 0003 §5): `$.agent.list()` read first, before any
-  // deny flush or Interrupt; with no entry for an agent whose Codex agent is live (a continuation),
-  // the agent is handed over and nothing else is done here.
-  if (await handOverOnAbort($, a, link, e.turnId, stopKilled === undefined ? undefined : (x) => {
-    x.isKilled = true
-    stopKilled(x, 'park')
-  })) return
+  // 0. The first read, as f7d9467a made it, before anything else is read or sent (`firstRead`).
+  await firstRead($, a, link, e.turnId)
   const flush = () => (link === undefined ? Promise.resolve() : flushAnswers($, a, 'turn.complete'))
   // 1. The guards. A TaskStop in flight takes precedence: it stops the agent; nothing more is read.
   if (a.stopInFlight === true && !(a.creating !== undefined && !isTaskStopActive(a))) {
     await flush()
     // A create in flight under a TaskStop still waiting on core (M2c Task 7g; the combined review's
     // continuation-lifecycle/F2): a continuation's landing is not left to a stop core may deny. The
-    // trigger is read; on a continuation the landing waits for core's decision, and a denied stop
-    // leaves it to the hand-over or the park (`continuationOnCreate`'s F6 (3) read).
+    // list is read; on a continuation the landing waits for core's decision, and a denied stop
+    // leaves it to the park (`parkAtContinuation`'s F6 (3) read).
     const pending = a.creating
-    if (pending !== undefined && stopKilled !== undefined) void continuationOnCreate($, a, pending, e.turnId, (how) => stopKilled(a, how))
+    if (pending !== undefined && stopKilled !== undefined) void parkAtContinuation($, a, pending, e.turnId, (how) => stopKilled(a, how))
     await writeLine($, eventLog, { t: 'abort', agentId: a.agentId, turnId: e.turnId, interrupt: false, why: 'stop in flight' })
     return
   }
@@ -493,12 +580,12 @@ export async function onTurnComplete($: EngineInterface, e: CompleteEvent, stopK
       // review M2; Task 5h.B re-review, FQ1).
       if (creating.outcome === 'landed' && stopWhy(a, status) === 'killed' && stopKilled !== undefined) stopKilled(a, 'stop')
     }
-    // Not killed: a continuation's abort (the integration review's A2) hands the landing over, or
-    // parks it where the hand-over cannot act; it never runs on unfollowed in this process. A status
-    // `unknown` the trigger did not read as a continuation (a version outside `THROW_HOLD_VERSIONS`,
-    // where a continuation's throw reads unreadable: the re-review's a2-a4-lifecycle F1 (b)) parks it.
+    // Not killed: a continuation's abort (the integration review's A2) parks the landing; it never
+    // runs on unfollowed in this process. A status `unknown` the list read did not see as a
+    // continuation (a continuation's throw reads unreadable: the re-review's a2-a4-lifecycle F1 (b))
+    // parks it too.
     const force = why !== 'killed' && status === 'unknown' ? 'Claude Code no longer lists this agent' : undefined
-    const isContinuation = why !== 'killed' && stopKilled !== undefined && (await continuationOnCreate($, a, creating, e.turnId, (how) => stopKilled(a, how), force))
+    const isContinuation = why !== 'killed' && stopKilled !== undefined && (await parkAtContinuation($, a, creating, e.turnId, (how) => stopKilled(a, how), force))
     // A1: a create whose reply this turn's abort cut is looked for from here once it settles, and
     // what it made is parked (killed) or interrupted (another status); a continuation's is handled above.
     if (!isContinuation && stopKilled !== undefined) void afterLostCreate($, a, creating, why === 'killed' ? (how) => stopKilled(a, how) : undefined, e.turnId)
@@ -551,14 +638,14 @@ export async function onTurnComplete($: EngineInterface, e: CompleteEvent, stopK
         decision = 'abandon-create'
       }
       // A create sent past the hold's bound while the status was read (A2, M2c Task 7g): a
-      // continuation's landing is handed over or parked as a create in flight's is, and one that
+      // continuation's landing is parked as a create in flight's is, and one that
       // landed meanwhile is parked; never left to run on unfollowed.
       if (why !== 'killed' && status === 'unknown' && stopKilled !== undefined) {
         // An unsent create needs nothing here: the mark above holds it (and one sent that failed is ended).
         const late = async (): Promise<string | undefined> => {
           const creating = a.creating
           const force = 'Claude Code no longer lists this agent'
-          if (creating !== undefined) return (await continuationOnCreate($, a, creating, e.turnId, (how) => stopKilled(a, how), force)) ? 'continuation' : undefined
+          if (creating !== undefined) return (await parkAtContinuation($, a, creating, e.turnId, (how) => stopKilled(a, how), force)) ? 'continuation' : undefined
           if (a.isEnded) return undefined
           if (a.brokerId !== undefined) {
             const how = canAct('park') ? 'park' : 'stop'
@@ -573,7 +660,7 @@ export async function onTurnComplete($: EngineInterface, e: CompleteEvent, stopK
           // A TaskStop under way owns the agent only once core lets it stop (M2c Task 7h,
           // lifecycle/REV3). Its decision is waited for detached (core's TaskStop may wait on this
           // very dispatch), and a denied one (or one whose core threw) leaves the landing to the
-          // hand-over or the park; one that stops it is the stop's own.
+          // park; one that stops it is the stop's own.
           decision = 'taskstop-pending'
           void taskStopStops(a).then(async (stops) => {
             const outcome = stops === true ? 'the TaskStop stops it' : ((await late()) ?? 'nothing to follow')

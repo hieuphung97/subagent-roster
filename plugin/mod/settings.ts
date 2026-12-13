@@ -80,10 +80,8 @@ import type { EngineInterface } from 'claude-code'
 import { canAct } from './capability'
 import type { ClaudeSandbox } from './contract.gen'
 import { currentEngineVersion, currentSandboxHold, releaseSandboxHoldForTests, setSandboxHold } from './link'
-import { ALLOWLIST_SOURCES_VERSIONS, cardMeasuredVersions, POLICY_MARK_VERSIONS, SANDBOX_CLAUSE_VERSIONS, SANDBOX_HOLD_VERSIONS } from './registry'
 import { noBackticks, stripUnsafe } from './safe'
 import { checkShapeError } from './toolcheck'
-import { AUTO_ALLOW_DEFAULTS, AUTO_ALLOW_READ_VERSIONS } from './versions.gen'
 
 /** The settings sources, lowest precedence first (`SettingsSource`). */
 export const SOURCES = ['user', 'project', 'local', 'flag', 'policy'] as const
@@ -680,13 +678,12 @@ export function isBypassDisabled(layers: Layers): boolean {
  * The settings read goes through the wrapper `v_s` (`mXo`, `vss`, `Sus`, `E_s` in 2.1.317, 2.1.318,
  * 2.1.319, 2.1.321), which calls the marking function first and then only adds `managedMcpServers`
  * (the Task 2h review's R6). The trust test in the mark, `tle()`, is the one `Ic()` reads, in each build.
- * - `trusted`: a policy read with no mark, on a version whose mark was read (or no policy at all):
- *   Claude Code counts it as a trusted tier (`Ic()` is the policy). The mod reads it exactly so.
- * - `unsure`: the mark is there (`true`, or a value of another type), or the version's mark was not
- *   read, or the policy read is not an object. With the mark Claude Code does not count the policy
- *   as a trusted tier, except a remote policy it has not verified, which it marks and may still
- *   count; without a read version the mark's absence proves nothing. So the mod reads the strict
- *   side of both: a restrictive policy value counts, a loosening one does not, and the policy's own
+ * - `trusted`: no policy at all. V2 deleted the registry's `policy-tier-mark`, whose versions were
+ *   the only ones a policy read with no mark was read as trusted on (git keeps it).
+ * - `unsure`: any policy read. The mark was read on no version the mod lists now, so its absence
+ *   proves nothing: with the mark Claude Code does not count the policy as a trusted tier, except a
+ *   remote policy it has not verified, which it marks and may still count. So the mod reads the
+ *   strict side of both: a restrictive policy value counts, a loosening one does not, and the policy's own
  *   allowlist entries are left off where Claude Code reads them only from a trusted tier.
  */
 export type PolicyTier = 'trusted' | 'unsure'
@@ -696,19 +693,17 @@ export function policyTier(layers: Layers): PolicyTier {
   if (p === undefined || p === null) return 'trusted'
   const o = obj(p)
   if (o === undefined) return 'unsure'
-  if (!POLICY_MARK_VERSIONS.includes(currentEngineVersion())) return 'unsure'
-  return o.personWritablePolicy === undefined ? 'trusted' : 'unsure'
+  return 'unsure'
 }
 
 /**
- * Why the policy tier is `unsure`, as a line gives it after "and": the mark, a policy read that is
- * not an object, or a version whose mark was not read.
+ * Why the policy tier is `unsure`, as a line gives it after "and": a policy read that is not an
+ * object, or the mark, which was read on no version the mod lists now.
  */
 function unsureWhy(layers: Layers): string {
   const o = obj(layers.policy)
   if (o === undefined) return 'the policy settings Subagent Roster read are not an object'
-  if (!POLICY_MARK_VERSIONS.includes(currentEngineVersion())) return 'Subagent Roster has read how Claude Code marks the policy settings only on other versions than this one'
-  return "the policy settings carry Claude Code's personWritablePolicy mark, which it adds where it does not count them as one, and also to a remote policy it has not verified, which it may still count"
+  return 'Subagent Roster has read how Claude Code marks the policy settings only on other versions than this one'
 }
 
 /**
@@ -738,8 +733,8 @@ function unsureWhy(layers: Layers): string {
  * clause off (a policy `enabled` never does). Whether the user source is loaded
  * (`qt("userSettings")`, `--setting-sources`) is not read: the user settings `$.settings.read`
  * answers count.
- * Residuals, not read, with the reason (both are named in the registry's `sandbox-enabled-reading`
- * entry too, which `/roster doctor` prints; the Task 2c review's M1):
+ * Residuals, not read, with the reason (the Task 2c review's M1; before V2 the registry's
+ * `sandbox-enabled-reading` entry named them too, and V2 Task 4 deleted it):
  * - `Cw()` (`forbidUnsandboxedCommands`) and `disableNoSandbox` come from Claude Code's remote
  *   sandbox configuration (`th()`, `tenguSandboxGbConfig`), not from any settings source
  *   `$.settings.read` names. On the strict side Claude's sandbox would read on in every session,
@@ -748,7 +743,7 @@ function unsureWhy(layers: Layers): string {
  *   2.1.321, 2.1.322, 2.1.323) that configuration is a memoized function that returns an empty
  *   object (`function wce(){return{}}`, `tenguSandboxGbConfig=lo(wce)` in 2.1.322), so neither key
  *   is ever set there and the residual changes nothing on those versions (the Task 2c review's M2).
- *   The registry entry's `recheck` is the command a maintainer reruns on a new binary.
+ *   Before V2 the registry entry's `recheck` named the command a maintainer reran on a new binary.
  * - The managed tiers other than the one `$.settings.read({ source: 'policy' })` answers (`Np()`,
  *   `xNn`) are not read either: `$.settings.read` names no other.
  */
@@ -793,11 +788,6 @@ function isMandateStrict(layers: Layers): boolean {
   return obj(sandbox('policy')?.network)?.allowManagedDomainsOnly === true
 }
 
-/** Whether every reading the policy tier leaves open reads the mandate: where it is exact, not the strict side's alone (the Task 2e review's M1). */
-function isMandateExact(layers: Layers): boolean {
-  if (policyTier(layers) === 'trusted') return isMandateWithPolicyTrusted(layers)
-  return isMandateWithPolicyTrusted(layers) && isMandateWithPolicyUntrusted(layers)
-}
 
 /**
  * The trusted-tier clause as the binaries compute it under one reading of the policy tier: with the
@@ -833,29 +823,33 @@ function measuredSandboxEnabled(layers: Layers): boolean | 'unread' {
   return enabled || isForcedByTrustedTier(layers)
 }
 
-/** Whether this Claude Code version's sandbox-enabled reading was measured (`SANDBOX_CLAUSE_VERSIONS`). */
-function isClauseMeasured(): boolean {
-  return SANDBOX_CLAUSE_VERSIONS.includes(currentEngineVersion())
-}
+/**
+ * The versions whose sandbox-enabled reading (the trusted-tier clause and the merged
+ * `sandbox.enabled` alone), network allowlist sources and held state were read before V2, in the
+ * lines' words. V2 Task 4 deleted the registry entries and the lists that held them
+ * (`sandbox-enabled-reading`, `allowlist-sources-reading`, `SANDBOX_HOLD_VERSIONS`): every version
+ * the mod admits now takes the side a version off those lists took, the strict side. These words
+ * select nothing.
+ */
+const CLAUSE_READ_ON = '2.1.317, 2.1.318, 2.1.319, 2.1.321 and 2.1.322'
+const SOURCES_READ_ON = '2.1.317, 2.1.318, 2.1.319, 2.1.321, 2.1.322 and 2.1.323'
 
-/** Whether this version's network allowlist sources were read (`ALLOWLIST_SOURCES_VERSIONS`). */
-function isAllowlistSourcesMeasured(): boolean {
-  return ALLOWLIST_SOURCES_VERSIONS.includes(currentEngineVersion())
+/**
+ * What the allowlist line says of this version's sources reading (V2 Task 4, fix round 1; the Task
+ * 4 review's T4-2): that it was not read there. V2 Task 3 cut the list of the versions it was read
+ * on from the choice: each is below the floor, so no admitted version is one. The line goes on to
+ * the strict side, which every version takes.
+ */
+function sourcesNotTaken(): string {
+  return `not on ${thisVersion()}`
 }
+const HOLD_READ_ON = 'Claude Code 2.1.323'
+/** The versions row 180's bypassPermissions session ran Claude Code's own card on (`BYPASS_ROW_VERSIONS` before V2), in the bypass line's words. */
+const CARD_BYPASS_READ_ON = '2.1.322 and 2.1.323'
 
 /** Whether any source sets `sandbox.enabled: true`, whatever else its settings hold. */
 function isAnyEnabled(layers: Layers): boolean {
   return SOURCES.some((s) => obj(obj(layers[s])?.sandbox)?.enabled === true)
-}
-
-/**
- * Whether this version's sandbox-enabled reading is mirrored from 2.1.323's held state (M2c Task 2j):
- * a version read and found holding (`SANDBOX_HOLD_VERSIONS`), or any version whose reading was not
- * read (`SANDBOX_CLAUSE_VERSIONS`), where the strict side takes 2.1.323's rule.
- */
-function isHoldMirrored(): boolean {
-  const v = currentEngineVersion()
-  return SANDBOX_HOLD_VERSIONS.includes(v) || !SANDBOX_CLAUSE_VERSIONS.includes(v)
 }
 
 /**
@@ -891,7 +885,7 @@ function isEnabledForHold(layers: Layers): boolean {
 
 /**
  * Mirrors 2.1.323's `isSandboxEnabledInSettings` held state (M2c Task 2j; the Task 2i re-review's N1,
- * a Control decision of 2026-11-13), on a version where it is mirrored (`isHoldMirrored`). Read from
+ * a Control decision of 2026-11-13), on every version (the strict side takes 2.1.323's rule). Read from
  * the 2.1.323 binary:
  *
  *   r = merged sandbox.enabled; s = the settings files whose read failed (errorClass "unreadable")
@@ -922,7 +916,7 @@ function isEnabledForHold(layers: Layers): boolean {
  * version (`readHoldAtStart`; the Task 2i review's M1) and by a spawn whose read threw (`roster.ts`
  * `serveSpawn`). Returns whether the sandbox is held.
  *
- * Not seen, so not mirrored (the registry's `sandbox-enabled-reading` names them): a source that
+ * Not seen, so not mirrored (named before V2 in the registry's `sandbox-enabled-reading`): a source that
  * fails to read where no earlier read in this load answered it with content (absent or empty then,
  * or before the mod's first read), a managed drop-in file that fails beside others that still read
  * (the policy source still answers content), and a change between two of the mod's reads that
@@ -930,7 +924,6 @@ function isEnabledForHold(layers: Layers): boolean {
  * mod read it off).
  */
 export function noteSandboxHold(layers: Layers, thrown: readonly Source[] = []): boolean {
-  if (!isHoldMirrored()) return false
   const last = currentSandboxHold()
   const content = SOURCES.filter((s) => !thrown.includes(s) && hasContent(layers[s]))
   const newly = SOURCES.filter((s) => thrown.includes(s) || (last.seen?.includes(s) === true && !content.includes(s)))
@@ -946,15 +939,14 @@ export function noteSandboxHold(layers: Layers, thrown: readonly Source[] = []):
 }
 
 /**
- * The settings read once at `session.start` on a version whose sandbox reading is mirrored from
- * 2.1.323 (`isHoldMirrored`; the Task 2i review's M1), so the hold can begin before the first Roster
- * spawn reads them; on any other version nothing is read. `$.settings.read` is the engine's for
+ * The settings read once at `session.start`, where the sandbox reading is mirrored from 2.1.323 on
+ * every version (the Task 2i review's M1), so the hold can begin before the first Roster spawn reads
+ * them. `$.settings.read` is the engine's for
  * every hook, `session.start`'s included (its declaration names no exception). A source whose read
  * throws is listed in `unreadable` and counts as newly unreadable (the Task 2i re-review's M5).
  * Returns what the event log records, or undefined where nothing was read.
  */
 export async function readHoldAtStart($: Pick<EngineInterface, 'settings'>): Promise<{ held: boolean; unreadable: Source[]; newly: string[] } | undefined> {
-  if (!isHoldMirrored()) return undefined
   const read = await readLayers($)
   const held = noteSandboxHold(read.layers, read.unreadable)
   return { held, unreadable: read.unreadable, newly: [...currentSandboxHold().newly] }
@@ -970,10 +962,8 @@ export function resetSandboxHoldForTests(): void {
  * one reading behind the escape prohibition (`escapeOf`), the network translation and the
  * `bypassPermissions` profile (`sandboxOf`). `unread` when a source sets `sandbox.enabled` to a
  * value of another type (each caller counts it as on: the strict side).
- * - On a version whose reading was measured (`SANDBOX_CLAUSE_VERSIONS`): on when the trusted-tier
- *   clause holds (`isForcedByTrustedTier`); otherwise the last source that sets `sandbox.enabled`,
- *   lowest precedence first, as Claude Code's merged settings read it.
- * - On any other version (2.1.323 among them), the strict side (M2c Task 2i, Control's decision A; a
+ * - On every version (V2: the versions whose reading was measured, where it was read as Claude Code
+ *   reads it, are below the floor), the strict side (M2c Task 2i, Control's decision A; a
  *   new version loses exactness, never safety): a `sandbox.enabled: true` in any source counts and a
  *   later `false` never undoes it (the clause needs the user source's `true`, so it is covered). And
  *   on when 2.1.323's held state, mirrored, holds it on (`noteSandboxHold`; M2c Task 2j), a value of
@@ -982,15 +972,14 @@ export function resetSandboxHoldForTests(): void {
  */
 export function sandboxEnabled(layers: Layers): boolean | 'unread' {
   const measured = measuredSandboxEnabled(layers)
-  if (!isHoldMirrored()) return measured
   if (noteSandboxHold(layers)) return true
   if (measured === 'unread') return 'unread'
-  return isClauseMeasured() ? measured : isAnyEnabled(layers)
+  return isAnyEnabled(layers)
 }
 
 /** Whether Claude's sandbox reads enabled only because this version's reading is unmeasured (`sandboxEnabled`). */
 function isVersionStrictOnly(layers: Layers): boolean {
-  return !isClauseMeasured() && measuredSandboxEnabled(layers) === false && sandboxEnabled(layers) === true
+  return measuredSandboxEnabled(layers) === false && sandboxEnabled(layers) === true
 }
 
 /**
@@ -1011,17 +1000,9 @@ function thisVersion(): string {
   return v === '' ? 'this Claude Code version' : `Claude Code ${v}`
 }
 
-/**
- * What the mod read of this version's sandbox-enabled reading, as a line gives it (the Task 2i
- * review's M1): on a version read and found holding (`SANDBOX_HOLD_VERSIONS`), that it was read and
- * found changed; on any other, that it was not read.
- */
+/** What the mod read of this version's sandbox-enabled reading, as a line gives it (the Task 2i review's M1): that it was not read. */
 function sandboxReadWords(): string {
-  const v = currentEngineVersion()
-  if (SANDBOX_HOLD_VERSIONS.includes(v)) {
-    return `Subagent Roster has read how Claude Code ${v} decides whether its sandbox is enabled and found it changed from ${versionsInWords(SANDBOX_CLAUSE_VERSIONS)}: Claude Code ${v} keeps its sandbox on, and lets no command leave it, when a settings file newly fails to read while its sandbox was or is enabled, while Subagent Roster is told that file is absent`
-  }
-  return `Subagent Roster has read how Claude Code decides whether its sandbox is enabled only on ${versionsInWords(SANDBOX_CLAUSE_VERSIONS)}, not on ${thisVersion()}`
+  return `Subagent Roster has read how Claude Code decides whether its sandbox is enabled only on ${CLAUSE_READ_ON}, not on ${thisVersion()}`
 }
 
 /** Why only the strict side reads Claude's sandbox enabled, as a line gives it (M2c Task 2i). */
@@ -1042,8 +1023,7 @@ function newlyInWords(): string {
 
 /** Why the held state closes the escape and the network (`isHeld`), as a line gives it (M2c Task 2j). */
 function heldWhy(): string {
-  const mirrored = SANDBOX_HOLD_VERSIONS.includes(currentEngineVersion()) ? '' : `, so on the strict side it takes Claude Code ${versionsInWords(SANDBOX_HOLD_VERSIONS)}'s rule`
-  return `${sandboxReadWords()}${mirrored}. The ${newlyInWords()} answered with content at an earlier settings read, or failed to read, and now answer as absent or fail to read, which is how a settings file that can no longer be read looks to Subagent Roster; a deleted file looks the same, and there Claude Code would follow the settings, so reading it as unreadable is stricter than Claude Code. Subagent Roster read Claude Code's sandbox as enabled at a settings read since then, or reads it so now (on its strict side, which may read it enabled where Claude Code's own merged value is off), so it reads Claude Code's sandbox as held on, as Claude Code holds it then, with dangerouslyDisableSandbox ignored: no command of this Codex agent may leave its sandbox, and its network is off, since the network allowlist of a settings file that cannot be read is unknown. This lasts until those settings answer with content again; a deleted file, or one whose read throws, never does, so then it lasts until the mod is next loaded, and while any source is newly unreadable a sandbox turned off in another file is not followed`
+  return `${sandboxReadWords()}, so on the strict side it takes ${HOLD_READ_ON}'s rule. The ${newlyInWords()} answered with content at an earlier settings read, or failed to read, and now answer as absent or fail to read, which is how a settings file that can no longer be read looks to Subagent Roster; a deleted file looks the same, and there Claude Code would follow the settings, so reading it as unreadable is stricter than Claude Code. Subagent Roster read Claude Code's sandbox as enabled at a settings read since then, or reads it so now (on its strict side, which may read it enabled where Claude Code's own merged value is off), so it reads Claude Code's sandbox as held on, as Claude Code holds it then, with dangerouslyDisableSandbox ignored: no command of this Codex agent may leave its sandbox, and its network is off, since the network allowlist of a settings file that cannot be read is unknown. This lasts until those settings answer with content again; a deleted file, or one whose read throws, never does, so then it lasts until the mod is next loaded, and while any source is newly unreadable a sandbox turned off in another file is not followed`
 }
 
 /** The escape the held state forbids (`isHeld`). */
@@ -1227,7 +1207,7 @@ function escapeModeLine(mode: 'auto' | 'bypassPermissions', escape: Escape): str
       : "While this Claude Code session is in auto mode, a file change outside its writable roots is denied too and never put to you: Claude Code's auto mode cannot judge a Codex file change, and Subagent Roster asks you there only on Claude Code's own card, which is not known to work on this Claude Code version."
     return `${escape.why}. So this Codex agent runs in default mode instead of auto: in auto, Codex's own review decides a request to leave its sandbox and can approve one. In default mode a command that asks to run outside its sandbox is denied. ${fileChange} In another mode such a file change is relayed like any other Codex request. Each denied request's line gives the reason that denied it, which may be one that came first, such as a deny rule that names it or a Claude Code version whose approvals Subagent Roster cannot read. Its workspace, its network and the commands it runs inside its sandbox are as in auto.`
   }
-  return `${escape.why}. So this Codex agent runs in default mode instead of bypassPermissions: under Claude Code's sandbox, bypassPermissions would give it write access outside its workspace, the grant a command gets when it leaves its sandbox. In default mode a command that asks to run outside its sandbox is denied, and a file change outside its workspace, which bypassPermissions would write without asking, is relayed as an approval request instead. Subagent Roster's own check may deny that request first, for example by a deny rule that names it or on a Claude Code version whose approvals it cannot read, and the request's line then says so. Otherwise Claude Code ${versionsInWords(cardMeasuredVersions())} in the terminal puts it to you on its own card in a bypassPermissions session too; on another version or surface, whether Claude Code puts it to you or answers it on its own is not measured. The commands it runs inside its sandbox still run without asking, and its network is unchanged.`
+  return `${escape.why}. So this Codex agent runs in default mode instead of bypassPermissions: under Claude Code's sandbox, bypassPermissions would give it write access outside its workspace, the grant a command gets when it leaves its sandbox. In default mode a command that asks to run outside its sandbox is denied, and a file change outside its workspace, which bypassPermissions would write without asking, is relayed as an approval request instead. Subagent Roster's own check may deny that request first, for example by a deny rule that names it or on a Claude Code version whose approvals it cannot read, and the request's line then says so. Otherwise Claude Code ${CARD_BYPASS_READ_ON} in the terminal puts it to you on its own card in a bypassPermissions session too; on another version or surface, whether Claude Code puts it to you or answers it on its own is not measured. The commands it runs inside its sandbox still run without asking, and its network is unchanged.`
 }
 
 /**
@@ -1380,12 +1360,11 @@ export async function sandboxOf(layers: Layers, probe: (domain: string) => Promi
   // trusted-tier clause reads it (`isAdminMandate`). `Ic()` is the policy only where Claude Code
   // counts it as a trusted tier: where the policy tier is not `trusted` (`policyTier`, the mark;
   // the Task 2e review's O9), the policy's own entries are left off too, on the strict side.
-  // On a version whose allowlist sources were not read (`ALLOWLIST_SOURCES_VERSIONS`), the strict
-  // side, whatever the settings say: the sources as under the mandate (M2c Task 2i).
+  // The allowlist sources were read on no version the mod lists now (V2 Task 4 deleted
+  // `allowlist-sources-reading`): the strict side, whatever the settings say, the sources as under
+  // the mandate (M2c Task 2i).
   const tier = policyTier(layers)
   const mandate = isAdminMandate(layers)
-  const isSourcesUnread = !isAllowlistSourcesMeasured()
-  const restricted = strict || mandate || isSourcesUnread
   // The Task 2h review's R1: an `unsure` policy that sets `allowManagedDomainsOnly` leaves two
   // readings open. Where Claude Code counts the policy, it reads the allowlist from the policy only
   // (`rie()`); where it does not (`Ic()` null, `Np()` empty), the key counts for nothing, and a
@@ -1399,9 +1378,7 @@ export async function sandboxOf(layers: Layers, probe: (domain: string) => Promi
     ? SOURCES.filter((s) => s === 'policy' || DUAL.includes(s))
     : managedOnly
       ? ['policy']
-      : restricted
-        ? SOURCES.filter((s) => !WORKSPACE.includes(s) && (s !== 'policy' || tier === 'trusted'))
-        : SOURCES
+      : SOURCES.filter((s) => !WORKSPACE.includes(s) && (s !== 'policy' || tier === 'trusted'))
 
   const say = (line: string | undefined) => {
     if (line !== undefined && !lines.includes(line)) lines.push(line)
@@ -1412,7 +1389,6 @@ export async function sandboxOf(layers: Layers, probe: (domain: string) => Promi
   const holds = (s: Source) => strings(network(layers, s).allowedDomains).length > 0 || rules(layers, s, 'allow').some((r) => webFetchDomain(r) !== undefined)
   const ignored = SOURCES.filter((s) => s !== 'policy' && !sources.includes(s) && holds(s))
   const unsure = tier === 'trusted' ? '' : unsureWhy(layers)
-  const isStrictExact = (['flag', 'user'] as const).some((s) => network(layers, s).strictAllowlist === true) || (tier === 'trusted' && network(layers, 'policy').strictAllowlist === true)
   const untrustedWhy = isUntrustedMandate
     ? 'the --settings sandbox.allowUnsandboxedCommands false (the admin sandbox mandate)'
     : 'sandbox.network.strictAllowlist in the --settings or user settings'
@@ -1423,21 +1399,13 @@ export async function sandboxOf(layers: Layers, probe: (domain: string) => Promi
       ? tier === 'trusted'
         ? 'the policy settings set sandbox.network.allowManagedDomainsOnly, so Claude Code reads them from the policy settings only'
         : `the policy settings set sandbox.network.allowManagedDomainsOnly, so Subagent Roster reads them from the policy settings only, on the strict side: Claude Code reads that key only from a managed tier, and ${unsure}`
-      : isSourcesUnread
-        ? `Subagent Roster has read where Claude Code takes its network allowlist from only on ${versionsInWords(ALLOWLIST_SOURCES_VERSIONS)}, not on ${thisVersion()}, so on the strict side it reads it from the policy, --settings and user settings only, as those versions do under the admin sandbox mandate or sandbox.network.strictAllowlist`
-      : strict
-        ? isStrictExact
-          ? 'Claude Code\'s settings set sandbox.network.strictAllowlist, so Claude Code reads them from the policy, --settings and user settings only'
-          : `the policy settings set sandbox.network.strictAllowlist, so Subagent Roster reads them from the --settings and user settings only, on the strict side: Claude Code reads that key only from a managed tier, and ${unsure}`
-        : isMandateExact(layers)
-          ? 'a managed or --settings source sets sandbox.allowUnsandboxedCommands to false (Claude Code\'s admin sandbox mandate), so Claude Code reads them from the policy, --settings and user settings only'
-          : `a managed or --settings source sets sandbox.allowUnsandboxedCommands to false, which Subagent Roster reads as Claude Code's admin sandbox mandate on the strict side, since ${unsure}; under it Claude Code reads them from the policy, --settings and user settings only`
+      : `Subagent Roster has read where Claude Code takes its network allowlist from only on ${SOURCES_READ_ON}, ${sourcesNotTaken()}, so on the strict side it reads it from the policy, --settings and user settings only, as those versions do under the admin sandbox mandate or sandbox.network.strictAllowlist`
     lines.push(`The ${ignored.join(' and ')} sandbox.network.allowedDomains entries and WebFetch(domain:…) allow rules are left off this agent's network allowlist: ${why}.`)
   }
   if (isDual) {
     lines.push(`This agent's network allowlist holds only the hosts that both the policy settings and the --settings and user settings allow, on the strict side: the policy settings set sandbox.network.allowManagedDomainsOnly, which Claude Code reads only from a managed tier, and ${unsure}. Where Claude Code counts them as one, it reads the allowlist from the policy settings only; where it does not, ${untrustedWhy} makes it read the allowlist from the --settings and user settings only.`)
   }
-  if (!managedOnly && restricted && tier !== 'trusted' && holds('policy')) {
+  if (!managedOnly && tier !== 'trusted' && holds('policy')) {
     const under = strict
       ? 'under sandbox.network.strictAllowlist'
       : mandate
@@ -1464,8 +1432,9 @@ export async function sandboxOf(layers: Layers, probe: (domain: string) => Promi
       if (domain !== undefined) fetches.push({ domain, source: s })
     }
   }
+  // No source selection above holds the project or local settings (V2 Task 4), so a failed probe of
+  // a workspace WebFetch allow, which once took the project's allowedDomains with it, cannot occur.
   const verdicts = new Map<string, boolean>()
-  let workspaceFailed = false
   const kept: { domain: string; source: Source }[] = []
   for (const f of fetches) {
     if (webfetch === 'absent') {
@@ -1480,12 +1449,8 @@ export async function sandboxOf(layers: Layers, probe: (domain: string) => Promi
       if (!ok) lines.push(`WebFetch(domain:${f.domain}) is left off this agent's network allowlist: Claude Code's permission check did not allow it (an untrusted workspace, or a deny rule).`)
     }
     if (ok) kept.push(f)
-    else if (WORKSPACE.includes(f.source)) workspaceFailed = true
   }
-  if (workspaceFailed && listed.some((l) => WORKSPACE.includes(l.source))) {
-    lines.push("The project's sandbox.network.allowedDomains are left off this agent's network allowlist too: a project WebFetch allow rule did not pass Claude Code's permission check.")
-  }
-  const allowed = [...listed.filter((l) => !(workspaceFailed && WORKSPACE.includes(l.source))), ...kept]
+  const allowed = [...listed, ...kept]
   const merged: string[] = []
   for (const { domain: d } of allowed) {
     if (d !== '' && !merged.includes(d)) merged.push(d)
@@ -1553,7 +1518,7 @@ export function denyRulesOf(layers: Layers): string[] {
 }
 
 /** Everything one spawn or resume sends, from the settings it read. */
-export async function turnSettings(layers: Layers, parentMode: string | undefined, probe: (domain: string) => Promise<boolean>, webfetch: WebFetchState = 'present', scrub?: string, home?: string, roots: DenyWriteRoots = {}, merged?: { settings: unknown } | 'unreadable'): Promise<TurnSettings> {
+export async function turnSettings(layers: Layers, parentMode: string | undefined, probe: (domain: string) => Promise<boolean>, webfetch: WebFetchState = 'present', home?: string, roots: DenyWriteRoots = {}): Promise<TurnSettings> {
   const { mode, line } = modeOf(parentMode, layers)
   const read = await sandboxOf(layers, probe, webfetch)
   const lines = read.lines
@@ -1584,7 +1549,7 @@ export async function turnSettings(layers: Layers, parentMode: string | undefine
     lines: line === undefined ? own : [line, ...own],
     governance: governanceLines(layers),
     ...(escape === undefined ? {} : { escape }),
-    ask: askCommandsOf(layers, mode, scrub, merged),
+    ask: askCommandsOf(layers, mode),
     ...(refusal === undefined ? {} : { refusal }),
   }
 }
@@ -1593,8 +1558,9 @@ export async function turnSettings(layers: Layers, parentMode: string | undefine
  * Whether Claude Code would ask before running a sandboxed Bash command this turn, so the Codex
  * agent's commands ask too (`askCommands`; M2c Task 7e, owner decision 41, D1 parity). Native asks
  * when its sandbox is enabled and `sandbox.autoAllowBashIfSandboxed` is effectively false (and no
- * allow rule matches the command: the relay's mirror reads that per request). Read from the
- * binaries (strings(1) only; `AUTO_ALLOW_READ_VERSIONS`, the registry's `auto-allow-reading`):
+ * allow rule matches the command: the relay's mirror reads that per request). Read before V2 from
+ * the binaries (strings(1) only; the registry's `auto-allow-reading`, which V2 Task 4 deleted with
+ * `AUTO_ALLOW_READ_VERSIONS` and `AUTO_ALLOW_DEFAULT_TRUE`):
  *
  *   isAutoAllowBashIfSandboxedEnabled = supported && !heldOnByFailedRead && (merged.sandbox.autoAllowBashIfSandboxed ?? D)
  *   supported = !CLAUDE_CODE_SUBPROCESS_ENV_SCRUB && platform !== windows
@@ -1606,8 +1572,9 @@ export async function turnSettings(layers: Layers, parentMode: string | undefine
  * The mod asks (strict side) wherever it cannot read the value exactly: a version not read, the
  * mirrored held state, the scrub variable set to anything but a false spelling, a key of another
  * type in any source, or `false` in any source (merge order is not relied on; a `false` anywhere
- * asks). It does not ask where no source sets `false` and one sets `true`, or the key is unset on a
- * version whose default is `true`. Applies to the modes whose requests go to the person or are
+ * asks). It did not ask, on a version read, where no source sets `false` and one sets `true`, or
+ * the key is unset on a version whose default is `true`. No version the mod lists now was read, so
+ * with Claude's sandbox on it asks on every version (V2 Task 4: the strict side kept). Applies to the modes whose requests go to the person or are
  * denied (`default`, `acceptEdits`, `dontAsk`, and any other the broker treats as `dontAsk`); auto
  * mode, plan and bypassPermissions keep their path (owner decision 41). With Claude's sandbox off it
  * asks too (owner decision 42, M2c Task 7f, A1): native then asks before every Bash command it does
@@ -1618,21 +1585,6 @@ export async function turnSettings(layers: Layers, parentMode: string | undefine
  * off: the strict side asks.
  */
 export type Ask = { readonly ask: boolean; readonly why: string; readonly sandboxOff?: boolean }
-
-/**
- * The policy a running Codex turn holds, in the form two processes compare (M2c Task 7h, A3; the
- * Task 7g review's lifecycle/F3): the mode it runs in, whether it asks before its commands, its
- * sandbox (the allowlist and the read-only paths, sorted) and the deny rules. Every value the broker
- * fixes at `CreateAgent` or `StartTurn` and applies for the turn's whole run.
- */
-export function turnPolicyOf(mode: string, s: Pick<TurnSettings, 'sandbox' | 'denyRules' | 'ask'>): Record<string, unknown> {
-  return {
-    mode,
-    askCommands: s.ask?.ask ?? true,
-    sandbox: { enabled: s.sandbox.enabled, allowedDomains: [...(s.sandbox.allowedDomains ?? [])].sort(), denyWrite: [...(s.sandbox.denyWrite ?? [])].sort() },
-    denyRules: [...s.denyRules].sort(),
-  }
-}
 
 /**
  * The modes whose Codex requests are left to their own path (owner decision 41 keeps them). Plan is
@@ -1647,64 +1599,26 @@ const KEPT_MODES = ['auto', 'bypassPermissions']
 /** Why a plan turn asks (M2c Task 7h, A5): the strict side wherever native plan's reading was not measured (auto mode's semantics on, the sandbox key). */
 const PLAN_ASK: Ask = { ask: true, why: 'native plan mode asks before a read outside the working directories; the Codex agent stays read-only' }
 
-/**
- * `autoAllowBashIfSandboxed`'s constant default by version, where the binary has one (`?? !0`). From
- * the version table (`claudeCode.lists.AUTO_ALLOW_DEFAULT_TRUE`), through `versions.gen.ts`.
- */
-export { AUTO_ALLOW_DEFAULTS }
-
-/**
- * The versions whose `isAutoAllowBashIfSandboxedEnabled` was read (both 2.1.325 binaries the same).
- * From the version table (`claudeCode.lists.AUTO_ALLOW_READ_VERSIONS`), through `versions.gen.ts`.
- */
-export { AUTO_ALLOW_READ_VERSIONS }
-
-/** Whether the scrub variable reads unset or a false spelling (Claude Code's truthy parse is not read; anything else counts as set). */
-function isScrubOff(v: string | undefined): boolean {
-  return v === undefined || ['', '0', 'false', 'no', 'off'].includes(v.trim().toLowerCase())
-}
-
-export function askCommandsOf(layers: Layers, mode: string, scrub: string | undefined, merged?: { settings: unknown } | 'unreadable'): Ask {
+export function askCommandsOf(layers: Layers, mode: string): Ask {
   if (KEPT_MODES.includes(mode)) return { ask: false, why: `${mode} keeps its own path` }
   if (mode === 'plan') return PLAN_ASK
-  const all = askOf(layers, scrub)
-  // `$.settings.read({ source })` answers a source whether or not the session loads it (the 2.1.325
-  // binary's `T0r`/`_an`), and only the read with no source filters by the session's
-  // `--setting-sources` (`Z0s`; the Task 7g review's parity-cwd/S1). So a value from a source the
-  // session does not load never turns an ask off: the merged reading of the loaded sources (`merged`,
-  // the read with no source) is taken too, and either asking asks; a merged read that failed asks.
-  // Desktop's launcher passes `user,project`; the reading without the local settings is kept as
-  // well (M2c Task 7g), for a caller that gives no merged reading.
-  if (all.ask) return all
-  if (merged === 'unreadable') return { ask: true, why: 'the settings this session loads could not be read' }
-  if (merged !== undefined) {
-    const loaded = askOf({ flag: merged.settings } as Layers, scrub, true)
-    if (loaded.ask) return { ...loaded, why: `${loaded.why}, in the settings this session loads` }
-  }
-  const noLocal = askOf({ ...layers, local: undefined } as Layers, scrub)
-  return noLocal.ask ? { ...noLocal, why: `${noLocal.why}, if the local settings are not loaded (Desktop leaves them out)` } : all
+  // V2 Task 4: every reading of the key asks, so the readings that could only turn an ask on (the
+  // merged reading of the loaded sources, parity-cwd/S1; the reading without the local settings,
+  // M2c Task 7g; the scrub variable) are no longer taken, and `roster.ts` no longer reads them.
+  return askOf(layers)
 }
 
-function askOf(layers: Layers, scrub: string | undefined, isMerged = false): Ask {
+function askOf(layers: Layers): Ask {
   // Owner decision 42 (M2c Task 7f, A1): with Claude's sandbox off, native asks before every Bash
   // command it does not read as read-only (no auto-allow applies), whatever the key and the version.
-  // The merged reading (M2c Task 7h, parity-cwd/S1) is no source: it is read with the measured
-  // reading only, never through the held state, whose memory of each source it would rewrite
-  // (`sandboxEnabled` notes the hold); the per-source reading, taken first, judges the hold.
-  if ((isMerged ? measuredSandboxEnabled(layers) : sandboxEnabled(layers)) === false) return { ask: true, why: "Claude Code's sandbox is off", sandboxOff: true }
+  if (sandboxEnabled(layers) === false) return { ask: true, why: "Claude Code's sandbox is off", sandboxOff: true }
   // Where only this version's strict reading holds the sandbox on (the clause unmeasured), native may
   // read it off and ask: the strict side asks too.
-  if (!isMerged && isVersionStrictOnly(layers)) return { ask: true, why: `Claude Code's sandbox may be off on Claude Code ${currentEngineVersion() || '(an unreadable version)'}, whose reading of it is not measured` }
+  if (isVersionStrictOnly(layers)) return { ask: true, why: `Claude Code's sandbox may be off on Claude Code ${currentEngineVersion() || '(an unreadable version)'}, whose reading of it is not measured` }
+  // `isAutoAllowBashIfSandboxedEnabled` was read on no version the mod lists now (V2 Task 4 deleted
+  // `auto-allow-reading`, `AUTO_ALLOW_READ_VERSIONS` and `AUTO_ALLOW_DEFAULT_TRUE`): the strict side asks.
   const v = currentEngineVersion()
-  if (!AUTO_ALLOW_READ_VERSIONS.includes(v)) return { ask: true, why: `autoAllowBashIfSandboxed was not read on ${v === '' ? 'an unreadable version' : `Claude Code ${v}`}` }
-  if (!isMerged && isHoldMirrored() && isHeld(layers)) return { ask: true, why: 'a settings file can no longer be read, which turns auto-allow off' }
-  if (!isScrubOff(scrub)) return { ask: true, why: 'CLAUDE_CODE_SUBPROCESS_ENV_SCRUB is set, which turns auto-allow off' }
-  const values = SOURCES.map((s) => obj(obj(layers[s])?.sandbox)?.autoAllowBashIfSandboxed).filter((x) => x !== undefined)
-  if (values.some((x) => typeof x !== 'boolean')) return { ask: true, why: 'sandbox.autoAllowBashIfSandboxed holds a value of another type' }
-  if (values.includes(false)) return { ask: true, why: 'sandbox.autoAllowBashIfSandboxed is false' }
-  if (values.includes(true)) return { ask: false, why: 'sandbox.autoAllowBashIfSandboxed is true' }
-  if (AUTO_ALLOW_DEFAULTS[v] === true) return { ask: false, why: `sandbox.autoAllowBashIfSandboxed is unset, and its default on Claude Code ${v} is true` }
-  return { ask: true, why: `sandbox.autoAllowBashIfSandboxed is unset, and on Claude Code ${v} its default depends on an account setting Subagent Roster cannot read` }
+  return { ask: true, why: `autoAllowBashIfSandboxed was not read on ${v === '' ? 'an unreadable version' : `Claude Code ${v}`}` }
 }
 
 /** The line a turn that asks before each command gets (once per change; `roster.ts`). */

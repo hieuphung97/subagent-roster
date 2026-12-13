@@ -1098,7 +1098,10 @@ export type ErrorBody = {
    * runs on the system ChatGPT account found that account at a usage limit that has not
    * passed; nothing was started and no other account was tried; `untilMs` holds the reset and
    * `otherAccounts` whether the pool holds another ChatGPT account that is switched on; A5a);
-   * for a Codex create that names a model or an
+   * `codex-too-old` (403: a Codex create found the app-server it would run on older than the
+   * pinned Codex, or its `initialize.userAgent` named no readable version; the text names the
+   * version as read, or "an unreadable version", the pin and the update command; no thread
+   * was started; V2); for a Codex create that names a model or an
    * effort (decision 0009, way H; pane plan, Task P6), `codex-model-invalid` (400: the name is
    * not 1 to 128 characters of ASCII letters, digits and `. - _ : / @ +` with a letter or a digit
    * first; never echoed), `codex-models-unreadable` (503: no

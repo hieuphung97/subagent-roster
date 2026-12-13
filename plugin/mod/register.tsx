@@ -21,8 +21,8 @@ import { atom, read, update } from 'claude-code'
 import type { EngineInterface, Register } from 'claude-code'
 
 import type { RosterGate } from '../types/index.d.ts'
-import { evaluate, isEnabled, toastLine } from './gate'
-import { capabilityMatrix, doctorLines, fullStatusLine, needsLine, noteCodexReport, toastSurfaces, toastText } from './capability'
+import { evaluate, isEnabled, readVersionReply, toastLine } from './gate'
+import { capabilityMatrix, doctorLines, fullStatusLine, needsLine, noteCodexReport, noteVersionCheck, toastSurfaces, toastText } from './capability'
 import { lastHealthCodex } from './ensure'
 import { rowLinesOf, waitLineOf } from './accountline'
 import { agents, eventLog, voidNobodyReadings } from './agent'
@@ -32,15 +32,15 @@ import { registerAgentLine } from './agentline'
 import { noBackticks, stripUnsafe } from './safe'
 import { toolLines, toolRowsOf, viewNow, type ToolLine } from './toolrows'
 import { writeLine } from './eventlog'
-import { runEnsure, setCoreSwap } from './link'
+import { beginStart, runEnsure, setCoreSwap } from './link'
 import { markPaneOpened, PANE, registerPane, rosterLine } from './pane'
 import { readAccounts } from './paneclient'
 import { checkOrphaned } from './pair'
 import { PASS_SIGNAL_VERSIONS } from './relay'
-import { CLAUDE_CARRIER_NAME, registerRoster, startRoster, takeoverDecideOnce, takeoverMark } from './roster'
+import { CLAUDE_CARRIER_NAME, registerRoster, startRoster } from './roster'
 import { readHoldAtStart } from './settings'
-import { instanceReadState, isReloadRecord, noteReloaded, noteSessionStart, noteSurfaceAttach } from './session'
-import { beginAdoption, carryAtStart, OWNER_TAG, persist, settleAdoption, skipAdoption } from './reload'
+import { noteSessionStart } from './session'
+import { clearRelease2 } from './release2'
 import { isM2cProbeOn, probeFirst, probeSessionStart } from './m2cprobe'
 import { isProbeOn, logRender, REMOTE_SURFACES, REMOTE_TOOL } from './render'
 import { isRelease, releaseOptions } from './options'
@@ -129,23 +129,17 @@ function compactRow(ui: RowUi, isRunning: boolean, working: string, notices: rea
 const gate = atom({ plugin: 'subagent-roster', key: 'gate' } as const, null)
 // Whether this session has raised a newer build's toast (decision 0007 §1). Cleared at `session.start`.
 const warned = atom({ plugin: 'subagent-roster', key: 'warned' } as const, false)
-// This instance's record (M2c Task 5): a reload replays `session.start`, and finds an earlier one.
-const instanceMark = atom({ plugin: 'subagent-roster', key: 'instance' } as const, null)
-// This module load's tag (`reload.ts` `OWNER_TAG`): random, so a reload's new instance never shares it;
-// the broker-session record names its writer by the same tag (M2c Task 5d).
-const INSTANCE_TAG = OWNER_TAG
-
 /** How long the gate's toast (a capability off, or on but not yet tested) stays, in milliseconds. */
 const TOAST_MS = 10_000
 
-/** Reads the engine version and stores the gate's verdicts. Unreadable means every capability off. */
+/**
+ * Reads the engine version and stores the gate's verdicts. Unreadable means every capability off.
+ * The same reply is `session-version`'s run-time check (`readVersionReply`, one read of `version` for both; V2 Task 6, fix rounds 1 and 2),
+ * kept for `/roster doctor`.
+ */
 async function readGate($: EngineInterface) {
-  let version: unknown = ''
-  try {
-    version = (await $.session.version()).version
-  } catch {
-    // Unreadable: the gate turns every capability off and says so.
-  }
+  const { check, version } = await readVersionReply(() => $.session.version())
+  noteVersionCheck(check)
   const g = evaluate(version)
   await update($, gate, () => g)
   return g
@@ -210,26 +204,20 @@ export const register: Register = (on, given) => {
   // alone.
   const options = releaseOptions(given, isRelease())
   on('session.start', async ($, e, next) => {
-    // The adoption is pending from here until `carryAtStart` decides (the Task 5d remediation, R2): a
-    // step, a resume or a new spawn's link that reaches this instance meanwhile waits for it.
-    beginAdoption()
+    // This start's promise that it finished: set once its own `ensure` is done and `startRoster` has
+    // registered the agent types and carrier tools (V2-T2-19), and in its `finally` when it throws
+    // (6R-22).
+    let finish!: () => void
+    const done = new Promise<void>((resolve) => (finish = resolve))
+    // This start is in flight from here (issue #126): while no start has set the gate, a call that
+    // reaches the spawn hook meanwhile waits at the hook's entry, at most `START_WAIT_MS`, until this
+    // start has finished: until `done` settles. Not at `setCoreSwap`. The order of the start's own
+    // steps is unchanged.
+    const start = beginStart(done)
     try {
-      // Where this instance runs, for `/clear`'s carry (Task 4b, owner decision 36; `session.ts`).
+      // Where this instance runs: whether the session is interactive (`session.ts`).
       noteSessionStart(e)
-      // A reload, or the first instance of this process (M2c Task 5): another instance's record
-      // means a reload; a record that cannot be read counts as one (the strict side: no claim). The
-      // reload mark is sticky for this instance (the Task 5 remediation, R6), and the line records
-      // what was read (the record's own tag or another's; never the tag itself).
-      let read_: 'none' | 'own' | 'other' | 'unreadable' = 'unreadable'
-      try {
-        const prior = await read($, instanceMark)
-        read_ = prior === null || prior === undefined ? 'none' : isReloadRecord(prior, INSTANCE_TAG) ? 'other' : 'own'
-        noteReloaded(isReloadRecord(prior, INSTANCE_TAG))
-        await update($, instanceMark, () => ({ tag: INSTANCE_TAG, startedAt: Date.now() }))
-      } catch {
-        noteReloaded(true)
-      }
-      await writeLine($, eventLog, { t: 'instanceRead', read: read_, state: instanceReadState(), surface: typeof e.surface === 'string' ? e.surface : null, isInteractive: e.isInteractive === true })
+      await clearRelease2($)
       // The M2c probe's Task 5 readings (`m2cprobe.ts`): off by default.
       if (isM2cProbeOn(options)) {
         await probeSessionStart($, e)
@@ -238,10 +226,7 @@ export const register: Register = (on, given) => {
       await $.command.register({ name: 'roster', description: 'Show the Subagent Roster status pane (`/roster doctor`: the dependency registry on this machine)' })
       const started = await next(e)
       const g = await readGate($)
-      setCoreSwap(isEnabled(g, 'coreSwap'), g.version)
-      // The takeover's first half (M2c Task 7c; owner decision 40): the resumed agents this process's
-      // hooks missed are marked at once, so a tool call of theirs waits for the decision below.
-      await takeoverMark($, g.version)
+      setCoreSwap(isEnabled(g, 'coreSwap'), g.version, start)
       // The capability matrix this process starts with, for the maintainer (decision 0003 §3).
       await writeLine($, eventLog, { t: 'capabilities', version: g.version, states: Object.fromEntries(capabilityMatrix(g.version).map((r) => [r.id, r.state])) })
       // On a version whose sandbox-enabled reading was not measured, the settings are read once here,
@@ -258,34 +243,23 @@ export const register: Register = (on, given) => {
       if ((await $.session.surfaces()).length > 0) await announce($)
       // The broker only serves capabilities the gate allows: with every one off, start nothing.
       if (g.verdicts.some((v) => v.isEnabled)) {
-        // A reloaded instance continues the broker session its `$.state` record names (M2c Task 5d;
-        // owner decision 38; `reload.ts`); a first instance never reads it (a continuation's new process
-        // starts with `$.state` empty, row 192). Either way `ensure` then runs with the session's nonce.
-        await carryAtStart($, options)
         await runEnsure($, options.brokerPath)
         // Install, C3 (`pair.ts`): an update installed under this instance's own folder, told once.
         await checkOrphaned($)
-        // The takeover's second half, once the broker link exists: claim, hold, stop and park. Detached,
-        // since its claim may wait for the hand-over (`TAKEOVER_CLAIM_WAIT_S`); a candidate's tool call
-        // waits for it meanwhile (`DECIDE_MS`). It never throws; the `finally` below runs it should an
-        // earlier await here throw (the M2c Task 7c review's M1).
-        takeoverDecideOnce($, options)
         // The Codex the broker runs, as its `/health` reports it (M2c Task 3; decision 0003 §3).
         await noteCodexReport($, lastHealthCodex())
-        // The record this instance writes from now on (owner decision 38).
-        await persist($, 'session.start')
-      } else skipAdoption('every Subagent Roster capability is off on this Claude Code version')
+      }
       try {
         await startRoster($, options)
       } catch {
         // The Codex agent type is then not registered, so nothing can spawn one.
       }
+      // The start has finished, its agent types and carrier tools registered: a call that waits for
+      // it goes on now (6R-22, V2-T2-19).
+      finish()
       return started
     } finally {
-      settleAdoption()
-      // Whatever the awaits above did: every candidate `takeoverMark` marked is decided (it makes no
-      // claim when none was marked, and none for a candidate another call already picked).
-      takeoverDecideOnce($, options)
+      finish()
     }
   })
 
@@ -392,8 +366,6 @@ export const register: Register = (on, given) => {
   })
 
   on('session.attach', async ($, e, next) => {
-    // A surface other than the terminal: `/clear` keeps ending the agents (Task 4b).
-    noteSurfaceAttach(e.surface)
     // A person may be here now: a carrier check's "nobody to ask" reading from before it is void
     // (the Task 2h review's R3; `voidNobodyReadings`).
     const voided = voidNobodyReadings()

@@ -104,7 +104,6 @@ import { MAX_WAIT_SECS, SHAPES, type AgentEventsPage, type ApprovalRequested } f
 import { mismatch } from './ensure'
 import { writeLine } from './eventlog'
 import { currentEngineVersion, currentLink } from './link'
-import { stillOwns } from './reload'
 import { noBackticks, shownOnCard, stripUnsafe } from './safe'
 import { canAct, markChecked, markFailed, noteCodexOf, whyOf } from './capability'
 import { measuredOn } from './registry'
@@ -182,10 +181,15 @@ export { PASS_SIGNAL_VERSIONS }
  */
 export const PASS_SENTENCE = `subagent-roster registered the tool ${APPROVE_NAME} but no tool.call hook answered this call: add on("tool.call", { tool: "${APPROVE}" }, ($, e) => ({ result: ... })) to the plugin.`
 
-/** The pinned versions in words: `2.1.317, 2.1.319, 2.1.321 and 2.1.322`. */
+/**
+ * Where core's pass signal is measured, in words: `measured only on 2.1.317, 2.1.319 and 2.1.321`.
+ * Since V2 Task 3 the pin lists no version (the floor is the pinned Claude Code, on which no row
+ * shows it), so the words say it is measured on no version this build admits.
+ */
 function pinnedInWords(): string {
   const v = PASS_SIGNAL_VERSIONS
-  return v.length <= 1 ? (v[0] ?? 'no version') : `${v.slice(0, -1).join(', ')} and ${v[v.length - 1]}`
+  if (v.length === 0) return 'not measured on any version this build admits'
+  return `measured only on ${v.length === 1 ? v[0] : `${v.slice(0, -1).join(', ')} and ${v[v.length - 1]}`}`
 }
 
 /**
@@ -916,7 +920,7 @@ export async function ownDenial($: Pick<EngineInterface, 'tool' | 'fs'>, b: Bind
   const version = currentEngineVersion()
   if (!PASS_SIGNAL_VERSIONS.includes(version) || !canAct('approvalRelay')) {
     const shown = version === '' ? 'an unreadable Claude Code version' : `Claude Code ${scrub(version, 40)}`
-    return `${OWN_PREFIX}: on ${shown} the relay cannot tell your Allow from a denial (core's pass signal is measured only on ${pinnedInWords()}), so this Codex request is denied.`
+    return `${OWN_PREFIX}: on ${shown} the relay cannot tell your Allow from a denial (core's pass signal is ${pinnedInWords()}), so this Codex request is denied.`
   }
   const denied = await mirrorDeny($, b, allows, sessionCwd)
   if (denied !== undefined) return denied
@@ -1259,8 +1263,7 @@ async function takeApproval($: EngineInterface, a: RosterAgent, link: BrokerLink
   const req = data as unknown as ApprovalRequested
   // What came (M2c Task 7e, B4): whether the broker stamped it a parity ask, and whether it had a reason.
   void writeLine($, eventLog, { t: 'approvalSeen', agentId: a.agentId, approvalId: req.approvalId, kind: req.kind, parityAsk: req.parityAsk === true, hasReason: typeof req.reason === 'string' && req.reason !== '', isRoot: a.threadId === undefined ? null : req.threadId === a.threadId, inCwd: runsWhereChecked(str(req.cwd) ?? a.cwd, a.cwd) })
-  // Once per request: a carried agent reads the approvals still waiting from the broker after a reload
-  // (M2c Task 5d, `reload.ts` `refreshPending`), and its events may bring the same request again.
+  // Once per request: an agent's events may bring the same request again.
   if (a.approvals.some((q) => q.req.approvalId === req.approvalId) || [...bindings.values()].some((b) => b.approvalId === req.approvalId && b.agentId === a.agentId)) return
   const deny = async (line: string, why: string) => {
     t.lines.push(line)
@@ -1364,9 +1367,6 @@ function startDrain($: EngineInterface, a: RosterAgent, model: string): { over: 
       const r = await call<AgentEventsPage>($, link, 'GET', `/agents/${a.brokerId}/events?after=${after}&wait=${MAX_WAIT_SECS}`)
       // Anything but a page is left to the next carrier poll, which handles errors and restarts.
       if (r.kind !== 'ok' || mismatch(SHAPES.AgentEventsPage, r.body) !== undefined) return
-      // A reload since this drain started (the Task 5d remediation, R5): the newer instance follows
-      // the agent from its carried cursor, so an older one relays nothing more of what it read.
-      if (!(await stillOwns($, 'drain'))) return
       // Dogfood E4, fix round 2: a page that ends the turn at a usage limit is left unread for the
       // carrier's poll, whose continue follows the turn the broker moved it to; the request is void.
       if (a.wokenTurn === undefined && owesContinue(a.transcript, r.body.events)) {
