@@ -837,8 +837,8 @@ const SOURCES_READ_ON = '2.1.317, 2.1.318, 2.1.319, 2.1.321, 2.1.322 and 2.1.323
 /**
  * What the allowlist line says of this version's sources reading (V2 Task 4, fix round 1; the Task
  * 4 review's T4-2): that it was not read there. V2 Task 3 cut the list of the versions it was read
- * on from the choice: each is below the floor, so no admitted version is one. The line goes on to
- * the strict side, which every version takes.
+ * on from the choice, so no version takes it. The line goes on to the strict side, which every version
+ * takes.
  */
 function sourcesNotTaken(): string {
   return `not on ${thisVersion()}`
@@ -963,7 +963,7 @@ export function resetSandboxHoldForTests(): void {
  * `bypassPermissions` profile (`sandboxOf`). `unread` when a source sets `sandbox.enabled` to a
  * value of another type (each caller counts it as on: the strict side).
  * - On every version (V2: the versions whose reading was measured, where it was read as Claude Code
- *   reads it, are below the floor), the strict side (M2c Task 2i, Control's decision A; a
+ *   reads it, select nothing), the strict side (M2c Task 2i, Control's decision A; a
  *   new version loses exactness, never safety): a `sandbox.enabled: true` in any source counts and a
  *   later `false` never undoes it (the clause needs the user source's `true`, so it is covered). And
  *   on when 2.1.323's held state, mirrored, holds it on (`noteSandboxHold`; M2c Task 2j), a value of

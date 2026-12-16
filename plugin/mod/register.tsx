@@ -22,7 +22,7 @@ import type { EngineInterface, Register } from 'claude-code'
 
 import type { RosterGate } from '../types/index.d.ts'
 import { evaluate, isEnabled, readVersionReply, toastLine } from './gate'
-import { capabilityMatrix, doctorLines, fullStatusLine, needsLine, noteCodexReport, noteVersionCheck, toastSurfaces, toastText } from './capability'
+import { capabilityMatrix, doctorLines, fullStatusLine, needsLine, noteCodexReport, noteVersionCheck, refreshCodex, toastSurfaces, toastText } from './capability'
 import { lastHealthCodex } from './ensure'
 import { rowLinesOf, waitLineOf } from './accountline'
 import { agents, eventLog, voidNobodyReadings } from './agent'
@@ -249,12 +249,11 @@ export const register: Register = (on, given) => {
         // The Codex the broker runs, as its `/health` reports it (M2c Task 3; decision 0003 §3).
         await noteCodexReport($, lastHealthCodex())
       } else {
-        // D1 fix round 1 (D2-1, the lane's ruling): below the hard floor no Roster agent runs and no
-        // agent type is registered, but a saved native choice still runs built-in agents natively.
-        // The spawn hook reads that choice from the broker's store (`GET /settings`), so the broker
-        // is linked for that read alone. Saved Pool, or a choice not read, is refused with the floor's
-        // line. Fix round 2 (D2-14): the same for every gate that enables nothing: an unreadable
-        // version and one out of range too. A session whose pair an update broke starts nothing
+        // D1 fix rounds 1 and 2 (D2-1, the lane's ruling; D2-14): on a gate that enables nothing (an
+        // unreadable version) no Roster agent runs and no agent type is registered, but a saved native
+        // choice still runs built-in agents natively. The spawn hook reads that choice from the
+        // broker's store (`GET /settings`), so the broker is linked for that read alone. Saved Pool, or
+        // a choice not read, is refused. A session whose pair an update broke starts nothing
         // (`runEnsure`).
         await runEnsure($, options.brokerPath)
       }
@@ -392,8 +391,11 @@ export const register: Register = (on, given) => {
     // `/roster doctor`: the registry checked against this process's version (decision 0003 §3), and the
     // count of sign-in folders that did not finish, a count only (Control's call 13).
     if (e.args.trim() === 'doctor') {
+      const unfinished = await unfinishedLine($, options)
+      // After that read: it starts a broker that ended idle again.
+      await refreshCodex($)
       const lines = doctorLines(g?.version, PASS_SIGNAL_VERSIONS)
-      return { text: [...lines.slice(0, 1), await unfinishedLine($, options), ...lines.slice(1)].join('\n'), isTextDisplayOnly: true }
+      return { text: [...lines.slice(0, 1), unfinished, ...lines.slice(1)].join('\n'), isTextDisplayOnly: true }
     }
     markPaneOpened()
     await $.ui.open({ id: PANE, title: 'Subagent Roster' })

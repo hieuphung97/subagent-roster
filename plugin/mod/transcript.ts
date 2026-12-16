@@ -215,7 +215,7 @@ export function isStepText(line: string): boolean {
  */
 export type AccountNotice = { seq: number } & (
   | { kind: 'moved'; from: string; to: string; turnId?: string; resetsAtMs?: number; reason?: string }
-  | { kind: 'skipped'; label: string; reason: string; resetsAtMs?: number; error?: string }
+  | { kind: 'skipped'; label: string; reason: string; resetsAtMs?: number; error?: string; feature?: string; why?: string }
 )
 
 /** A Codex notice's kind, as the person reads it (M2c Task 3). */
@@ -808,7 +808,10 @@ function accountNotice(type: string, seq: number, data: Record<string, unknown>)
   const reason = str(data.reason)
   if (label === undefined || reason === undefined) return undefined
   const error = str(data.error)
-  return { seq, kind: 'skipped', label, reason, ...reset, ...(error === undefined ? {} : { error }) }
+  // D2: which feature stopped the move, and why (`codex-feature-off` only).
+  const feature = str(data.feature)
+  const why = str(data.why)
+  return { seq, kind: 'skipped', label, reason, ...reset, ...(error === undefined ? {} : { error }), ...(feature === undefined ? {} : { feature }), ...(why === undefined ? {} : { why }) }
 }
 
 /** How many commands the still-running paragraph names; the rest are counted. */

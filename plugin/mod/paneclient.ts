@@ -7,6 +7,8 @@
 // - An uncoded 404 on a pane route means a broker older than the pane (P2's deviation 11):
 //   `OLDER_BROKER_LINE`.
 // - `signin-unknown`, the one coded 404: `SIGNIN_ENDED_LINE`.
+// - `codex-feature-off`, or a code this mod does not know (D2): the broker's `safe`, its prepared line
+//   with no key and no name, scrubbed.
 // - Any other failure: `FAILED_LINE` with the contract's code when it names one. The broker's own
 //   `error` text is never drawn: it may name an account by its key.
 //
@@ -16,6 +18,7 @@
 import type { EngineInterface } from 'claude-code'
 
 import { call, type BrokerLink, type Reply } from './broker'
+import { safeClip } from './codex'
 import { currentLink, retryUnreached } from './link'
 import { mismatch } from './ensure'
 import {
@@ -40,7 +43,7 @@ export const SIGNIN_ENDED_LINE = 'That sign-in has ended.'
 export const NO_BROKER_LINE = 'The broker is not running yet.'
 
 /** The codes of the pane contract that a failed read may name. */
-const PANE_CODES = new Set(['accounts-refused', 'pool-busy', 'settings-changed', 'settings-busy', 'identity-changed', 'signin-busy', 'signin-unknown', 'broker-stopping', 'forbidden-peer'])
+const PANE_CODES = new Set(['accounts-refused', 'pool-busy', 'settings-changed', 'settings-busy', 'identity-changed', 'signin-busy', 'signin-unknown', 'broker-stopping', 'forbidden-peer', 'codex-feature-off'])
 
 /** A failed read, in words a person reads: the code only when the contract names it. */
 export function failedLine(code: string | undefined): string {
@@ -56,6 +59,9 @@ export function lineOf(r: Exclude<Reply, { kind: 'ok' }>): PaneRead<never> {
   if (r.kind === 'http' && r.code === 'signin-unknown') return { ok: false, line: SIGNIN_ENDED_LINE }
   if (r.kind === 'down') return { ok: false, line: 'The broker could not be reached.' }
   const code = r.kind === 'http' && r.code !== undefined && PANE_CODES.has(r.code) ? r.code : undefined
+  if (r.kind === 'http' && r.code !== undefined && r.safe !== undefined && (code === undefined || code === 'codex-feature-off')) {
+    return { ok: false, line: safeClip(r.safe, 400), ...(code === undefined ? {} : { code }) }
+  }
   return code === undefined ? { ok: false, line: failedLine(undefined) } : { ok: false, line: failedLine(code), code }
 }
 

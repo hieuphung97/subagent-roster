@@ -14,7 +14,9 @@
 //     `-p` (row 51). It answers `{success: true, message: HELD}`, and the next step 0 sends the
 //     held messages with its prompt in the order they were sent: ahead of a resume's prompt, after
 //     a create's spawn prompt. Otherwise it calls `next(e)`, so Claude Code's native
-//     resume starts the next turn (row 52); Task 1 reports an agent that has ended.
+//     resume starts the next turn (row 52). When the broker refused the steer because steer, or the
+//     whole protocol, is off on the agent's own Codex (`codex-feature-off`, `codex-incompatible`; D2),
+//     the held answer adds that reason. Task 1 reports an agent that has ended.
 //   - Any other failure of the steer answers `{success: false}` naming it, and never falls through:
 //     a native resume would interrupt a Codex turn that may still be running.
 //   - A Claude worker takes no steer: the hook posts none, and its message is held
@@ -46,7 +48,6 @@ import { currentLink } from './link'
 import { flushAnswers } from './relay'
 import { canAct, markFailed } from './capability'
 import { hasSessionEnded, sessionEndCount } from './session'
-import { codexCostActs } from './codex'
 import { resolveLost } from './created'
 
 /** The answer to a message the mod holds for the agent's next turn (plan M2b Task 3). */
@@ -181,12 +182,11 @@ export async function serveSendMessage<R>($: EngineInterface, e: SendEvent, next
   }
   const a = target.a
   const w = wordsOf(a)
-  // M2c Task 3 (owner decision 21): with the Codex protocol failed, a cost feature, steer is off and
-  // the message is held for the agent's next turn.
-  const isCodexOff = a.engine !== 'claude' && !codexCostActs()
-  if (isCodexOff) await writeLine($, eventLog, { t: 'sendMessage', agentId: a.agentId, to, outcome: 'codex-protocol-failed' })
+  // D2: why the agent's own Codex took no steer, said beside the held answer. The broker judges it by
+  // that Codex; the health's classes are the system Codex's, and hold nothing here (review WB6).
+  let offWhy = ''
   // A Claude agent skips the steer call (claude-pool step 4, T4, gap 5): it takes no steer.
-  if (isTurnActive(a) && !isCodexOff && a.engine !== 'claude') {
+  if (isTurnActive(a) && a.engine !== 'claude') {
     const link = currentLink()
     if (link === undefined) {
       await writeLine($, eventLog, { t: 'sendMessage', agentId: a.agentId, to, outcome: 'unavailable' })
@@ -203,13 +203,14 @@ export async function serveSendMessage<R>($: EngineInterface, e: SendEvent, next
     }
     const isIdle = r.kind === 'http' && ((r.status === 409 && r.code === 'no-active-turn') || r.status === 404 || r.status === 403)
     if (!isIdle) return { result: { success: false, message: `${PREFIX}: the message did not reach the ${w.agent} (${describe(r)}).` } }
+    if (r.kind === 'http' && (r.code === 'codex-feature-off' || r.code === 'codex-incompatible')) offWhy = ` (${describe(r)})`
   }
   if (!a.finalEmitted) {
     // The Codex turn is over but this agent's Claude turn has not ended: Claude Code would defer
     // the message (row 51). It starts the agent's next turn instead.
     ;(a.held ??= []).push(message)
     await writeLine($, eventLog, { t: 'sendMessage', agentId: a.agentId, to, outcome: 'held', held: a.held.length })
-    return { result: { success: true, message: takesHeld(a) ? QUEUED : HELD } }
+    return { result: { success: true, message: `${takesHeld(a) ? QUEUED : HELD}${offWhy}` } }
   }
   await writeLine($, eventLog, { t: 'sendMessage', agentId: a.agentId, to, outcome: 'native' })
   return next(e)

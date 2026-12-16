@@ -5,12 +5,14 @@
 
 import type { EngineInterface } from 'claude-code'
 
+import { safeClip } from './codex'
+
 /** The broker as the session reaches it now. */
 export type BrokerLink = { socket: string; nonce: string }
 
 export type Reply<T = unknown> =
   | { kind: 'ok'; status: 200; body: T }
-  | { kind: 'http'; status: number; code?: string; message: string; safe?: string; safeWhole?: string; accountPosition?: number; untilMs?: string; otherAccounts?: boolean }
+  | { kind: 'http'; status: number; code?: string; message: string; safe?: string; safeWhole?: string; accountPosition?: number; untilMs?: string; otherAccounts?: boolean; off?: { feature: string; why: string } }
   | { kind: 'unauthorized'; status: 401; code?: string; message: string; safe?: string }
   | { kind: 'down'; message: string; cut?: true }
 
@@ -75,6 +77,8 @@ export async function call<T = unknown>($: Host, link: BrokerLink, method: strin
     ...(typeof pos === 'number' && Number.isInteger(pos) && pos > 0 ? { accountPosition: pos } : {}),
     ...(typeof obj?.untilMs === 'string' ? { untilMs: obj.untilMs } : {}),
     ...(typeof obj?.otherAccounts === 'boolean' ? { otherAccounts: obj.otherAccounts } : {}),
+    // D2: the Codex feature that is off, and why, when the broker names one.
+    ...(typeof obj?.feature === 'string' && typeof obj.why === 'string' ? { off: { feature: obj.feature, why: obj.why } } : {}),
   }
   return safe === undefined ? { kind: 'http', status: res.status, code, message: said, ...extra } : { kind: 'http', status: res.status, code, message: said, safe, ...whole, ...extra }
 }
@@ -90,7 +94,7 @@ export const CONTRACT_CODES: ReadonlySet<string> = new Set([
   'not-claude', 'worker-refused', 'claude-unavailable', 'claude-mode-refused', 'claude-no-auto', 'auto-rules-too-long', 'agent-booting', 'not-limited', 'folder-busy',
   'self-turn-active', 'agent-detached', 'broker-stopping', 'accounts-refused', 'settings-changed', 'settings-busy',
   'identity-changed', 'signin-busy', 'signin-unknown', 'pool-busy', 'accounts-out',
-  'codex-system-limit', 'codex-too-old', 'codex-incompatible',
+  'codex-system-limit', 'codex-too-old', 'codex-incompatible', 'codex-feature-off',
 ])
 
 /**
@@ -105,10 +109,15 @@ export function olderBrokerSentence(code: string | undefined): string {
  * `<code or status> — <safe>`, as a failed call is named in the transcript, a toast and the event
  * log (owner item 289). A new broker's error always carries `safe`: a prepared text where the
  * reason names an account, else the reason itself. A reply with no `safe` is an older broker's:
- * the fixed sentence, never its message.
+ * the fixed sentence, never its message. The code and the text are scrubbed as every relayed text is
+ * (`safeClip`: one line, no unsafe character), whatever the code (D2). A refusal for another reason
+ * that names a Codex feature that is off (an account out since its login cannot be verified; D2, review
+ * WB4) says it once, after the reason; `codex-feature-off`'s own `safe` says it already.
  */
 export function describe(r: Exclude<Reply, { kind: 'ok' }>): string {
   if (r.kind === 'down') return `the broker connection failed — ${r.message}`
   if (r.safe === undefined) return olderBrokerSentence(r.code)
-  return `${r.code ?? r.status} — ${r.safe}`
+  const off = r.kind === 'http' && r.code !== 'codex-feature-off' ? r.off : undefined
+  const beside = off === undefined ? '' : ` (${safeClip(off.feature, 40)} is off: ${safeClip(off.why, 400)})`
+  return `${r.code === undefined ? r.status : safeClip(r.code, 100)} — ${safeClip(r.safe, r.safe.length)}${beside}`
 }

@@ -38,7 +38,7 @@ export type ModelChoice = {
 }
 
 /** The account's list as the mod read it, or why it could not be read. */
-export type ModelListRead = { ok: true; models: readonly ModelEntry[] } | { ok: false; why: string }
+export type ModelListRead = { ok: true; models: readonly ModelEntry[] } | { ok: false; why: string; isFeatureOff?: true }
 
 /** A userConfig string, trimmed; undefined when unset or empty. */
 export function setting(x: unknown): string | undefined {
@@ -96,7 +96,9 @@ export function chooseModel(read: ModelListRead, codexModel: unknown, codexEffor
   const asLevel = typeof agentEffort === 'string' ? agentEffort : undefined
   if (asked.model !== undefined) {
     const named = read.ok ? findModel(read.models, asked.model) : undefined
-    return { model: asked.model, effort: asked.effort ?? asLevel ?? setting(codexEffort) ?? vendorEffort(named?.defaultReasoningEffort), lines: [] }
+    // D2: the models feature is off on that Codex, so the name is sent unchecked, and the person is told why.
+    const told = !read.ok && read.isFeatureOff === true ? [`The Codex account's model list was unavailable (${read.why}); the named model was sent unchecked.`] : []
+    return { model: asked.model, effort: asked.effort ?? asLevel ?? setting(codexEffort) ?? vendorEffort(named?.defaultReasoningEffort), lines: told }
   }
   const override = configuredName(codexModel)
   const effortOverride = asked.effort ?? setting(codexEffort)

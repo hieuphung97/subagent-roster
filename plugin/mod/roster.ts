@@ -116,7 +116,7 @@ import {
 import { awaitStartInFlight, coreSwapFailed, currentEngineVersion, currentLink, failCoreSwap, isCoreSwapOn, isGateKnown, isUnreached, mustWaitAtEntry, openFirstWindow, reEnsure, retryUnreached, retryUnreachedTold, START_WAIT_MS, type Retried } from './link'
 
 export { isUnreached, retryUnreached } from './link'
-import { belowFloorLine, isPin } from './gate'
+import { isPin } from './gate'
 import { checkOrphaned, checkPairFiles, sessionBlock } from './pair'
 import { claimClaude, hasRefusedPooled, isPooled, knownClaude, markPooled, NO_BROKER_RESUME, parkPooledOnce, RERUN_DENY, RERUN_REFUSED } from './pooled'
 import { chooseModel, configuredModel, floorEntries, needsRefresh, type ModelListRead } from './models'
@@ -769,8 +769,8 @@ const reloadedTries = new Map<string, number>()
 // Subagents at a later step whose type is being read (Task 5f.3): the step's `.catch` fails them
 // closed, so a throw or an overrun of the lookup never hands a Roster agent to the stand-in model.
 const unresolved = new Set<string>()
-// The account's models, read once per session; one refresh for an unlisted override.
-let modelCache: ModelEntry[] | undefined
+// The one refresh of the account's models for an unlisted override. The broker keeps the list, for the
+// app-server that gave it; a second copy here would outlive it (D2, review WB5).
 let modelsRefreshed = false
 // Way H (pane P6): the line the Agent tool's description gets.
 let codexLine = DESCRIBE_LINE
@@ -1325,27 +1325,27 @@ async function linkOrEnsure($: EngineInterface, options: Options): Promise<Broke
   return currentLink() ?? (await reEnsure($, options.brokerPath))
 }
 
-/** The account's models for this session: one read, and one refresh for an unlisted override. */
+/** The account's models: the broker's list now, and one refresh a session for an unlisted override. */
 async function readModels($: EngineInterface, options: Options, link: BrokerLink): Promise<ModelListRead> {
   const fetchList = async (path: string): Promise<ModelListRead> => {
     // A broker that ended idle is started again and the list read once more (Install, C2).
     const r = await retryUnreached($, options.brokerPath, currentLink() ?? link, (at) => call<ModelList>($, at, 'GET', path))
-    if (r.kind !== 'ok') return { ok: false, why: describe(r) }
+    if (r.kind !== 'ok') return { ok: false, why: describe(r), ...(r.kind === 'http' && r.code === 'codex-feature-off' ? { isFeatureOff: true as const } : {}) }
     const wrong = mismatch(SHAPES.ModelList, r.body)
     if (wrong !== undefined) return { ok: false, why: `a reply outside the contract: ${wrong}` }
     // The floor (fix 1, point 1): an entry whose `model` fails it is left out here, before any use.
-    modelCache = floorEntries(r.body.models.filter((m): m is ModelEntry => mismatch(MODEL_ENTRY, m) === undefined))
-    return { ok: true, models: modelCache }
+    return { ok: true, models: floorEntries(r.body.models.filter((m): m is ModelEntry => mismatch(MODEL_ENTRY, m) === undefined)) }
   }
   // The Codex pool, part B: the broker answers the list of the first account that lists codexModel.
   // The option is checked on its raw value before the query is built (fix 1, point 1).
   const c = configuredModel(options.codexModel)
   const q = c.kind === 'ok' ? `codexModel=${encodeURIComponent(c.name)}` : ''
-  let read: ModelListRead = modelCache === undefined ? await fetchList(q ? `/models?${q}` : '/models') : { ok: true, models: modelCache }
+  let read = await fetchList(q ? `/models?${q}` : '/models')
   if (!modelsRefreshed && needsRefresh(read, options.codexModel)) {
     modelsRefreshed = true
     const again = await fetchList(q ? `/models?refresh=1&${q}` : '/models?refresh=1')
-    if (again.ok) read = again
+    // A list that went off meanwhile decides too: the name is then sent unchecked.
+    if (again.ok || again.isFeatureOff === true) read = again
   }
   return read
 }
@@ -4510,12 +4510,10 @@ export function fieldRefusal(what: string): string {
 
 /**
  * The refusal of a call the spawn hook would hand to native while the routing choice was not read
- * (D1, design 5.3; issue #134): below the floor, the floor's line; before the start set the gate,
- * the startup words; otherwise the unread choice, with the kind.
+ * (D1, design 5.3; issue #134): before the start set the gate, the startup words; otherwise the
+ * unread choice, with the kind.
  */
 export function routingUnreadRefusal(kind: string): string {
-  const below = belowFloorLine(currentEngineVersion())
-  if (below !== undefined) return below
   const what = `the ${kindName(kind)} agent`
   if (!isGateKnown()) return `Subagent Roster has not finished starting in this process, so ${what} cannot start.`
   return ROUTING_UNREAD(kind)
@@ -4896,11 +4894,11 @@ function stepRefusalOf(why: NotNative, isFirst: boolean): Refused {
 
 /** A spawn's refusal for a verdict that is not native (D1 fix round 1). */
 function spawnRefusalOf(why: NotNative, kind: string, resumed: string | undefined): string {
-  // Fix round 2 (D2-1): Pool read while core swap is off: the floor's line, or core swap's words.
+  // Fix round 2 (D2-1): Pool read while core swap is off: core swap's words.
   if (why === 'routingPool' && isGateKnown() && !isCoreSwapOn()) {
     const cannot = `the ${kindName(kind)} agent cannot start on your Claude account pool.`
     const failure = coreSwapFailed()
-    return belowFloorLine(currentEngineVersion()) ?? (failure !== undefined ? `Subagent Roster: core swap is off in this Claude Code process (${failure}), so ${cannot}` : `Subagent Roster: core swap is off for this Claude Code version, so ${cannot}`)
+    return failure !== undefined ? `Subagent Roster: core swap is off in this Claude Code process (${failure}), so ${cannot}` : `Subagent Roster: core swap is off for this Claude Code version, so ${cannot}`
   }
   if (why === 'routingUnread' || why === 'routingPool') return routingUnreadRefusal(kind)
   const a = resumed === undefined ? undefined : agents.get(resumed)
@@ -6283,7 +6281,7 @@ export function registerRoster(on: On, options: Options): void {
     // D1 fix round 1 (D2-6): no rewrite to the pool on a choice not read now: a kept Pool is no more
     // trusted than a kept native. Such a spawn reaches the native branch and is refused there.
     // Fix round 2 (D2-1): nor while core swap is off: such a spawn reaches the native branch, where
-    // only a native read runs, and Pool is refused with the floor's or core swap's words.
+    // only a native read runs, and Pool is refused with core swap's words.
     const pool = isCoreSwapOn() && spawnPool && read.isModeRead && given.resume === undefined && !isRosterType(given.subagentType) ? poolTake(given) : undefined
     const e = pool !== undefined && pool.deny === undefined ? { ...given, subagentType: CLAUDE_TYPE } : given
     let returned = false
@@ -6422,12 +6420,11 @@ export function registerRoster(on: On, options: Options): void {
         void writeLine($, eventLog, { t: 'spawnRefused', resume: e.resume?.agentId ?? null, why: 'notStarted' })
         return { deny: `Subagent Roster has not finished starting in this process, so ${cannot}` }
       }
-      // V2, review M3-3: below the floor the refusal is the floor's line alone, as the status line
-      // is. A built-in spawn that Pool rewrote is refused so; it never runs on the parent account.
-      // D1 (design 5.3): after a failed shape check the refusal names it.
+      // With core swap off, a built-in spawn that Pool rewrote is refused; it never runs on the
+      // parent account. D1 (design 5.3): after a failed shape check the refusal names it.
       const offDeny = () => {
         const failure = coreSwapFailed()
-        return belowFloorLine(currentEngineVersion()) ?? (failure !== undefined ? `Subagent Roster: core swap is off in this Claude Code process (${failure}), so ${cannot}` : `Subagent Roster: core swap is off for this Claude Code version, so ${cannot}`)
+        return failure !== undefined ? `Subagent Roster: core swap is off in this Claude Code process (${failure}), so ${cannot}` : `Subagent Roster: core swap is off for this Claude Code version, so ${cannot}`
       }
       if (!isCoreSwapOn()) return { deny: offDeny() }
       // The safety fix (S-3), round 2: right before a hand-off to the engine, each path awaits

@@ -7,18 +7,20 @@
 // after each fold and tells each once. `accountLine` builds every line, in one of two forms:
 // - the carrier row's line (no `nameOf`): no key and no name. A move reads `changed account: the
 //   account was at its limit, resets 5pm`; a skip `an account was skipped: not signed in`; a failed
-//   move `the move to another account failed (class: text); waiting on its own account`. While a
-//   carrier call runs (`servingCallId`), it is kept beside that call's id (`accountRows`, the last 8)
-//   and the call's row draws it, dim (`rowLinesOf`, `register.tsx`).
+//   move `the move to another account failed; waiting on its own account`; a move stopped by a Codex
+//   feature that is off (D2) `the move to another account did not run: <feature> is off: <why>;
+//   waiting on its own account`, in the broker's fixed words. While a carrier call runs
+//   (`servingCallId`), it is kept beside that call's id (`accountRows`, the last 8) and the call's
+//   row draws it, dim (`rowLinesOf`, `register.tsx`).
 // - the toast's and the event log's line (`nameOf`): each account named by its name, `account
 //   <name>`, read from the accounts view (`GET /accounts`) when a toast or an event-log line needs one
 //   and kept `NAMES_KEEP_MS` (Control, O16), or `another account` when it cannot be read: `account
 //   <name of A> at its limit, resets 5pm; continuing on account <name of B>`. It never holds a
 //   key, and never the broker's `error`.
 // The event log (off by default) gets the named line; a toast, `Subagent Roster: ` + the named line
-// + `.`, comes for a move, for a skip at a move (`exited`, `refused`, `move-failed`), and for a
-// create's pass-over (`limit`, `unusable`) only once per key and reset in this mod instance
-// (`toastedPassOvers`, in memory: a reload starts it empty); `recorded-refused` once per key,
+// + `.`, comes for a move, for a skip at a move (`exited`, `refused`, `move-failed`,
+// `codex-feature-off`), and for a create's pass-over (`limit`, `unusable`) only once per key and
+// reset in this mod instance (`toastedPassOvers`, in memory: a reload starts it empty); `recorded-refused` once per key,
 // `signed-out` and `duplicate` once per key and reason, `ineligible` once per key and mark time.
 // A reset is written in Claude Code's own form, in local time (`resetWords`): `5pm`, `5:30pm`,
 // `Nov 26 5pm`.
@@ -44,6 +46,7 @@ import type { EngineInterface } from 'claude-code'
 import { agents, eventLog, type RosterAgent } from './agent'
 import { call } from './broker'
 import { toastSurfaces, toastText } from './capability'
+import { safeClip } from './codex'
 import { writeLine } from './eventlog'
 import { currentLink } from './link'
 import { noteMove } from './panemoves'
@@ -94,6 +97,15 @@ function shownName(name: string): string {
 export type NameOf = (key: string) => string | undefined
 
 /**
+ * Why a move did not run when a Codex feature it needs is off (D2): the event's `feature` and `why`,
+ * which the broker makes from Codex's protocol alone, never its `error`.
+ */
+function featureOffWords(n: { feature?: string; why?: string }): string {
+  if (n.feature === undefined || n.why === undefined) return 'a Codex feature it needs is off'
+  return `${safeClip(n.feature, 40)} is off: ${safeClip(n.why, 400)}`
+}
+
+/**
  * The line of one notice: the one builder of every account line (pane plan, Task P3; decision 0009,
  * "Names and keys").
  * - With no `nameOf`: the carrier row's line. It names no account, by key or by name: a move reads
@@ -126,6 +138,8 @@ export function accountLine(n: AccountNotice, nowMs: number, offsetOf: (ms: numb
         return "an account was skipped: its folder failed its check"
       case 'move-failed':
         return 'the move to another account failed; waiting on its own account'
+      case 'codex-feature-off':
+        return `the move to another account did not run: ${featureOffWords(n)}; waiting on its own account`
       default:
         return 'an account was skipped'
     }
@@ -157,6 +171,8 @@ export function accountLine(n: AccountNotice, nowMs: number, offsetOf: (ms: numb
       return `${label}'s folder failed its check; skipped`
     case 'move-failed':
       return `the move to ${label} failed; waiting on its own account`
+    case 'codex-feature-off':
+      return `the move to ${label} did not run: ${featureOffWords(n)}; waiting on its own account`
     default:
       return `${label} was skipped`
   }
@@ -237,7 +253,7 @@ function wouldToast(n: AccountNotice): boolean {
 /** A notice's pass-over key, or whether it toasts with no key. */
 function toastKey(n: AccountNotice): string | boolean {
   if (n.kind === 'moved') return true
-  if (n.reason === 'exited' || n.reason === 'refused' || n.reason === 'move-failed') return true
+  if (n.reason === 'exited' || n.reason === 'refused' || n.reason === 'move-failed' || n.reason === 'codex-feature-off') return true
   let key: string
   if (n.reason === 'limit' || n.reason === 'unusable') key = n.resetsAtMs === undefined ? `${n.label}|${n.reason}` : `${n.label}|${n.resetsAtMs}`
   else if (n.reason === 'recorded-refused' || n.reason === 'signed-out' || n.reason === 'duplicate') key = `${n.label}|${n.reason}`

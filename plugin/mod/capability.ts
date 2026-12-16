@@ -4,10 +4,8 @@
 //   check was measured on (an entry with a check lists no version: its check decides; V2 Task 4);
 // - `checked`: its run-time check passed in this process (only from `assumed` or `unverified`), and
 //   no other check of the capability holds a failure (D1: each check keeps its own result);
-// - `assumed`: neither, on a release version at or above the hard floor (`HARD_FLOOR`; decision
-//   0007 §1, D1);
-// - `unverified`: neither, on a version below the hard floor; and on a version that does not read
-//   as `major.minor.patch`, whatever passed (D1);
+// - `assumed`: neither, on a release version, however old (decision 0007 §1, D1; D2, owner item 853);
+// - `unverified`: on a version that does not read as `major.minor.patch`, whatever passed (D1);
 // - `failed`: its check, or an in-use canary, disagreed, or the registry records its reading failed
 //   on this version. A failure wins over every other state.
 //
@@ -46,14 +44,14 @@ import type { EngineInterface } from 'claude-code'
 
 import { eventLog, type RosterAgent } from './agent'
 import { probeStatusWords } from './approvestep'
+import { call } from './broker'
 import { writeLine } from './eventlog'
-import { compareVersions, describeVerdict, evaluate, isEnabled, isPin, parseVersion, statusLine, TESTED, type VersionCheck } from './gate'
-import { brokerDownLine, coreSwapFailed, currentEngineVersion } from './link'
+import { describeVerdict, evaluate, isEnabled, isPin, parseVersion, statusLine, TESTED, type VersionCheck } from './gate'
+import { brokerDownLine, coreSwapFailed, currentEngineVersion, currentLink } from './link'
 import { sessionBlock } from './pair'
 import type { RosterGate } from '../types/index.d.ts'
 import { CAPABILITIES, capabilityOf, CODEX_DEPENDENCIES, codexCapabilityOf, DEPENDENCIES, dependenciesOf, failureOn, isDecidedByCheck, measuredOn, passSignalVersions, type Capability, type CapabilityId, type CheckId } from './registry'
-import { applyReport, CODEX_TOAST_MS, codexChangeLine, codexRowStates, codexStateOf, codexStatusWords, codexView } from './codex'
-import { HARD_FLOOR } from './versions.gen'
+import { applyReport, CODEX_TOAST_MS, codexTicket, codexChangeLine, codexFeatureLines, codexRowStates, codexStateOf, codexStatusWords, codexView } from './codex'
 
 /** The prefix the mod's own toast texts open with. */
 const TOAST_PREFIX = 'Subagent Roster: '
@@ -189,23 +187,19 @@ function versionNow(version?: string): string {
  * A capability's state on the running version (or the one given), in this order: a failure in
  * this process; `unverified` on a version that does not read as `major.minor.patch` (`parseVersion`:
  * a development build or any other spelling), whatever passed (D1); a failure the registry records
- * on this version; measured; checked; then `assumed` on a release version at or above the hard
- * floor (`HARD_FLOOR`; D1). Measured needs the version in `measuredOn` and every run-time check that
+ * on this version; measured; checked; then `assumed`, however old the release (D2). Measured needs the version in `measuredOn` and every run-time check that
  * decides one of the capability's entries passed in this process (`isMeasuredHere`).
  */
 export function stateOf(id: CapabilityId, version?: string): CapabilityState {
   const o = overrides.get(id)
   if (o?.state === 'failed') return 'failed'
   const v = versionNow(version)
-  const parsed = parseVersion(v)
-  if (parsed === null) return 'unverified'
+  if (parseVersion(v) === null) return 'unverified'
   // A reading measured to fail on this version (the registry's `failedOn`; the Task 5 remediation).
   if (failureOn(id, v) !== undefined) return 'failed'
   if (isMeasuredHere(id, v)) return 'measured'
   if (o?.state === 'checked') return 'checked'
-  const floor = parseVersion(HARD_FLOOR)
-  if (floor !== null && compareVersions(parsed, floor) >= 0) return 'assumed'
-  return 'unverified'
+  return 'assumed'
 }
 
 /**
@@ -378,8 +372,8 @@ export function resetParityForTests(): void {
  * line, raises one toast and tells the agent whose events brought it (none of that for a measured
  * version first seen). Never throws.
  */
-export async function noteCodexReport($: EngineInterface, raw: unknown, a?: RosterAgent): Promise<void> {
-  const change = applyReport(raw)
+export async function noteCodexReport($: EngineInterface, raw: unknown, a?: RosterAgent, ticket?: number): Promise<void> {
+  const change = applyReport(raw, ticket)
   if (change === undefined) return
   const v = change.view
   try {
@@ -394,6 +388,19 @@ export async function noteCodexReport($: EngineInterface, raw: unknown, a?: Rost
   } catch {
     // Announcing never fails the hook that read the report.
   }
+}
+
+/**
+ * Reads `GET /health` and notes its `codex` (D2, review WB3): the events reach only a live agent, so
+ * what shows the report in a session without one asks first. It starts no broker, and a read that
+ * fails leaves the report as it is. Never throws.
+ */
+export async function refreshCodex($: EngineInterface): Promise<void> {
+  const link = currentLink()
+  if (link === undefined) return
+  const ticket = codexTicket()
+  const r = await call<{ codex?: unknown }>($, link, 'GET', '/health')
+  if (r.kind === 'ok') await noteCodexReport($, r.body.codex, undefined, ticket)
 }
 
 /** Notes the newest `codex/state` an agent's events carried (`transcript.ts` keeps it), then forgets it. */
@@ -611,7 +618,7 @@ export function matrixLine(r: MatrixRow): string {
 /**
  * `/roster doctor`: the registry checked against this process's Claude Code version, one line per
  * dependency (measured here or not, its rows, its run-time check and what this process found), then
- * the version lists: the gate's hard floor (D1), the pinned version (V2 Task 3), with the
+ * the version lists: the gate admits every release version (D2), the pinned version (V2 Task 3), with the
  * versions the core-swap dependencies were measured on, and the approval relay's pin (`pinned`, `PASS_SIGNAL_VERSIONS`, which the caller
  * passes: relay.ts imports this module) against the pass sentence's.
  */
@@ -645,13 +652,13 @@ export const PLUGIN_RESIDUAL =
 
 /**
  * `/roster doctor`'s Codex part (M2c Task 3): the broker's Codex dependencies, each with the class it
- * belongs to as the broker last reported it, and its check. The broker's own ledger is
- * `roster-broker doctor`'s.
+ * belongs to as the broker last reported it, and its check; first, each feature that is off (D2). The
+ * broker's own ledger is `roster-broker doctor`'s.
  */
 export function codexDoctorLines(): string[] {
   const v = codexView()
   const shown = v?.version === undefined ? 'no Codex version reported yet' : `Codex ${v.version}${v.measured ? ' (measured)' : ' (not yet tested)'}`
-  const out = [`Codex: ${shown}; ${CODEX_DEPENDENCIES.length} registered dependencies, checked by the broker (roster-broker doctor prints its ledger).`]
+  const out = [`Codex: ${shown}; ${CODEX_DEPENDENCIES.length} registered dependencies, checked by the broker (roster-broker doctor prints its ledger).`, ...codexFeatureLines()]
   for (const d of CODEX_DEPENDENCIES) {
     const c = codexCapabilityOf(d.capability)
     const s = codexStateOf(d.capability)
@@ -666,7 +673,7 @@ export function codexDoctorLines(): string[] {
 export function agreementLines(pinned?: readonly string[]): string[] {
   const swap = measuredOn('coreSwap')
   const sorted = [...swap].sort((a, b) => compareSpelled(a, b))
-  const lines = [`Version lists: the gate admits Claude Code from the hard floor ${HARD_FLOOR}, and the pinned version is ${TESTED.coreSwap.max}; the core-swap dependencies were measured on ${inWords(sorted)}.`]
+  const lines = [`Version lists: the gate admits every Claude Code release version, and the pinned version is ${TESTED.coreSwap.max}; the core-swap dependencies were measured on ${inWords(sorted)}.`]
   if (pinned !== undefined) {
     const pass = passSignalVersions()
     const same = pinned.length === pass.length && pinned.every((x) => pass.includes(x))

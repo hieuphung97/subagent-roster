@@ -1,15 +1,13 @@
-// The version gate (decision 0001 §6, as amended by decision 0007 §1, by V2, design 7.1, and by D1,
-// design 5.1 and 5.5): each capability is on from the hard floor up, compared numerically. The hard
-// floor is `HARD_FLOOR` (`claudeCode.hardFloor` of the version table, through `versions.gen.ts`).
+// The version gate (decision 0001 §6, as amended by decision 0007 §1, by V2, design 7.1, by D1,
+// design 5.1 and 5.5, and by D2, design section 5; owner item 853): each capability is on for every
+// release version, compared numerically. No version is too old: the run-time checks decide there.
 // The tested range is the pinned Claude Code alone (`gate.claudeCli`, `CLAUDE_FLOOR`): the gate
-// computes nothing from the registry. The pin is in the tested range. Every other release from the
-// hard floor up is on too, with one line: not checked on this version. A release above the pin,
-// patch, minor or major, reads `newer` (0007 §1); one from the hard floor up to the pin reads
-// `older` (D1). The gate admits that range; it does not mark it tested. Anything else turns it off:
-// a version below the hard floor, one that does not read as `major.minor.patch`, or a range that
-// does not read. Below the hard floor the line names the version, the hard floor and
-// `claude update` (`FLOOR_LINE`). Neither turning a capability off nor the not-checked line is ever
-// silent.
+// computes nothing from the registry. The pin is in the tested range. Every other release is on
+// too, with one line: not checked on this version. A release above the pin, patch, minor or major,
+// reads `newer` (0007 §1); one below it reads `older` (D1, D2). The gate admits them; it does not
+// mark them tested. Anything else turns a capability off: a version that does not read as
+// `major.minor.patch`, or a range that does not read. Neither turning a capability off nor the
+// not-checked line is ever silent.
 //
 // The gate admits; it never vouches for core's undocumented text. Whether a capability acts on a
 // version is the capability state's (`capability.ts`): on a version that is not the pin, a safety
@@ -17,7 +15,7 @@
 // so after the gate's words.
 
 import type { RosterCapability, RosterGate, RosterVerdict } from '../types/index.d.ts'
-import { CLAUDE_FLOOR, HARD_FLOOR } from './versions.gen'
+import { CLAUDE_FLOOR } from './versions.gen'
 
 /** The inclusive range of engine versions a capability was tested on. */
 export type TestedRange = { readonly min: string; readonly max: string }
@@ -51,29 +49,23 @@ export function compareVersions(a: Version, b: Version): number {
 
 /**
  * Each capability's tested range: the pinned Claude Code alone (V2, design 7.1). It is not
- * computed. A version above `max` is still on, as `newer`; one from the hard floor (`HARD_FLOOR`)
- * up to `min` is on, as `older` (D1).
+ * computed. A version above `max` is still on, as `newer`; one below `min` is on, as `older` (D2).
  */
 export const TESTED: Readonly<Record<RosterCapability, TestedRange>> = {
   coreSwap: { min: CLAUDE_FLOOR, max: CLAUDE_FLOOR },
 }
 
-/**
- * One capability's verdict. `admitted` is the lowest version admitted, the gate's own input, apart
- * from the tested range (D1): a version below it is `below`, whatever the range says.
- */
-function verdict(capability: RosterCapability, version: Version | null, range: TestedRange, admitted: string): RosterVerdict {
+/** One capability's verdict. */
+function verdict(capability: RosterCapability, version: Version | null, range: TestedRange): RosterVerdict {
   const tested = `${range.min}–${range.max}`
   const min = parseVersion(range.min)
   const max = parseVersion(range.max)
-  const floor = parseVersion(admitted)
-  const base = { capability, label: LABELS[capability], tested, floor: admitted }
-  if (min === null || max === null || floor === null || compareVersions(min, max) > 0) {
+  const base = { capability, label: LABELS[capability], tested }
+  if (min === null || max === null || compareVersions(min, max) > 0) {
     return { ...base, isEnabled: false, reason: 'bad-range' }
   }
   if (version === null) return { ...base, isEnabled: false, reason: 'unreadable' }
-  if (compareVersions(version, floor) < 0) return { ...base, isEnabled: false, reason: 'below' }
-  // Every release from the admitted floor up to the tested range is admitted, not tested (D1).
+  // Every release below the tested range is admitted, not tested (D2, owner item 853).
   if (compareVersions(version, min) < 0) return { ...base, isEnabled: true, reason: 'older' }
   // Every newer release is admitted, patch, minor or major (decision 0007 §1).
   if (compareVersions(version, max) > 0) return { ...base, isEnabled: true, reason: 'newer' }
@@ -116,31 +108,13 @@ export async function readVersionReply(read: () => Promise<unknown>): Promise<{ 
 
 /**
  * The gate's verdict on every capability for an engine version as read (any value), against the
- * table's ranges or the ones given, and the admitted floor: the hard floor (`HARD_FLOOR`) or the one
- * given. A replay of an older gate names its own floor (V2's was its pin).
+ * table's ranges or the ones given.
  */
-export function evaluate(version: unknown, table: Readonly<Record<RosterCapability, TestedRange>> = TESTED, floor: string = HARD_FLOOR): RosterGate {
+export function evaluate(version: unknown, table: Readonly<Record<RosterCapability, TestedRange>> = TESTED): RosterGate {
   const read = typeof version === 'string' ? version : ''
   const parsed = parseVersion(read)
-  const verdicts = (Object.keys(LABELS) as RosterCapability[]).map((c) => verdict(c, parsed, table[c], floor))
+  const verdicts = (Object.keys(LABELS) as RosterCapability[]).map((c) => verdict(c, parsed, table[c]))
   return { version: read, verdicts }
-}
-
-/**
- * The line below the hard floor (V2, design 7.1; D1): the version, the floor and `claude update`.
- * `floor` is the hard floor (`HARD_FLOOR`) unless the verdict names another (a replay's floor).
- */
-export function FLOOR_LINE(version: string, floor: string = HARD_FLOOR): string {
-  return `Subagent Roster needs Claude Code ${floor} or newer; this is ${version}. Run: claude update`
-}
-
-/**
- * The floor's line (`FLOOR_LINE`) when the engine version as read is below the floor, else
- * undefined (V2, review M3-3): a spawn refused there says what the status line says.
- */
-export function belowFloorLine(version: string): string | undefined {
-  const v = evaluate(version).verdicts.find((x) => x.capability === 'coreSwap')
-  return v?.reason === 'below' ? describeVerdict({ version }, v) : undefined
 }
 
 /** Whether a capability is on. Off when the gate has not been read yet: it fails closed. */
@@ -150,10 +124,8 @@ export function isEnabled(gate: RosterGate | null, capability: RosterCapability)
 
 /**
  * One verdict in words, naming the capability and the tested range, or, on a build that is not the
- * pin (newer, or older down to the hard floor), the version Subagent Roster was checked on (the
- * range's `max`). Below the floor it is the floor's line (`FLOOR_LINE`), which names
- * `claude update`; every other verdict names Claude Code and its version only, never a terminal or
- * a command to run.
+ * pin (newer or older), the version Subagent Roster was checked on (the range's `max`). It names
+ * Claude Code and its version only, never a terminal or a command to run.
  */
 export function describeVerdict(gate: Pick<RosterGate, 'version'>, v: RosterVerdict): string {
   const shown = gate.version === '' ? 'an unreadable version' : `"${gate.version}"`
@@ -165,8 +137,6 @@ export function describeVerdict(gate: Pick<RosterGate, 'version'>, v: RosterVerd
       const checkedOn = v.tested.slice(v.tested.indexOf('–') + 1)
       return `${v.label} on: not checked on this version: Subagent Roster was checked on Claude Code ${checkedOn}; this is ${gate.version}. If something breaks, export the report and send it.`
     }
-    case 'below':
-      return FLOOR_LINE(gate.version, v.floor)
     case 'unreadable':
       return `${v.label} off: Claude Code reports ${shown}, not a release version; tested range ${v.tested}`
     case 'bad-range':
@@ -181,13 +151,10 @@ export function isNotable(v: RosterVerdict): boolean {
 
 /**
  * The status line: every capability that is off or on a build that is not the pin, in words, or, when every one
- * is in its tested range, that all are on. Below the floor it is the floor's line alone, which
- * names Subagent Roster itself.
+ * is in its tested range, that all are on.
  */
 export function statusLine(gate: RosterGate | null): string {
   if (gate === null) return 'Subagent Roster: version not read yet; every capability is off'
-  const below = gate.verdicts.find((v) => v.reason === 'below')
-  if (below !== undefined) return describeVerdict(gate, below)
   const notable = gate.verdicts.filter(isNotable)
   const shown = notable.length === 0 ? gate.verdicts : notable
   return `Subagent Roster: ${shown.map((v) => describeVerdict(gate, v)).join('; ')}`

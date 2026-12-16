@@ -70,24 +70,31 @@ export type AccountMoved = {
  * whose account does not offer its model, until `resetsAtMs`, the mark's time) and `duplicate`
  * (the folder is signed in to the same account as an earlier one) (Task 8); a later build may
  * add words. The Codex pool, part D: `move-failed`, a Codex agent's move to the folder failed and
- * the agent waits on its own account, with `error`. The label is for the person's drawing only.
+ * the agent waits on its own account, with `error`; `codex-feature-off` (D2), the same, because a
+ * feature the move needs is off on that Codex: nothing was copied or forked, and `feature` and
+ * `why` say which and why. The label is for the person's drawing only.
  *
  * Route: agent event data: account/skipped.
  */
 export type AccountSkipped = {
   agentId: string
   /**
-   * Set for `move-failed` only: the failure's class and a scrubbed text, with no rollout path,
-   * account folder, thread id or e-mail (the Codex pool, part D).
+   * Set for `move-failed` (the failure's class and a scrubbed text, with no rollout path,
+   * account folder, thread id or e-mail; the Codex pool, part D) and for `codex-feature-off`
+   * (`feature` and `why` in one line; D2).
    */
   error?: string | null
+  /**
+   * Set for `codex-feature-off` only: as [`CodexFeatureOff::feature`] (D2).
+   */
+  feature?: string | null
   /**
    * The skipped folder's label.
    */
   label: string
   /**
-   * `exited`, `refused`, `signed-out`, `limit`, `unusable`, `recorded-refused`, `ineligible`
-   * or `duplicate`.
+   * `exited`, `refused`, `signed-out`, `limit`, `unusable`, `recorded-refused`, `ineligible`,
+   * `duplicate`, `move-failed` or `codex-feature-off`.
    */
   reason: string
   /**
@@ -99,6 +106,10 @@ export type AccountSkipped = {
    * Always `account/skipped`.
    */
   type: string
+  /**
+   * Set for `codex-feature-off` only: as [`CodexFeatureOff::why`] (D2).
+   */
+  why?: string | null
 }
 
 /**
@@ -726,6 +737,27 @@ export type CodexClass = {
 }
 
 /**
+ * A feature that is off on one Codex binary (D2): its app-server does not serve what that
+ * feature needs. Agents still run there.
+ */
+export type CodexFeatureOff = {
+  /**
+   * `steer`, `account move`, `usage`, `pool accounts`, `models`, `guardian sweep` or
+   * `usage numbers`; a later build may add words.
+   */
+  feature: string
+  /**
+   * The version of the Codex binary it is off on; absent while unknown.
+   */
+  version?: string | null
+  /**
+   * The first gap that turned it off, in fixed words that name a method or a field of Codex's
+   * protocol: no account, folder or engine text.
+   */
+  why: string
+}
+
+/**
  * One Codex model.
  */
 export type CodexModelView = {
@@ -820,9 +852,15 @@ export type CodexState = {
    */
   canary: string
   /**
-   * The cost class (decision 0003 §3: the subset alone).
+   * The cost class (decision 0003 §3: the subset alone). Steer that is off is in `featuresOff`
+   * alone (D2): a steer is answered `codex-feature-off` by the agent's own Codex.
    */
   cost: CodexClass
+  /**
+   * D2: each feature that is off, for each Codex binary that runs: this one's first, then
+   * those of the pool accounts' app-servers, each once. Absent when none is off.
+   */
+  featuresOff?: CodexFeatureOff[]
   /**
    * The version is one the broker was measured on.
    */
@@ -864,9 +902,15 @@ export type CodexStateEvent = {
    */
   canary: string
   /**
-   * The cost class (decision 0003 §3: the subset alone).
+   * The cost class (decision 0003 §3: the subset alone). Steer that is off is in `featuresOff`
+   * alone (D2): a steer is answered `codex-feature-off` by the agent's own Codex.
    */
   cost: CodexClass
+  /**
+   * D2: each feature that is off, for each Codex binary that runs: this one's first, then
+   * those of the pool accounts' app-servers, each once. Absent when none is off.
+   */
+  featuresOff?: CodexFeatureOff[]
   /**
    * The version is one the broker was measured on.
    */
@@ -1104,7 +1148,10 @@ export type ErrorBody = {
    * protocol subset the broker uses, each method and field with a compatible type, or that its
    * schema could not be generated; the text and `safe` name the first missing method or field,
    * or that the schema could not be generated; no thread was started and no turn ran; a refused
-   * turn parks the agent; D1); for a Codex create that names a model or an
+   * turn parks the agent; D1); `codex-feature-off` (403: the app-server the request would use
+   * serves what an agent needs, but not what this feature needs, so the feature is off on that
+   * Codex; `feature` and `why` say which and why, and `safe` the same in one line; nothing was
+   * sent to Codex for it and no agent was refused for it; D2); for a Codex create that names a model or an
    * effort (decision 0009, way H; pane plan, Task P6), `codex-model-invalid` (400: the name is
    * not 1 to 128 characters of ASCII letters, digits and `. - _ : / @ +` with a letter or a digit
    * first; never echoed), `codex-models-unreadable` (503: no
@@ -1119,6 +1166,12 @@ export type ErrorBody = {
    */
   code?: string | null
   error: string
+  /**
+   * With `codex-feature-off` (D2): the feature that is off, as [`CodexFeatureOff::feature`] names
+   * it. Beside `engine-unavailable` too, when an account is out since its login cannot be verified
+   * (`pool accounts`); the code and `safe` are then that error's own. Absent on every other error.
+   */
+  feature?: string | null
   /**
    * With `codex-system-limit` only (A5a): whether the pool holds a ChatGPT account, switched
    * on, that is not the system login. Absent on every other error.
@@ -1136,6 +1189,10 @@ export type ErrorBody = {
    * Absent on every other error.
    */
   untilMs?: string | null
+  /**
+   * With `feature` (D2): why it is off, as [`CodexFeatureOff::why`]. Absent on every other error.
+   */
+  why?: string | null
 }
 
 /**

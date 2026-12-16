@@ -93,8 +93,8 @@ import type { EngineInterface, On, Register } from 'claude-code'
 import type { RosterBroker, RosterGate } from '../types/index.d.ts'
 import { keepNames } from './accountline'
 import { agents } from './agent'
-import { capabilityMatrix, coreSwapFailedNow, isCoreSwapOnNow, matrixLine, parityNow, safetyStanding, stateOf, type CapabilityState } from './capability'
-import { codexMatrix, codexRowStates, codexStatusWords } from './codex'
+import { capabilityMatrix, coreSwapFailedNow, isCoreSwapOnNow, matrixLine, parityNow, refreshCodex, safetyStanding, stateOf, type CapabilityState } from './capability'
+import { codexFeatureLines, codexMatrix, codexRowStates, codexStatusWords } from './codex'
 import type { AccountView, AccountsView, CodexModelsView, RosterSettings, SessionAgentsView, SettingsPatch } from './contract.gen'
 import { describeVerdict, evaluate, verdictColor } from './gate'
 import { currentLink, runEnsure } from './link'
@@ -246,6 +246,15 @@ function redraw($: EngineInterface): void {
 }
 
 /**
+ * Reads the Codex state again after a read that can start or check a Codex, and redraws Details (D2,
+ * review WB3). Never throws.
+ */
+async function redrawCodex($: EngineInterface): Promise<void> {
+  await refreshCodex($)
+  redraw($)
+}
+
+/**
  * Reads the broker (an open or a section choice): asks the accounts lane's read and the settings
  * lane's (A3), and sends the session's and the models' reads at once (A12). Resolves when the two
  * lanes' reads are drawn, each bounded; the limits read is drawn when it comes. The session's and
@@ -275,6 +284,7 @@ async function readAll($: EngineInterface, options: Options, isChoice = false): 
       if (!isRound()) return
       view.models = r
       redraw($)
+      return redrawCodex($)
     })
   await Promise.all([accountsLane.ask(), settingsLane.ask()])
 }
@@ -357,6 +367,7 @@ async function readAccountsJob($: EngineInterface, options: Options): Promise<vo
       view.accounts = fresh.reply
       keepNamesOf(fresh.reply, now)
       redraw($)
+      return redrawCodex($)
     })
 }
 
@@ -743,6 +754,7 @@ function overviewSection(st: PaneStyle, isPool: boolean, d: OverviewData) {
             // reason, in place of the version verdict's "core swap on".
             g === null ? st.line('Version gate: not read yet; every capability is off.', 'grey') : g.verdicts.map((v) => (v.capability === 'coreSwap' && v.isEnabled && coreSwapFailedNow() !== undefined ? st.line(coreSwapFailedNow()!, 'attention') : st.line(describeVerdict(g, v), verdictColor(v) === 'warning' ? 'attention' : 'ok'))),
             codexStatusWords() === undefined ? undefined : st.line(codexStatusWords()!, 'attention'),
+            codexFeatureLines().map((l) => st.line(l, 'attention')),
             standingFacts(g).map((t) => st.line(t)),
           ],
           st.heading('Details'),

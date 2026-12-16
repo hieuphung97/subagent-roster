@@ -5,7 +5,7 @@
 //
 // - A capability is a feature the person can lose. Its class decides what it does when it is not
 //   known to work (`capability.ts`): a safety capability acts when `measured` or `checked`, and
-//   also when `assumed` (a release at or above the floor; decision 0007 §1) unless it is the
+//   also when `assumed` (a release version; decision 0007 §1, D2) unless it is the
 //   approval relay or the auto-session card, and otherwise takes its fail-closed outcome, visibly;
 //   a cost capability runs unless `failed`, labelled "not yet tested on this version" while
 //   `assumed` or `unverified`; a render capability always runs.
@@ -291,11 +291,11 @@ const T7D_LIVE = "2.1.325: M2c Task 7d's automated card at the admission commit,
 // V2 Task 6 (the plan's amendment, item 753): no gate row, automated row or kit row shows any of the
 // 14 entries measured on each version on the pinned Claude Code 2.1.346. The kit's rows read the stub's
 // answers, not the engine's. Thirteen bases end with this sentence. V2's Task 3 cut their lists to
-// `[]` (the floor is the pin, so each version they listed is below it), and `docs/named-limits.md`
+// `[]` (the floor was the pin then, so each version they listed was below it; D2 has no floor), and `docs/named-limits.md`
 // names them as not measured on 2.1.346. The fourteenth, `session-version`, is decided by its
 // run-time check from fix round 1 (T6-1); its own basis says so, and its list is `[]` too.
 // `model-step-ask-card` keeps its list (2.1.322 and 2.1.323) by the hard rule on the auto-session
-// card, though both are below the floor: it is measured on no admitted version.
+// card, though both are below the pin: it is not measured on the pin.
 const V2_PIN = "; 2.1.346: no gate, automated or kit row shows it (`docs/research/measurements/2026-12-v2-pin.md`); the kit's rows read the stub, not the engine"
 
 /** Every Claude Code dependency of the mod (the inventory of 2026-11-11, with the skeptics' additions). */
@@ -803,7 +803,7 @@ export const CODEX_CAPABILITIES: readonly CodexCapability[] = [
     label: 'Codex protocol',
     class: 'cost',
     checks: ['subsetFingerprint'],
-    outcome: 'steer is off: a message to a running Codex agent is held for its next turn',
+    outcome: 'a Codex agent on it is refused, with the reason shown',
   },
 ]
 
@@ -835,8 +835,8 @@ export const CODEX_DEPENDENCIES: readonly CodexDependency[] = [
     versions: MEASURED_CODEX_VERSIONS,
     basis: CODEX_BASIS,
     check: 'subsetFingerprint',
-    outcome: 'a changed subset fails the Codex protocol (steer off) and the Codex approval relay (every relayed request denied)',
-    sites: ['broker codex.rs fingerprint', 'broker agents.rs codex_check', 'steer.ts serveSendMessage'],
+    outcome: 'a changed subset that still serves every field Roster uses is compatible; a gap in the core refuses every Codex agent on that Codex and denies its relayed requests; a gap only one feature meets turns off that feature alone (D2)',
+    sites: ['broker codex.rs compatible', 'broker agents.rs codex_check', 'codex.ts codexFeatureLines'],
   },
   {
     id: 'codex-approval-shapes',

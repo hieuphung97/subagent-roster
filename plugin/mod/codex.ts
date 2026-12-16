@@ -5,13 +5,19 @@
 // uses on a Codex version it was not measured on, and runs a zero-token sandbox canary at its Codex
 // start. It reports what it found in `GET /health`'s `codex`, in a `codex/state` event to every
 // live agent on each change, and on every `approval/requested` (`codexRelay`, the safety class when
-// the request came). This module keeps the newest report and shows it:
+// the request came). A session with no live agent hears no event, so what shows the report reads
+// `/health` again first (`capability.ts` `refreshCodex`; D2, review WB3): `/roster doctor`, and the
+// pane after each read that can start or check a Codex. This module keeps the newest report and shows
+// it:
 // - the status line: "Codex X not yet tested" beside the Claude Code gate's words, with each class
 //   that is not measured (`codexStatusWords`);
 // - a toast on each change, and a transcript line for the agent whose events brought it
 //   (`capability.ts` `noteCodexReport`, which owns the status line);
 // - the `/roster` text and pane: the same words beside the gate, and the two Codex rows of the
 //   matrix (`codexMatrix`).
+// - each feature that is off on a Codex the broker runs (`featuresOff`; D2, design 4.3): one line in
+//   the pane's Details and in `/roster doctor` (`codexFeatureLines`), with that Codex's own version.
+//   It is no class: it changes no state above, raises no toast and puts nothing on the status line.
 // Nothing is shown before an app-server answered: no Codex capability is reached until then. An
 // app-server whose user agent names no version the broker can read is shown as "Codex version
 // unreadable", the relay off (M2c Task 3 remediation, R4). A request's `codexRelay` stamp alone
@@ -22,8 +28,8 @@
 //   whose subset matched and whose canary passed. Otherwise every relayed approval request is
 //   denied with the reason shown (`relay.ts` `takeApproval`), and the broker answers an `allow`
 //   that reaches it anyway with Codex `decline`;
-// - the Codex protocol (cost) runs unless `failed` (the subset differs): then a message to a
-//   running Codex agent is held for its next turn instead of steering it (`steer.ts`).
+// - the Codex protocol (cost) is shown, and decides no act here: it is the system Codex's, and an
+//   agent may run on a pool account's. The broker judges each request by the agent's own Codex (D2).
 
 import { CODEX_CAPABILITIES, type CodexCapabilityId } from './registry'
 import { noBackticks, stripUnsafe } from './safe'
@@ -36,7 +42,10 @@ export function safeClip(s: string, n: number): string {
 
 export type CodexClassView = { state: 'measured' | 'checked' | 'unverified' | 'failed'; why: string }
 
-/** The newest report: the Codex version, and the two classes. */
+/** A feature that is off on one Codex the broker runs, and why (D2); `version` is that Codex's, absent while unknown. */
+export type CodexFeatureOffView = { feature: string; why: string; version?: string }
+
+/** The newest report: the Codex version, the two classes, and each feature that is off. */
 export type CodexView = {
   version?: string
   userAgent?: string
@@ -47,9 +56,19 @@ export type CodexView = {
   canary: string
   relay: CodexClassView
   cost: CodexClassView
+  featuresOff: CodexFeatureOffView[]
 }
 
 let current: CodexView | undefined
+// Orders the reports (D2, review WB3): an event by its arrival, a `/health` reply by its request, so
+// one asked for before a newer report came replaces nothing.
+let lastTicket = 0
+let lastApplied = 0
+
+/** The place of a report asked for now, for `applyReport`. */
+export function codexTicket(): number {
+  return ++lastTicket
+}
 
 /** How long a Codex change's toast stays, in milliseconds (the capability toast's). */
 export const CODEX_TOAST_MS = 10_000
@@ -73,6 +92,17 @@ function classOf(x: unknown): CodexClassView | undefined {
   return { state: c.state as CodexClassView['state'], why: typeof c.why === 'string' ? safeClip(c.why, 400) : '' }
 }
 
+/** A report's `featuresOff`, made safe to show; an item with no feature or no reason is left out. */
+function featuresOffOf(x: unknown): CodexFeatureOffView[] {
+  if (!Array.isArray(x)) return []
+  const out: CodexFeatureOffView[] = []
+  for (const o of x as ({ feature?: unknown; why?: unknown; version?: unknown } | null)[]) {
+    if (typeof o?.feature !== 'string' || typeof o.why !== 'string') continue
+    out.push({ feature: safeClip(o.feature, 40), why: safeClip(o.why, 400), ...(typeof o.version === 'string' ? { version: safeClip(o.version, 200) } : {}) })
+  }
+  return out
+}
+
 /** A broker report (`/health`'s `codex`, or a `codex/state` event) read; undefined when it is not one. */
 export function readView(x: unknown): CodexView | undefined {
   if (typeof x !== 'object' || x === null) return undefined
@@ -92,6 +122,7 @@ export function readView(x: unknown): CodexView | undefined {
     canary: str('canary') ?? 'pending',
     relay,
     cost,
+    featuresOff: featuresOffOf(v.featuresOff),
   }
 }
 
@@ -118,11 +149,6 @@ export function codexStateOf(id: CodexCapabilityId): CodexClassView | undefined 
 export function codexRelayActs(): boolean {
   const s = codexStateOf('codexRelay')
   return s === undefined || s.state === 'measured' || s.state === 'checked'
-}
-
-/** Whether the Codex protocol (cost) runs: unless `failed`. */
-export function codexCostActs(): boolean {
-  return codexStateOf('codexProtocol')?.state !== 'failed'
 }
 
 function codexName(v: CodexView): string {
@@ -152,6 +178,9 @@ export function codexStatusWords(): string | undefined {
   return `${codexName(v)} not yet tested: ${parts.join('; ')}`
 }
 
+/** What the relay's row adds while it is on: the class is the system Codex's alone (D2, review WB12; D26). */
+export const RELAY_SYSTEM_ONLY = "this is the system Codex; a pool account's Codex that is not yet tested relays no approval"
+
 /** One line of the matrix for a Codex capability, as `matrixLine` writes the Claude Code ones. */
 export function codexMatrix(): string[] {
   const v = current
@@ -159,8 +188,16 @@ export function codexMatrix(): string[] {
   return CODEX_CAPABILITIES.map((c) => {
     const s = c.id === 'codexRelay' ? v.relay : v.cost
     const acts = c.class === 'safety' ? (s.state === 'measured' || s.state === 'checked' ? 'on' : 'fails closed') : s.state === 'failed' ? 'off' : 'on'
-    return `${c.label} (${c.class}): ${s.state}, ${acts}: ${s.why}`
+    return `${c.label} (${c.class}): ${s.state}, ${acts}: ${s.why}${c.id === 'codexRelay' && acts === 'on' ? ` (${RELAY_SYSTEM_ONLY})` : ''}`
   })
+}
+
+/**
+ * One line per feature that is off, in the broker's order (D2, design 4.3). A line names its own
+ * Codex's version, never the system Codex's: a pool account's app-server may run another one.
+ */
+export function codexFeatureLines(): string[] {
+  return (current?.featuresOff ?? []).map((o) => `Codex ${o.version ?? '(version unknown)'}: ${o.feature} is off: ${o.why}.`)
 }
 
 /** The state colour of a Codex matrix row, as the pane draws the Claude Code ones. */
@@ -191,11 +228,13 @@ export type CodexChange = { view: CodexView; isTold: boolean }
  * measured, is not told. An app-server whose user agent names no readable version is a change
  * like any other (R4: the relay is off, and the person is told). A report with nothing to show
  * after one that showed something redraws the status line, untold, so no stale words stay.
- * Undefined when nothing changed, or nothing is shown before or after.
+ * Undefined when nothing changed, or nothing is shown before or after, or a report asked for later
+ * than this one (`ticket`) is applied already.
  */
-export function applyReport(raw: unknown): CodexChange | undefined {
+export function applyReport(raw: unknown, ticket: number = codexTicket()): CodexChange | undefined {
   const v = readView(raw)
-  if (v === undefined) return undefined
+  if (v === undefined || ticket < lastApplied) return undefined
+  lastApplied = ticket
   const before = current
   current = v
   if (key(before) === key(v)) return undefined
