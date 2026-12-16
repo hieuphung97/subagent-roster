@@ -90,7 +90,7 @@ export const CONTRACT_CODES: ReadonlySet<string> = new Set([
   'not-claude', 'worker-refused', 'claude-unavailable', 'claude-mode-refused', 'claude-no-auto', 'auto-rules-too-long', 'agent-booting', 'not-limited', 'folder-busy',
   'self-turn-active', 'agent-detached', 'broker-stopping', 'accounts-refused', 'settings-changed', 'settings-busy',
   'identity-changed', 'signin-busy', 'signin-unknown', 'pool-busy', 'accounts-out',
-  'codex-system-limit', 'codex-too-old',
+  'codex-system-limit', 'codex-too-old', 'codex-incompatible',
 ])
 
 /**

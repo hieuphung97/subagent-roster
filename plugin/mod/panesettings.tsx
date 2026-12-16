@@ -100,8 +100,11 @@ export const RETURN_OPTIONS = [
   { value: 'off', label: 'Off' },
 ] as const
 
-/** What an unusable settings file draws. */
-export const UNREADABLE_LINE = "Roster's settings file cannot be used, so the plugin's options are used."
+/**
+ * What an unusable settings file draws. Its routing choice is unknown, so built-in agents are
+ * refused until the file reads again (D1 fix round 1, D2-11; `roster.ts` `nativeVerdict`).
+ */
+export const UNREADABLE_LINE = "Roster's settings file cannot be used, so built-in agents are refused until it can be read again. Roster agents use the plugin's options."
 
 /** The note beside a setting Claude Code fixes at a session's start. */
 export const FROM_NEXT_SESSION = 'From the next session'

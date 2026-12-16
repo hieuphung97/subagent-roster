@@ -248,6 +248,15 @@ export const register: Register = (on, given) => {
         await checkOrphaned($)
         // The Codex the broker runs, as its `/health` reports it (M2c Task 3; decision 0003 §3).
         await noteCodexReport($, lastHealthCodex())
+      } else {
+        // D1 fix round 1 (D2-1, the lane's ruling): below the hard floor no Roster agent runs and no
+        // agent type is registered, but a saved native choice still runs built-in agents natively.
+        // The spawn hook reads that choice from the broker's store (`GET /settings`), so the broker
+        // is linked for that read alone. Saved Pool, or a choice not read, is refused with the floor's
+        // line. Fix round 2 (D2-14): the same for every gate that enables nothing: an unreadable
+        // version and one out of range too. A session whose pair an update broke starts nothing
+        // (`runEnsure`).
+        await runEnsure($, options.brokerPath)
       }
       try {
         await startRoster($, options)

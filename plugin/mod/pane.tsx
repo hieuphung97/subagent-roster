@@ -93,10 +93,10 @@ import type { EngineInterface, On, Register } from 'claude-code'
 import type { RosterBroker, RosterGate } from '../types/index.d.ts'
 import { keepNames } from './accountline'
 import { agents } from './agent'
-import { capabilityMatrix, matrixLine, parityNow, safetyStanding, stateOf, type CapabilityState } from './capability'
+import { capabilityMatrix, coreSwapFailedNow, isCoreSwapOnNow, matrixLine, parityNow, safetyStanding, stateOf, type CapabilityState } from './capability'
 import { codexMatrix, codexRowStates, codexStatusWords } from './codex'
 import type { AccountView, AccountsView, CodexModelsView, RosterSettings, SessionAgentsView, SettingsPatch } from './contract.gen'
-import { describeVerdict, evaluate, isEnabled, verdictColor } from './gate'
+import { describeVerdict, evaluate, verdictColor } from './gate'
 import { currentLink, runEnsure } from './link'
 import { tryVersionField } from './register'
 import { readMarker } from './pair'
@@ -676,7 +676,7 @@ export function capabilitiesOff(g: RosterGate | null): number {
     const m = /^[^:]*: (\w+), (on|drawn):/.exec(line)
     return m !== null && m[1] !== 'failed'
   }
-  const claude = g === null ? capabilityMatrix(undefined, false).map(() => '') : capabilityMatrix(g.version, isEnabled(g, 'coreSwap')).map(matrixLine)
+  const claude = g === null ? capabilityMatrix(undefined, false).map(() => '') : capabilityMatrix(g.version, isCoreSwapOnNow(g)).map(matrixLine)
   return [...claude, ...codexMatrix()].filter((l) => !isOn(l)).length
 }
 
@@ -715,7 +715,7 @@ type OverviewData = {
  * Codex command.
  */
 function standingFacts(g: RosterGate | null): string[] {
-  if (g === null || !isEnabled(g, 'coreSwap')) return []
+  if (g === null || !isCoreSwapOnNow(g)) return []
   const parity = parityNow()
   return [...safetyStanding(g.version), ...(parity === undefined ? [] : [parity])]
 }
@@ -739,7 +739,9 @@ function overviewSection(st: PaneStyle, isPool: boolean, d: OverviewData) {
         st.group(
           'details-facts',
           [
-            g === null ? st.line('Version gate: not read yet; every capability is off.', 'grey') : g.verdicts.map((v) => st.line(describeVerdict(g, v), verdictColor(v) === 'warning' ? 'attention' : 'ok')),
+            // The whole-branch fix (WB-7): core swap off after a failed check is said, with the
+            // reason, in place of the version verdict's "core swap on".
+            g === null ? st.line('Version gate: not read yet; every capability is off.', 'grey') : g.verdicts.map((v) => (v.capability === 'coreSwap' && v.isEnabled && coreSwapFailedNow() !== undefined ? st.line(coreSwapFailedNow()!, 'attention') : st.line(describeVerdict(g, v), verdictColor(v) === 'warning' ? 'attention' : 'ok'))),
             codexStatusWords() === undefined ? undefined : st.line(codexStatusWords()!, 'attention'),
             standingFacts(g).map((t) => st.line(t)),
           ],
@@ -750,7 +752,7 @@ function overviewSection(st: PaneStyle, isPool: boolean, d: OverviewData) {
           : st.group(
               'details-capabilities',
               [
-                capabilityMatrix(g.version, isEnabled(g, 'coreSwap')).map((r) => st.line(matrixLine(r), stateTone(stateOf(r.id, g.version)))),
+                capabilityMatrix(g.version, isCoreSwapOnNow(g)).map((r) => st.line(matrixLine(r), stateTone(stateOf(r.id, g.version)))),
                 codexMatrix().map((l, i) => st.line(l, stateTone(codexRowStates()[i] ?? 'unverified'))),
               ],
               st.heading('Capabilities'),

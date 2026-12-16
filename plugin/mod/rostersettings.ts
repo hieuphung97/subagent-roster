@@ -12,7 +12,13 @@
 //   lane and never waits on a pane request (the lane design, rule 5). Its own successful answer is
 //   what that spawn routes by (S1); it is also offered to `noteSettings`. With no answer in the
 //   bound, or a failed one, the kept settings apply; with none, the options (S3). A late answer is
-//   dropped. It never waits longer, and never throws.
+//   dropped. It never waits longer, and never throws. Its answer says whether the routing choice was
+//   read (`isModeRead`; D1, design 5.3, issue #134): only the spawn's own answer, when the store
+//   holds no value, holds a readable file with no mode (the option's mode applies: D1 fix round 1,
+//   D2-7), or holds a readable mode, reads it. A read that failed, timed out, found the store's file
+//   unreadable or found a mode it does not know does not, whatever is kept: the spawn hook then
+//   refuses a call it would hand to native (`roster.ts` `nativeVerdict`). Only a call positively
+//   known to be native runs natively ("Không chắc thì chặn").
 // - `currentSettings(options)`: the effective settings kept (`last`), with no request.
 // - Which answer is kept (owner item 345, S2, S4): every settings request, the pane's reads and
 //   writes and a spawn's read, takes a ticket when it is sent (`settingsSent`), numbered in send
@@ -182,8 +188,22 @@ export function currentSettings(options: Options): EffectiveSettings {
   return effective(last, options)
 }
 
+/** A spawn's settings, and whether its own read read the routing choice (D1, design 5.3; see the header). */
+export type SpawnSettings = EffectiveSettings & { readonly isModeRead: boolean }
+
+/**
+ * Whether a store's answer names the routing choice: it holds no value, or a readable file with no
+ * mode (the option's mode applies either way), or a readable mode. Saving only a model, or resetting
+ * the mode, keeps the choice read (D1 fix round 1, D2-7). An unreadable file, or a mode it does not
+ * know, does not.
+ */
+export function isModeReadIn(s: RosterSettings): boolean {
+  if (!s.stored) return true
+  return s.readable && (s.mode === undefined || s.mode === null || s.mode === 'pool' || s.mode === 'native')
+}
+
 /** A spawn's read of the settings, once, bounded (see the header): its own answer, else the kept settings. Never throws. */
-export async function refreshSettings($: EngineInterface, options: Options): Promise<EffectiveSettings> {
+export async function refreshSettings($: EngineInterface, options: Options): Promise<SpawnSettings> {
   try {
     const t = settingsSent('spawn')
     const r = await Promise.race([
@@ -196,12 +216,13 @@ export async function refreshSettings($: EngineInterface, options: Options): Pro
     if (r !== undefined && r.ok) {
       noteSettings(r.body, t)
       // The spawn routes by its own answer (S1), kept or not.
-      return effective(r.body, options)
+      return { ...effective(r.body, options), isModeRead: isModeReadIn(r.body) }
     }
   } catch {
     // The kept settings apply.
   }
-  return currentSettings(options)
+  // The routing choice was not read: the kept settings apply to everything else (D1, #134).
+  return { ...currentSettings(options), isModeRead: false }
 }
 
 /** Notes a kind `agent.offer` raised. */

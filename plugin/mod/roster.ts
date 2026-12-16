@@ -97,7 +97,7 @@ import { endSession, hasSessionEnded, isInteractiveSession, moveHeartbeatOffCut,
 import { allowlistKey, askLine, escapeMode, isAllowlistChanged, noteSandboxHold, policyRefusal, preToolUseHookMayMatch, probeDecision, readLayers, settingsCanary, settingsRecord, turnSettings, webFetchPresence, type DenyWriteRoots, type Layers, type ProbeRecord, type TurnSettings } from './settings'
 import { localOffset, noteAccountsOf, noteBlocksOf, noteFoldedOf, noteRow, noteWaitOf, resetWords, takePendingRows, waitLine } from './accountline'
 import { noteTools, redrawTools, toolsEnd, viewNow, viewTurn } from './toolrows'
-import { canAct, markChecked, markFailed, noteCodexOf, noteParity, tellDegraded } from './capability'
+import { announceCoreSwapFailed, canAct, markChecked, markFailed, noteCodexOf, noteCoreSwapCheck, noteParity, tellDegraded, type CoreSwapCheck } from './capability'
 import { abandonedRecreateText, awaitEnd, parkAgent, recordNoRecord, recordStateEnd, serveTaskStop, STOP_POLLS, stopAgent, stopCaught, type StopOutcome } from './stop'
 import { mismatch } from './ensure'
 import { bufferLine, configureLog, openInstance, readInstanceHeader, writeLine } from './eventlog'
@@ -113,10 +113,10 @@ import {
   type HandbackSource,
   type HandbackState,
 } from './handback'
-import { awaitStartInFlight, currentEngineVersion, currentLink, isCoreSwapOn, isGateKnown, isUnreached, mustWaitAtEntry, openFirstWindow, reEnsure, retryUnreached, retryUnreachedTold, START_WAIT_MS, type Retried } from './link'
+import { awaitStartInFlight, coreSwapFailed, currentEngineVersion, currentLink, failCoreSwap, isCoreSwapOn, isGateKnown, isUnreached, mustWaitAtEntry, openFirstWindow, reEnsure, retryUnreached, retryUnreachedTold, START_WAIT_MS, type Retried } from './link'
 
 export { isUnreached, retryUnreached } from './link'
-import { belowFloorLine } from './gate'
+import { belowFloorLine, isPin } from './gate'
 import { checkOrphaned, checkPairFiles, sessionBlock } from './pair'
 import { claimClaude, hasRefusedPooled, isPooled, knownClaude, markPooled, NO_BROKER_RESUME, parkPooledOnce, RERUN_DENY, RERUN_REFUSED } from './pooled'
 import { chooseModel, configuredModel, floorEntries, needsRefresh, type ModelListRead } from './models'
@@ -647,12 +647,49 @@ const holdsRow = (a: RosterAgent | undefined): a is RosterAgent => a !== undefin
 // none (`workerEffort`); `effort` keeps its string-only form for the same-prompt keys.
 // A5a (design S11): no Codex model or effort is kept here. A Codex call's model and effort are read
 // only from its spawn's own prompt (`readFirstLines`), so nothing kept from one call reaches another.
-type AgentCallFields = { effort?: string; callEffort?: string | number; isolation?: string }
+// The whole-branch fix: `isIsolated`, the call asked for its own worktree: `isolation` is
+// "worktree", or present in a form the mod does not read (WB-6: a requirement is never dropped);
+// `isShared`, a second Agent call came with the same `tool_use_id` before a spawn took the first,
+// so neither call's fields are this spawn's (WB-4).
+type AgentCallFields = { effort?: string; callEffort?: string | number; isIsolated?: true; isShared?: true }
 const agentCalls = new Map<string, AgentCallFields>()
 // Pane D3, fix A: each live spawn hook's one read of the pool mode, by `tool_use_id`, for its
 // `.catch`. No capacity bound drops an entry (fix round 2): the hook's own outcome removes it. A
 // hook that returns removes its own entry; the `.catch` of one that threw reads it, then removes it.
-const spawnPools = new Map<string, { pool: boolean }>()
+// D1 (design 5.3, #134): the snapshot also says whether the spawn's own read read the routing choice.
+// The safety fix (S-2): the entry belongs to one live hook. `live` counts the hooks that hold it;
+// `isShared`, a second live hook came with the same `tool_use_id`, so the entry is no one hook's
+// snapshot. A `.catch` that finds no entry, or a shared one, refuses: it never hands a call on by
+// another spawn's read.
+type SpawnSnapshot = { readonly pool: boolean; readonly isModeRead: boolean }
+const spawnPools = new Map<unknown, { snapshot?: SpawnSnapshot; live: number; isShared: boolean }>()
+
+/**
+ * A spawn hook's entry (S-2), taken at its first line, before any await: a second live hook of the
+ * same id makes the entry shared, whether or not either has read its snapshot yet.
+ */
+function enterSpawnPool(id: unknown): void {
+  const held = spawnPools.get(id)
+  spawnPools.set(id, held === undefined ? { live: 1, isShared: false } : { live: held.live + 1, isShared: true })
+}
+
+/** The hook's own read of the routing choice (S-2): kept only while its entry is its alone. */
+function setSpawnSnapshot(id: unknown, snapshot: SpawnSnapshot): void {
+  const held = spawnPools.get(id)
+  if (held !== undefined && !held.isShared) held.snapshot = snapshot
+}
+
+/**
+ * A hook's outcome lets go of its entry (S-2): the entry goes with its last live hook. Returns the
+ * hook's own snapshot; undefined when the entry is shared, missing, or holds no read.
+ */
+function dropSpawnSnapshot(id: unknown): SpawnSnapshot | undefined {
+  const held = spawnPools.get(id)
+  if (held === undefined) return undefined
+  if (held.live <= 1) spawnPools.delete(id)
+  else spawnPools.set(id, { ...held, live: held.live - 1 })
+  return held.isShared ? undefined : held.snapshot
+}
 
 /**
  * V2-T2-1, V2-T2-8, V2-T2-18: the refusal of a call whose wait for the mod's start reached its
@@ -682,8 +719,51 @@ function timedOutDeny(e: { subagentType: string; resume?: unknown }): string {
 // A later terminal end scans `turnTexts` only, never the marks.
 const turnTexts = new Map<string, { text?: string; endsAtStart: number }>()
 const endedTurns = new Set<string>()
-// Subagents known not to be Roster agents.
+// Subagents known not to be Roster agents: listed with another type, or handed to native by the
+// spawn hook on a routing choice it read (D1: the reply's agent id).
 const notRoster = new Set<string>()
+// The whole-branch fix (WB-1, D2-20): agents a native resume's reply named in place of the agent the
+// resume was authorized for. Such evidence conflicts, so `nativeVerdict` refuses each of their steps.
+// Not bounded: a mark is written only on that broken reply, and a dropped mark would hand a step on.
+const replyConflicts = new Set<string>()
+// D1 (design 5.3): the steps refused before any binding, by agent id and turn id, with the refusal's
+// text. A later step of the same turn (a re-entry) gets the same refusal: it is never handed on.
+const refusedSteps = new Map<string, string>()
+// D1 fix round 1: the agent types this process knows to be native: a kind `agent.offer` raised, or
+// the type of a spawn the spawn hook handed to native on a routing choice it read as native. No
+// `subagent-roster:` type is ever one (`isKnownNative`).
+const nativeTypes = new Set<string>()
+// D1 fix round 1 (D2-9): the turns, by id, whose step the step hook saw; removed at the turn's
+// end. Fix round 2: marked for every turn whose owner is recorded (`turnOwners`). Fix round 3
+// (D2-17): not bounded; it holds only turns that have not completed, as `turnOwners` does. The
+// whole-branch fix (WB-5): marked by the turn's step 0 only.
+const steppedTurns = new Set<string>()
+/** The main loop's mark in `turnOwners`: no agent id can equal it. */
+const MAIN_TURN = Symbol('the main loop')
+// D1 fix round 2 (the root cause, S2): each turn's owner, by turn id: the agent its `turn.start`
+// named, or the main loop. Written at `turn.start` for every turn, before any await, and removed at
+// its `turn.complete`. No step uses it up. Fix round 3 (D2-17): not bounded. An owner is removed only
+// when its turn completes, so a live turn's owner is never dropped, however many turns start; only
+// a turn that never completes stays.
+const turnOwners = new Map<string, string | typeof MAIN_TURN>()
+// Safety fix round 3 (S-6): the turns whose start named the main loop and whose owner a step's id
+// set later (`noteStepOwner`). Their owner was not recorded at the start, so their aborted end frees
+// no exposure (exit c). Removed with the owner at the turn's end.
+const stepOwnedTurns = new Set<string>()
+// The safety fix (S-3): off the pin, the one first exposure that may be outstanding (named limit 4,
+// item 803: one agent's first step on the main account). A routed spawn or resume claims it right
+// before its hand-off to the engine. Safety fix round 2 (the root cause): it closes on evidence
+// only. Its agent's step 0 seen, or a turn recorded as that agent's that ended aborted with no step
+// 0 (`exposureSeenAt`), closes it; the alarm ends every later claim (`claimExposure` answers `off`).
+// A reply that names no agent, a throw after the hand-off, a turn end and a timer never close it.
+// Another off-pin spawn waits for it, at most `EXPOSURE_WAIT_MS`, or is refused.
+type Exposure = { readonly since: number; agentId?: string; spawn?: PendingSpawn }
+let exposure: Exposure | undefined
+let exposureSeq = 0
+// Each agent's latest step 0 seen, or aborted turn with no step 0, as a number of `exposureSeq`. One entry per agent.
+const exposureSeenAt = new Map<string, number>()
+let wakeExposure: () => void = () => undefined
+let exposureChanged = new Promise<void>((resolve) => (wakeExposure = resolve))
 // Hand-backs of a reloaded agent's failure (Task 5h.A), by agentId and turnId: its record is transient.
 const reloadedTries = new Map<string, number>()
 // Subagents at a later step whose type is being read (Task 5f.3): the step's `.catch` fails them
@@ -815,7 +895,7 @@ export function spawnRecordOf(
     ...(e.subagentType === CLAUDE_TYPE && joined?.callEffort !== undefined ? { callEffort: joined.callEffort } : {}),
     ...(at.kind === undefined ? {} : { kind: at.kind }),
     // Mode 2 (step 4, part C): the spawn's `cwd` is empty for an isolated call; its create reads the list.
-    ...(at.spawnPool && e.subagentType === CLAUDE_TYPE && joined?.isolation === 'worktree' ? { isolated: true as const } : {}),
+    ...(at.spawnPool && e.subagentType === CLAUDE_TYPE && joined?.isIsolated === true ? { isolated: true as const } : {}),
     spawnedInPool: at.spawnPool,
   }
 }
@@ -4382,6 +4462,454 @@ function turnRun(t: { turnId?: string }): { isTurnRun?: true } {
 }
 
 // ---------------------------------------------------------------------------------------------
+// D1 (design 5.3): core swap's in-use checks, and no path to native on an unknown case.
+
+/** What a refusal adds when a shape check turned core swap off for the process. */
+export const CORE_SWAP_OFF_TAIL = 'Subagent Roster turned core swap off in this Claude Code process; the agents it already runs go on.'
+
+/**
+ * `core-swap-step`'s check (`stepShape`): why a step is not in the shape the mod reads, or
+ * undefined. Read only for a step that carries an agent id: a non-empty string `agentId`, a string
+ * `turnId` and a whole `index` from 0.
+ */
+export function stepShapeProblem(e: { readonly agentId?: unknown; readonly turnId?: unknown; readonly index?: unknown }): string | undefined {
+  if (typeof e.agentId !== 'string' || e.agentId === '') return 'its agent id is not a non-empty string'
+  if (typeof e.turnId !== 'string') return 'its turn id is not a string'
+  if (typeof e.index !== 'number' || !Number.isSafeInteger(e.index) || e.index < 0) return 'its index is not a whole number from 0'
+  return undefined
+}
+
+/**
+ * `agent-tool-fields`' check (`agentToolFields`) on an `agent.spawn`: the field the mod needs and
+ * finds missing or mistyped, in words, or undefined. `routing`: only the fields every call is
+ * routed by (the type, and a resume's agent id); otherwise also those a Roster call is bound by
+ * (the tool call id, a string, empty for an auto-resume; a new spawn's prompt; the description and
+ * the name when present). Every other
+ * field passes untouched.
+ */
+export function spawnFieldProblem(e: unknown, part: 'routing' | 'binding'): string | undefined {
+  const x = (typeof e === 'object' && e !== null ? e : {}) as Record<string, unknown>
+  const isText = (v: unknown): boolean => typeof v === 'string' && v !== ''
+  if (part === 'routing') {
+    if (!isText(x.subagentType)) return 'its agent type'
+    if (x.resume !== undefined && (typeof x.resume !== 'object' || x.resume === null || !isText((x.resume as { agentId?: unknown }).agentId))) return 'the id of the agent it resumes'
+    return undefined
+  }
+  // An auto-resume's is empty (`""`): a string is what the mod binds by.
+  if (typeof x.tool_use_id !== 'string') return 'its tool call id'
+  if (x.resume === undefined && typeof x.prompt !== 'string') return 'its prompt'
+  if (x.description !== undefined && typeof x.description !== 'string') return 'its description'
+  if (x.name !== undefined && typeof x.name !== 'string') return 'its name'
+  return undefined
+}
+
+/** The refusal of an Agent call a field check failed (D1, design 5.3). */
+export function fieldRefusal(what: string): string {
+  return `Subagent Roster: Claude Code sent this Agent call with ${what} missing or of a type Subagent Roster does not read, so no agent was started. ${CORE_SWAP_OFF_TAIL}`
+}
+
+/**
+ * The refusal of a call the spawn hook would hand to native while the routing choice was not read
+ * (D1, design 5.3; issue #134): below the floor, the floor's line; before the start set the gate,
+ * the startup words; otherwise the unread choice, with the kind.
+ */
+export function routingUnreadRefusal(kind: string): string {
+  const below = belowFloorLine(currentEngineVersion())
+  if (below !== undefined) return below
+  const what = `the ${kindName(kind)} agent`
+  if (!isGateKnown()) return `Subagent Roster has not finished starting in this process, so ${what} cannot start.`
+  return ROUTING_UNREAD(kind)
+}
+
+/** The words of a call refused because the routing choice was not read, once the gate is known and on (D1, #134). */
+export function ROUTING_UNREAD(kind: string): string {
+  return `Subagent Roster could not read your routing choice (native or your Claude account pool), so the ${kindName(kind)} agent was not started. While the choice is not known, no agent runs on this session's own account in its place. Try again; if it persists, restart Claude Code.`
+}
+
+/** The refusal of a resume whose owner cannot be resolved: the agent list could not be read (D1, design 5.3). */
+export const FOREIGN_UNRESOLVED =
+  "Subagent Roster: Claude Code's agent list could not be read, so this process cannot tell whether the agent being resumed is a Roster agent, and the resume was refused. Try again."
+
+/** The words of a step 0 the mod refused before any binding (D1, design 5.3). */
+export const STEP0_UNLISTED = `${CLAUDE_WORDS.failed} Claude Code's agent list has no entry for this agent, so Subagent Roster cannot tell whether it is a Roster agent, and its first step was not handed on.`
+export const STEP0_LIST_UNREAD = `${CLAUDE_WORDS.failed} Claude Code's agent list could not be read, so Subagent Roster cannot tell whether this is a Roster agent, and its first step was not handed on.`
+export const STEP0_TYPE_UNREAD = `${CLAUDE_WORDS.failed} Claude Code's agent list names this agent's type in a form Subagent Roster does not read, so its first step was not handed on. ${CORE_SWAP_OFF_TAIL}`
+export const STEP0_NO_AGENT_ID = `${CLAUDE_WORDS.failed} Claude Code started this subagent's turn with an agent id and gave its first step none, so Subagent Roster cannot tell whose step it is, and it was not handed on. ${CORE_SWAP_OFF_TAIL}`
+/** The words of a step in a shape the mod does not read (`stepShape`). */
+export function stepShapeRefusal(problem: string): string {
+  return `${CLAUDE_WORDS.failed} Claude Code sent this agent's step in a shape Subagent Roster does not read (${problem}), so it was not handed on. ${CORE_SWAP_OFF_TAIL}`
+}
+
+/** A refused step's key: its agent id (none: '') and turn id. */
+function refusedKey(e: { readonly agentId?: unknown; readonly turnId?: unknown }): string {
+  return `${String(e.agentId ?? '')}\u0000${String(e.turnId)}`
+}
+
+/**
+ * A failed shape check: core swap off for the process, the check's result kept for `/roster
+ * doctor`. The first failure tells the person once, with the reason (decision 0003 §3; D1 fix
+ * round 1, D2-10). Never throws.
+ */
+async function failShape($: EngineInterface, check: CoreSwapCheck, why: string): Promise<void> {
+  noteCoreSwapCheck(check, 'failed', why)
+  const isFirst = failCoreSwap(`${check}: ${why}`)
+  // The safety fix (S-3): a spawn waiting on an exposure reads core swap off now.
+  exposureMoved()
+  if (isFirst) await announceCoreSwapFailed($, check, why)
+}
+
+/**
+ * Ends a step the mod refused before any binding (D1, design 5.3): the text and an end_turn stop,
+ * never `next(e)`. `fail`, when given, is the shape check that failed. A later step of the same turn
+ * is refused with the same text (`refusedSteps`).
+ */
+async function* refuseStep($: EngineInterface, e: TurnStepInput, text: string, why: string, fail?: CoreSwapCheck): Step {
+  // D1 fix round 2: the mark is written before the first await, so a re-entry or the `.catch` of an
+  // overrun finds it (`rosterCatch`).
+  remember(refusedSteps, refusedKey(e), text)
+  if (fail !== undefined) await failShape($, fail, why)
+  await writeLine($, eventLog, { t: 'stepRefused', agentId: typeof e.agentId === 'string' ? e.agentId : null, step: typeof e.index === 'number' ? e.index : null, why }).catch(() => undefined)
+  yield { kind: 'text', index: 0, text }
+  yield { kind: 'stop', stopReason: 'end_turn', usage: null }
+  return { turnId: e.turnId, index: e.index, answer: text, toolUses: [], stopReason: 'end_turn', usage: null }
+}
+
+/** What `$.agent.list()` said of one agent: not read (it threw), not listed, or listed with a type. */
+export type ListRead = { readonly isRead: false } | { readonly isRead: true; readonly isListed: false } | { readonly isRead: true; readonly isListed: true; readonly type: unknown }
+
+/** Why `nativeVerdict` refused (D1 fix round 1). */
+export type NotNative = 'roster' | 'routingUnread' | 'routingPool' | 'listUnread' | 'unlisted' | 'typeUnread' | 'typeUnknown' | 'ownerUnknown' | 'replyConflict'
+
+/** `nativeVerdict`'s answer. */
+export type NativeVerdict = { readonly isNative: true } | { readonly isNative: false; readonly why: NotNative }
+
+/**
+ * What a hand-on to native rests on (D1 fix round 1):
+ * - `isMainLoop`: a step with no agent id on a turn no subagent started;
+ * - `agentId`: the agent a resume or a step is for; none for a new spawn;
+ * - `routing`: a spawn's own read of the routing choice, now; none for a step;
+ * - `listed`: what `$.agent.list()` said of `agentId`, when it was read.
+ */
+export type NativeEvidence = { readonly isMainLoop?: boolean; readonly agentId?: string; readonly routing?: 'native' | 'pool' | 'unread'; readonly listed?: ListRead }
+
+/** Whether `t` is an agent type this process knows to be native (`nativeTypes`); never a `subagent-roster:` type. */
+export function isKnownNative(t: unknown): boolean {
+  return typeof t === 'string' && t !== '' && !t.startsWith('subagent-roster:') && nativeTypes.has(t)
+}
+
+/** Notes a type as native (`nativeTypes`): an offered kind, or a spawn handed to native. Bounded. */
+function noteNativeType(t: unknown): void {
+  if (typeof t !== 'string' || t === '' || t.length > 128 || t.startsWith('subagent-roster:')) return
+  nativeTypes.add(t)
+  if (nativeTypes.size > MAX_REMEMBERED) nativeTypes.delete(nativeTypes.values().next().value as string)
+}
+
+/**
+ * Notes a native spawn's confirmed reply (D1 fix round 2, S1): the agent it names is native, and a
+ * new spawn's reply also teaches its `type` (fix round 3, D2-18: a resume teaches no type). The spawn
+ * hook and its `.catch` both call it. Returns the reply as it came: the engine takes no deny once
+ * the spawn beneath has answered. The whole-branch fix (WB-1, D2-20): a resume was authorized for
+ * `resumed` alone, so a reply that names another agent marks nothing native; that agent is recorded
+ * as a conflict (`replyConflicts`), and each of its steps is refused with the reason.
+ */
+export function nativeReplyOf<R extends { readonly agentId?: unknown }>(r: R, resumed: string | undefined, type: unknown): R {
+  if (resumed !== undefined && typeof r.agentId === 'string' && r.agentId !== resumed) {
+    if (!agents.has(r.agentId)) replyConflicts.add(r.agentId)
+    return r
+  }
+  if (typeof r.agentId !== 'string' || agents.has(r.agentId)) return r
+  notRoster.add(r.agentId)
+  if (resumed === undefined) noteNativeType(type)
+  return r
+}
+
+/**
+ * The one rule (D1, design 5.3; fix round 1): only a call or a step positively known to be native
+ * runs natively. Every path from the mod's hooks to native goes through this function: the step
+ * hook (through `rosterAgentOf`), the step's `.catch` (`rosterCatch`), the spawn hook's native
+ * branch, and the spawn hook's `.catch`. Positive knowledge is one of:
+ * - the main loop's own step;
+ * - for a spawn, a read of the routing choice made now that names native; a resume needs that and
+ *   an owner known native;
+ * - an agent this process itself recorded as native (`notRoster`: a spawn it handed to native, or
+ *   one the list named with a known native type), or one the list names now with a type the mod
+ *   knows is native (`isKnownNative`).
+ * An agent this process records as a Roster agent is never native, nor one a resume's reply named
+ * in place of the agent it resumed (`replyConflicts`, WB-1). Anything else refuses: an
+ * unread or Pool choice, a list that could not be read, an unlisted agent, a type that is not a
+ * string, an unfamiliar type, no evidence at all.
+ */
+export function nativeVerdict(x: NativeEvidence): NativeVerdict {
+  const no = (why: NotNative): NativeVerdict => ({ isNative: false, why })
+  if (x.isMainLoop === true) return { isNative: true }
+  if (x.routing === 'unread') return no('routingUnread')
+  if (x.routing === 'pool') return no('routingPool')
+  if (x.routing === 'native' && x.agentId === undefined) return { isNative: true }
+  if (x.agentId === undefined) return no('ownerUnknown')
+  if (agents.has(x.agentId)) return no('roster')
+  if (replyConflicts.has(x.agentId)) return no('replyConflict')
+  if (notRoster.has(x.agentId)) return { isNative: true }
+  const l = x.listed
+  if (l === undefined) return no('ownerUnknown')
+  if (!l.isRead) return no('listUnread')
+  if (!l.isListed) return no('unlisted')
+  if (typeof l.type !== 'string' || l.type === '') return no('typeUnread')
+  if (isRosterType(l.type) || l.type.startsWith('subagent-roster:')) return no('roster')
+  return isKnownNative(l.type) ? { isNative: true } : no('typeUnknown')
+}
+
+/**
+ * Who a step belongs to (D1 fix round 2): an agent, the main loop, or a turn this instance never saw
+ * start. The whole-branch fix: `conflict`, a step whose id is not the agent its turn's start named
+ * (WB-2); `ambiguous`, a step with neither id while a subagent's turn is live (WB-3). Neither is
+ * anyone's: each refuses.
+ */
+export type StepOwner = { readonly kind: 'agent'; readonly agentId: string } | { readonly kind: 'main' } | { readonly kind: 'unseen' } | { readonly kind: 'conflict' } | { readonly kind: 'ambiguous' }
+
+/** Records a turn's owner at its `turn.start` (`turnOwners`): the agent it names, or the main loop. */
+export function noteTurnOwner(turnId: unknown, agentId: unknown): void {
+  if (typeof turnId !== 'string') return
+  turnOwners.set(turnId, agentId === undefined ? MAIN_TURN : String(agentId))
+}
+
+/**
+ * The safety fix (S-1): a step that names an agent, in a turn whose start named none, is the
+ * stronger evidence. The turn's main-loop mark goes, and the turn is that agent's to its
+ * `turn.complete`. So a later step of the turn with no agent id resolves to that agent
+ * (`stepOwnerOf`), never to the main loop. The turn step hook and its `.catch` call it first, before
+ * any await. A turn another agent's start named keeps its owner: that step is a `conflict`.
+ */
+export function noteStepOwner(e: { readonly agentId?: unknown; readonly turnId?: unknown }): void {
+  if (typeof e.turnId !== 'string' || e.agentId === undefined) return
+  if (turnOwners.get(e.turnId) !== MAIN_TURN) return
+  turnOwners.set(e.turnId, String(e.agentId))
+  stepOwnedTurns.add(e.turnId)
+}
+
+/** How long an off-pin spawn waits for an outstanding first exposure's verdict (S-3): `START_WAIT_MS`'s 5 s. */
+const EXPOSURE_WAIT_MS = START_WAIT_MS
+
+/**
+ * The refusal of an off-pin spawn whose wait for an earlier agent's first step reached its bound
+ * (S-3). Safety fix round 2 (S-9): one fact per sentence, and only what is true at the bound. Round 3
+ * (S-9): it promises no end to a wait that may last the process's life (named limit 9). Round 4
+ * (S-9): a step 0 may be seen and still be matched to no agent (R3), so it says "matched".
+ */
+export const EXPOSURE_BUSY =
+  "Subagent Roster did not start this agent. An earlier agent's first step has not been matched to it yet. New routed agents wait until it is matched or that agent's turn ends. That may not happen before the session restarts. Use the pinned version of Claude Code to avoid this wait."
+
+/** Unit tests only: forget the exposure slot and what it has seen. */
+export function resetExposureForTests(): void {
+  exposure = undefined
+  exposureSeenAt.clear()
+  exposureMoved()
+}
+
+/** Wakes every spawn that waits on the outstanding exposure (S-3). */
+function exposureMoved(): void {
+  const wake = wakeExposure
+  exposureChanged = new Promise<void>((resolve) => (wakeExposure = resolve))
+  wake()
+}
+
+/**
+ * Whether the one first exposure is outstanding (S-3). Safety fix round 2: open while its agent is
+ * not known (before the reply, and after a reply that named none), and while its known agent has had
+ * no step 0 seen, nor an aborted turn with no step 0, since the claim. Only evidence closes it.
+ */
+function isExposureOpen(): boolean {
+  const x = exposure
+  if (x === undefined) return false
+  if (x.agentId === undefined) return true
+  return (exposureSeenAt.get(x.agentId) ?? 0) < x.since
+}
+
+/** Evidence that an agent's exposed step is over (S-3): its step 0 seen, or its turn aborted with no step 0. */
+export function noteExposureSeen(...ids: unknown[]): void {
+  for (const id of ids) if (typeof id === 'string') exposureSeenAt.set(id, ++exposureSeq)
+  exposureMoved()
+}
+
+/** The step-0 form of `noteExposureSeen`: the step's agent id, and its turn's recorded owner. */
+function noteStepSeen(e: { readonly agentId?: unknown; readonly turnId?: unknown }): void {
+  noteExposureSeen(e.agentId, typeof e.turnId === 'string' ? turnOwners.get(e.turnId) : undefined)
+}
+
+/**
+ * Claims the one first exposure for a hand-off to the engine (S-3). On the pin it claims nothing
+ * (undefined). Off the pin, while another is outstanding, it waits for that one's evidence, at most
+ * `EXPOSURE_WAIT_MS`, or until core swap turns off. Safety fix round 2 (S-9): core swap is read
+ * before the slot: `off` when it is off, `busy` when the wait reached its bound or no bound could be
+ * armed. The bound never frees the slot. The caller checks the answer and core swap again in the
+ * same synchronous block as its hand-off (`handOffRefusal`).
+ */
+async function claimExposure($: Pick<EngineInterface, 'clock'>, agentId: string | undefined): Promise<Exposure | undefined | 'busy' | 'off'> {
+  if (isPin(currentEngineVersion())) return undefined
+  if (isCoreSwapOn() && isExposureOpen()) {
+    let isPast = false
+    let timer: { cancel(): void } | undefined
+    try {
+      timer = $.clock.after(EXPOSURE_WAIT_MS, () => {
+        isPast = true
+        exposureMoved()
+      })
+      while (!isPast && isCoreSwapOn() && isExposureOpen()) await exposureChanged
+    } catch {
+      return isCoreSwapOn() ? 'busy' : 'off'
+    } finally {
+      timer?.cancel()
+    }
+  }
+  if (!isCoreSwapOn()) return 'off'
+  if (isExposureOpen()) return 'busy'
+  const mine: Exposure = { since: ++exposureSeq, ...(agentId === undefined ? {} : { agentId }) }
+  exposure = mine
+  return mine
+}
+
+/**
+ * The final check before a hand-off (S-3; safety fix round 2). Synchronous: the caller calls it and
+ * then, in the same block with nothing awaited between, does its sync setup and `next(e)`. `busy` or
+ * `off` refuses; `off` also when core swap turned off after the claim, which then lets the claim go.
+ */
+function handOffRefusal(held: Exposure | undefined | 'busy' | 'off'): 'busy' | 'off' | undefined {
+  // Safety fix round 3 (S-9): core swap off is read first, so a waiter that finds it newly off gets
+  // its words, not the busy words.
+  if (held === 'off' || !isCoreSwapOn()) {
+    if (held !== 'off' && held !== 'busy') dropExposure(held)
+    return 'off'
+  }
+  return held === 'busy' ? 'busy' : undefined
+}
+
+/** A reply that names the exposed agent (S-3): the slot waits for that agent's step 0. A reply that names none changes nothing. */
+function settleExposure(mine: Exposure | undefined, agentId: unknown): void {
+  if (mine === undefined || exposure !== mine) return
+  if (typeof agentId === 'string' && mine.agentId === undefined) mine.agentId = agentId
+  exposureMoved()
+}
+
+/** A claim that reached no hand-off (S-3): nothing was exposed. */
+function dropExposure(mine: Exposure | undefined): void {
+  if (mine === undefined || exposure !== mine) return
+  exposure = undefined
+  exposureMoved()
+}
+
+/** A step 0 bound an agent to its spawn before the reply (S-3): the spawn's exposure is that agent's. */
+function bindExposure(spawn: PendingSpawn, agentId: string): void {
+  if (exposure?.spawn === spawn && exposure.agentId === undefined) exposure.agentId = agentId
+}
+
+/** Forgets a turn's owner at its `turn.complete`. */
+export function endTurnOwner(turnId: unknown): void {
+  if (typeof turnId !== 'string') return
+  turnOwners.delete(turnId)
+  steppedTurns.delete(turnId)
+  stepOwnedTurns.delete(turnId)
+}
+
+/**
+ * The one resolver of a step's owner (D1 fix round 2, the root cause's S3). The step hook,
+ * `rosterCatch` and `turn.complete` call it. It answers the step's own agent id; else the owner its
+ * turn's `turn.start` recorded (`turnOwners`); else `unseen`. Only `main`, and `unseen`, are the
+ * main loop's: `unseen` is a turn whose start this instance never saw (named limit: a reload
+ * mid-turn). A turn an agent owns stays that agent's at every step, with or without an id.
+ *
+ * The whole-branch fix: the stronger record wins, and evidence that conflicts or is missing is no
+ * one's. A step whose id is not the agent its turn's start recorded is a `conflict` (WB-2): a
+ * recorded Roster owner is never overridden by a step that names a native agent. A step with
+ * neither an agent id nor a turn id is `ambiguous` while this process records a live turn of an
+ * agent not known native (WB-3); it is `unseen` only while none is live.
+ */
+export function stepOwnerOf(e: { readonly agentId?: unknown; readonly turnId?: unknown }): StepOwner {
+  const owner = typeof e.turnId === 'string' ? turnOwners.get(e.turnId) : undefined
+  if (e.agentId !== undefined) {
+    const id = String(e.agentId)
+    return typeof owner === 'string' && owner !== id ? { kind: 'conflict' } : { kind: 'agent', agentId: id }
+  }
+  if (owner === MAIN_TURN) return { kind: 'main' }
+  if (owner !== undefined) return { kind: 'agent', agentId: owner }
+  if (typeof e.turnId !== 'string' && hasLiveSubagentTurn()) return { kind: 'ambiguous' }
+  return { kind: 'unseen' }
+}
+
+/** Whether this process records a live turn (`turnOwners`) of an agent not known native (WB-3). */
+function hasLiveSubagentTurn(): boolean {
+  for (const owner of turnOwners.values()) if (typeof owner === 'string' && !nativeVerdict({ agentId: owner }).isNative) return true
+  return false
+}
+
+/** `nativeVerdict`'s evidence for a step's owner: the main loop, the agent, or none (a conflict or an ambiguous step). */
+function ownerEvidence(owner: StepOwner): NativeEvidence {
+  if (owner.kind === 'agent') return { agentId: owner.agentId }
+  return owner.kind === 'main' || owner.kind === 'unseen' ? { isMainLoop: true } : {}
+}
+
+/** Why a turn with no step seen fails `stepShape` (D1 fix round 1, D2-9). */
+export const UNSTEPPED_WHY = "a subagent's turn ended with no step the mod saw, so the stand-in model may have taken it"
+
+/** The words of a later step, of a turn an agent owns, that came with no agent id (D1 fix round 2, D2-12). */
+export const STEP_NO_AGENT_ID = `${CLAUDE_WORDS.failed} Claude Code started this turn for a subagent and gave this step no agent id, so Subagent Roster cannot tell whose step it is, and it was not handed on. ${CORE_SWAP_OFF_TAIL}`
+
+/** Reads what `$.agent.list()` says of one agent (`ListRead`). Never throws. */
+async function listRead($: Pick<EngineInterface, 'agent'>, id: string): Promise<ListRead> {
+  try {
+    const entry = (await $.agent.list()).find((x) => x.id === id)
+    return entry === undefined ? { isRead: true, isListed: false } : { isRead: true, isListed: true, type: entry.type }
+  } catch {
+    return { isRead: false }
+  }
+}
+
+/** The words of a later step the mod refused: no record, and no proof the agent is native (D1 fix round 1). */
+export const STEP_UNOWNED = `${CLAUDE_WORDS.failed} this Claude Code process has no record of this agent, and Claude Code's agent list does not name it as an agent this process knows to be native, so this step was not handed on.`
+/** The words of a step 0 whose listed type is a string the mod does not know as native (D1 fix round 1). */
+export const STEP0_TYPE_UNKNOWN = `${CLAUDE_WORDS.failed} Claude Code's agent list names this agent's type as one Subagent Roster does not know, so it cannot tell whether this is a Roster agent, and its first step was not handed on.`
+/** The refusal of a resume whose owner is not known native (D1 fix round 1). */
+export const FOREIGN_UNOWNED =
+  "Subagent Roster: this process has no record of the agent being resumed, and Claude Code's agent list does not name it as an agent this process knows to be native, so the resume was refused."
+/** The refusal of a resume, typed as another kind, of an agent the mod records as its own (D1 fix round 1, D2-2). */
+export function rosterResumeAs(kind: string, type: string): string {
+  return `Subagent Roster refused to resume this agent as ${kindName(kind)}, because it is a ${type} agent, which resumes only as its own type.`
+}
+/** The refusal of a spawn whose tool call id two Agent calls shared (the whole-branch fix, WB-4). */
+export const JOIN_AMBIGUOUS =
+  "Subagent Roster saw two Agent calls with this agent's tool call id, so it cannot tell which call's settings (its effort and its worktree) are this agent's, and no agent was started."
+/** The words of a step of an agent a native resume's reply named in place of the agent it resumed (the whole-branch fix, WB-1). */
+export const STEP_REPLY_OTHER = `${CLAUDE_WORDS.failed} Claude Code answered a resume with this agent in place of the agent it was asked to resume, so Subagent Roster cannot tell whether this agent may run on this session's own account, and its step was not handed on.`
+/** The words of a step that names another agent than the one its turn's start named (the whole-branch fix, WB-2). */
+export const STEP_OWNER_CONFLICT = `${CLAUDE_WORDS.failed} Claude Code started this turn for one agent and gave this step another agent's id, so Subagent Roster cannot tell whose step it is, and it was not handed on. ${CORE_SWAP_OFF_TAIL}`
+/** The refusal of a spawn whose tool call id joins no Agent call (D1 fix round 1, D2-8). */
+export const JOIN_MISSING =
+  "Subagent Roster could not match this agent to the Agent call that asked for it, so that call's settings (its effort and its worktree) are not known, and no agent was started."
+
+/** A step's refusal for a verdict that is not native: its words, and the check it fails, if any. */
+function stepRefusalOf(why: NotNative, isFirst: boolean): Refused {
+  if (why === 'replyConflict') return { refused: STEP_REPLY_OTHER, why: "a resume's reply named this agent in place of the one it resumed" }
+  if (why === 'typeUnread') return { refused: isFirst ? STEP0_TYPE_UNREAD : `${STEP_UNOWNED} ${CORE_SWAP_OFF_TAIL}`, why: 'the agent list names a type in a form the mod does not read', fail: 'spawnBinding' }
+  if (!isFirst) return { refused: STEP_UNOWNED, why }
+  if (why === 'listUnread') return { refused: STEP0_LIST_UNREAD, why }
+  if (why === 'typeUnknown' || why === 'roster') return { refused: STEP0_TYPE_UNKNOWN, why }
+  return { refused: STEP0_UNLISTED, why }
+}
+
+/** A spawn's refusal for a verdict that is not native (D1 fix round 1). */
+function spawnRefusalOf(why: NotNative, kind: string, resumed: string | undefined): string {
+  // Fix round 2 (D2-1): Pool read while core swap is off: the floor's line, or core swap's words.
+  if (why === 'routingPool' && isGateKnown() && !isCoreSwapOn()) {
+    const cannot = `the ${kindName(kind)} agent cannot start on your Claude account pool.`
+    const failure = coreSwapFailed()
+    return belowFloorLine(currentEngineVersion()) ?? (failure !== undefined ? `Subagent Roster: core swap is off in this Claude Code process (${failure}), so ${cannot}` : `Subagent Roster: core swap is off for this Claude Code version, so ${cannot}`)
+  }
+  if (why === 'routingUnread' || why === 'routingPool') return routingUnreadRefusal(kind)
+  const a = resumed === undefined ? undefined : agents.get(resumed)
+  if (why === 'roster' && a !== undefined) return rosterResumeAs(kind, a.engine === 'claude' ? CLAUDE_TYPE : ROSTER_TYPE)
+  if (why === 'listUnread') return FOREIGN_UNRESOLVED
+  return FOREIGN_UNOWNED
+}
+
+// ---------------------------------------------------------------------------------------------
 // The step's registration `.catch`: constant, no `$` call, scoped to Roster agents.
 
 /**
@@ -4395,18 +4923,30 @@ export async function* rosterCatch(
   e: TurnStepInput,
   next: ((e: TurnStepInput) => AsyncGenerator<TurnStepChunk, TurnStepResult>) & { readonly error: { readonly kind: string; readonly message?: string } },
 ): AsyncGenerator<TurnStepChunk, TurnStepResult> {
-  const known = e.agentId === undefined ? undefined : agents.get(e.agentId)
-  const isUnresolved = known === undefined && e.agentId !== undefined && unresolved.has(e.agentId)
-  if (known === undefined && !isUnresolved) return yield* next(e)
+  // D1 fix round 2 (D2-12): the step's owner is `stepOwnerOf`'s, so an id-less step of a turn an
+  // agent owns is that agent's. A step refused before this throw keeps its refusal (`refusedSteps`,
+  // written before the refusal's first await).
+  const refused = refusedSteps.get(refusedKey(e))
+  // The safety fix (S-1): a step that names an agent takes the turn from the main loop here too.
+  noteStepOwner(e)
+  const owner = stepOwnerOf(e)
+  const ownerId = owner.kind === 'agent' ? owner.agentId : undefined
+  const known = ownerId === undefined ? undefined : agents.get(ownerId)
+  const isUnresolved = known === undefined && ownerId !== undefined && unresolved.has(ownerId)
+  // D1 fix round 1: the one rule decides the hand-on: the main loop's step, or an agent recorded native.
+  if (refused === undefined && known === undefined && !isUnresolved && nativeVerdict(ownerEvidence(owner)).isNative) return yield* next(e)
   const why =
     next.error.kind === 'timeout'
       ? `the step overran its hook budget${next.error.message === undefined ? '' : ` (${next.error.message})`}`
       : `the step threw: ${next.error.message ?? 'no message'}`
   // A later step of an agent this process has no record of, whose type could not be read: never
-  // handed to the stand-in model, never recorded (no broker call follows from it).
-  if (isUnresolved) unresolved.delete(e.agentId!)
-  const a = known ?? newAgent(e.agentId!, undefined)
-  const text = isUnresolved
+  // handed to the stand-in model, never recorded (no broker call follows from it). D1 fix round 1:
+  // so is a step of any other agent not known native.
+  if (isUnresolved) unresolved.delete(ownerId!)
+  const a = known ?? newAgent(ownerId ?? '', undefined)
+  const text = refused !== undefined
+    ? refused
+    : isUnresolved
     ? `Codex turn failed: this Claude Code process has no record of this agent, and its type could not be read (${why}), so the step was not handed on. If it is a Codex agent another process started, this process cannot reach it; a new Agent spawn starts a fresh agent.`
     : `${wordsOf(a).failed} ${why}.`
   a.final = undefined
@@ -4517,6 +5057,9 @@ async function listedType($: Pick<EngineInterface, 'agent'>, id: string): Promis
 /** What `rosterAgentOf` hands back for a later step of a listed Roster agent this process has no record of. */
 type Reloaded = { reloaded: true; isClaude: boolean }
 
+/** What `rosterAgentOf` hands back for a step 0 it cannot tell (D1, design 5.3): refused, never handed on. */
+type Refused = { refused: string; why: string; fail?: CoreSwapCheck }
+
 /**
  * Finds the Roster agent a step belongs to; binds a new agent whose spawn has not resolved yet.
  * `reloaded`: a later step of a Roster agent this process has no record of (a mod reload mid-turn,
@@ -4525,29 +5068,57 @@ type Reloaded = { reloaded: true; isClaude: boolean }
  * `isClaude`: it is listed with the Claude type, so its answer takes a Claude agent's words
  * (claude-pool step 5, Task 3, B1).
  */
-async function rosterAgentOf($: EngineInterface, e: TurnStepInput, text: string | null | undefined): Promise<RosterAgent | Reloaded | undefined> {
+async function rosterAgentOf($: EngineInterface, e: TurnStepInput, text: string | null | undefined): Promise<RosterAgent | Reloaded | Refused | NativeVerdict> {
   const id = e.agentId
-  if (id === undefined || notRoster.has(id)) return undefined
+  // D1 fix round 1: every answer that hands the step on is `nativeVerdict`'s. Fix round 2: an id-less
+  // step's owner is `stepOwnerOf`'s; only the main loop, or an unseen turn, is the main loop's.
+  if (id === undefined) return nativeVerdict(ownerEvidence(stepOwnerOf(e)))
+  // A record of a Roster agent wins over any native mark (D2-2).
   const known = agents.get(id)
   if (known !== undefined) return known
+  if (notRoster.has(id)) return nativeVerdict({ agentId: id })
   if (e.index !== 0) {
+    // A list that throws is the step's own throw: its `.catch` refuses it while the id is unresolved
+    // (`rosterCatch`), never handing it on.
     unresolved.add(id)
     const later = (await $.agent.list()).find((x) => x.id === id)
     if (isRosterType(later?.type)) return { reloaded: true, isClaude: later?.type === CLAUDE_TYPE }
     unresolved.delete(id)
-    // Not a Roster agent (or not listed): the engine's own step; a known type is remembered.
-    if (later !== undefined) notRoster.add(id)
-    return undefined
+    // Not a Roster agent: handed on only when the list names a type known native (D1 fix round 1,
+    // D2-4); the agent is then remembered as native.
+    const v = nativeVerdict({ agentId: id, listed: later === undefined ? { isRead: true, isListed: false } : { isRead: true, isListed: true, type: later.type } })
+    if (!v.isNative) return stepRefusalOf(v.why, false)
+    notRoster.add(id)
+    return v
   }
-  const info = (await $.agent.list()).find((x) => x.id === id)
+  // D1 (design 5.3): step 0's first list lookup. While it runs the id is `unresolved`, so an overrun
+  // of the hook's budget fails closed in `rosterCatch`; a throw, a missing entry and a type that is
+  // not a string are refused here. None of them is handed to the stand-in model.
+  let info: Awaited<ReturnType<EngineInterface['agent']['list']>>[number] | undefined
+  let isListRead = true
+  unresolved.add(id)
+  try {
+    info = (await $.agent.list()).find((x) => x.id === id)
+  } catch {
+    isListRead = false
+  } finally {
+    unresolved.delete(id)
+  }
   // P6 fix 3 (finding 1): the spawn's reply may have come during the list read. It named this
   // agent, so its record is this agent's own, whole: the step takes nothing else.
   const replied = agents.get(id)
-  if (replied !== undefined) return replied
-  if (info === undefined) return undefined
-  if (!isRosterType(info.type)) {
+  if (replied !== undefined) {
+    noteCoreSwapCheck('spawnBinding', 'checked', "a step 0 bound to its spawn by the agent id the spawn's reply named")
+    return replied
+  }
+  // D1 fix round 1: anything but a Roster type is handed on only when the list names a type known
+  // native (D2-3); an unread list, an unlisted agent, a type that is not a string and an
+  // unfamiliar type are refused.
+  if (!isListRead || info === undefined || !isRosterType(info.type)) {
+    const v = nativeVerdict({ agentId: id, listed: !isListRead ? { isRead: false } : info === undefined ? { isRead: true, isListed: false } : { isRead: true, isListed: true, type: info.type } })
+    if (!v.isNative) return stepRefusalOf(v.why, true)
     notRoster.add(id)
-    return undefined
+    return v
   }
   // `text`: this turn's text, which step zero took (`takeTurnText`) before any await; `null`, a
   // text a terminal end removed: it matches no record.
@@ -4638,8 +5209,16 @@ async function rosterAgentOf($: EngineInterface, e: TurnStepInput, text: string 
       : []
   const pick = rewrites.length > 0 || blindRivals.length > 0 ? undefined : candidate
   const spawn = pick === undefined ? undefined : pendingSpawns.splice(pendingSpawns.indexOf(pick), 1)[0]
+  // D1 (design 5.3), `spawn-binding`'s check: a step 0 of an agent listed with a Roster type while
+  // no spawn of its engine is on record (pending, waiting for its reply, or late) was never seen
+  // spawned. Its turn fails with the missing-spawn words, and core swap is off for the process. An
+  // ambiguous binding (a record of its engine it cannot tell apart) refuses that turn only.
+  const isUnseen = spawn === undefined && !pendingSpawns.some((s) => s.engine === engine) && !waitingSpawns.some((s) => s.engine === engine) && !lateSteps.some((slot) => slot.s.engine === engine)
+  if (isUnseen) await failShape($, 'spawnBinding', `a step 0 of an agent listed as ${info.type} came while no spawn of its engine was on record`)
   const a = newAgent(id, spawn)
   if (spawn !== undefined) {
+    bindExposure(spawn, id)
+    noteCoreSwapCheck('spawnBinding', 'checked', 'a step 0 bound to its spawn')
     tookSpawn.add(a)
     unnamedTakers.push({ a, took: slotOf(spawn), blind: text === undefined })
     pruneWaiting()
@@ -5587,13 +6166,18 @@ export function registerRoster(on: On, options: Options): void {
       }
       e = moved.call
     }
-    // Pane P5: the mode is read from the broker's store before it is used (one bounded read).
-    const isPool = e.tool === 'Agent' && !isRosterType(e.subagent_type) && isPoolMode(await refreshSettings($, options))
-    // Mode 2 (step 4): every kind's call, since any kind may run in the pool.
-    if (e.tool === 'Agent' && (isRosterType(e.subagent_type) || isPool)) {
+    // Mode 2 (step 4): every kind's call, since any kind may run in the pool. D1 fix round 1 (D2-8):
+    // every Agent call is remembered, so a spawn the pool takes on a later read still joins its call.
+    // Fix round 2: the call reads no settings. Its read only chose which calls to remember; the
+    // spawn reads the choice itself.
+    if (e.tool === 'Agent') {
       const given: unknown = e.effort
       const callEffort = typeof given === 'string' || typeof given === 'number' ? given : undefined
-      remember(agentCalls, e.tool_use_id, { effort: str(e.effort), ...(callEffort === undefined ? {} : { callEffort }), isolation: str(e.isolation) })
+      // The whole-branch fix: an `isolation` that is not a string keeps the worktree requirement
+      // (WB-6); a second call with a waiting call's id leaves only the mark that they shared it (WB-4).
+      const isolation: unknown = e.isolation
+      const isIsolated = isolation === 'worktree' || (isolation !== undefined && isolation !== null && typeof isolation !== 'string')
+      remember(agentCalls, e.tool_use_id, agentCalls.has(e.tool_use_id) ? { isShared: true } : { effort: str(e.effort), ...(callEffort === undefined ? {} : { callEffort }), ...(isIsolated ? { isIsolated: true as const } : {}) })
     }
     // Owner item 259: any other call goes on as given, key for key. Auto mode drops its review of an
     // Agent call a hook changed, so the mod adds no name (step 4's T5d and T5d-c, withdrawn).
@@ -5628,6 +6212,8 @@ export function registerRoster(on: On, options: Options): void {
   // Pane P5: every kind `agent.offer` raises is a row of the pane's kinds table (measurement 5).
   on('agent.offer', async ($, e, next) => {
     noteKind((e as { agent?: unknown }).agent)
+    // D1 fix round 1: a kind the engine offers, other than the mod's own, is a native type.
+    noteNativeType((e as { agent?: unknown }).agent)
     return next(e)
   }).catch(($, e, next) => next(e))
 
@@ -5661,11 +6247,15 @@ export function registerRoster(on: On, options: Options): void {
     // of its own, the wait for the start included (THE LIST compares it: `isSameByList`). A terminal
     // end during that wait comes after this spawn's entry (V2-T2-4).
     const endsAtSpawn = sessionEndCount()
+    // The safety fix (S-2): this hook's entry in `spawnPools`, before any await. Every outcome lets
+    // go of it once: a return here, a throw in the `.catch`.
+    enterSpawnPool(given.tool_use_id)
     const isEntryTimedOut = mustWaitAtEntry(START_WAIT_MS) ? await awaitStartInFlight($, START_WAIT_MS) : false
     // V2-T2-18: a call whose wait reached its bound is refused first: before any settings read,
     // ownership lookup, broker start or other write, and never handed to native (V2-T2-1). Only its
     // own record is started, not awaited (6R-5).
     if (isEntryTimedOut) {
+      dropSpawnSnapshot(given.tool_use_id)
       void writeLine($, eventLog, { t: 'spawnRefused', resume: given.resume?.agentId ?? null, why: given.resume === undefined ? 'notStarted' : 'noBroker' })
       return { deny: timedOutDeny(given) }
     }
@@ -5673,22 +6263,45 @@ export function registerRoster(on: On, options: Options): void {
     // type before any other check, or refused (`poolmode.ts`). Off, nothing changes. Pane P5: the
     // mode is read from the broker's store at every spawn and resume, before it is used. It is read
     // once: this hook and its `.catch` use this one snapshot to the end (pane D3, fix A).
-    const spawnPool = isPoolMode(await refreshSettings($, options))
+    // D1 (design 5.3), `agent-tool-fields`' check: the fields every call is routed by (the type, a
+    // resume's agent id) are read before anything else. A missing or mistyped one refuses the call.
+    const unroutable = spawnFieldProblem(given, 'routing')
+    if (unroutable !== undefined) {
+      dropSpawnSnapshot(given.tool_use_id)
+      await failShape($, 'agentToolFields', `an agent.spawn came with ${unroutable} missing or mistyped`)
+      void writeLine($, eventLog, { t: 'spawnRefused', resume: null, why: 'fields' })
+      return { deny: fieldRefusal(unroutable) }
+    }
+    const read = await refreshSettings($, options)
+    const spawnPool = isPoolMode(read)
     // This hook's entry: no other hook's work removes it. A return removes it here; a throw leaves
-    // it to this hook's `.catch`, which reads it and removes it (fix round 2).
-    const snapshot = { pool: spawnPool }
-    spawnPools.set(given.tool_use_id, snapshot)
-    const pool = spawnPool && given.resume === undefined && !isRosterType(given.subagentType) ? poolTake(given) : undefined
+    // it to this hook's `.catch`, which reads it and removes it (fix round 2). D1 (#134): it holds
+    // whether the routing choice was read. The safety fix (S-2): it is kept only while no other live
+    // hook shares the id.
+    const snapshot = { pool: spawnPool, isModeRead: read.isModeRead }
+    setSpawnSnapshot(given.tool_use_id, snapshot)
+    // D1 fix round 1 (D2-6): no rewrite to the pool on a choice not read now: a kept Pool is no more
+    // trusted than a kept native. Such a spawn reaches the native branch and is refused there.
+    // Fix round 2 (D2-1): nor while core swap is off: such a spawn reaches the native branch, where
+    // only a native read runs, and Pool is refused with the floor's or core swap's words.
+    const pool = isCoreSwapOn() && spawnPool && read.isModeRead && given.resume === undefined && !isRosterType(given.subagentType) ? poolTake(given) : undefined
     const e = pool !== undefined && pool.deny === undefined ? { ...given, subagentType: CLAUDE_TYPE } : given
     let returned = false
     // Set on the path that ends in the startup refusal (6R-5): its line and its record are started, not awaited.
     let isStartupRefused = false
+    // The safety fix (S-3): the first exposure this hook claimed, and whether it reached its hand-off
+    // to the engine. A throw before the hand-off exposed nothing, so it lets the claim go.
+    let claimedExposure: Exposure | undefined
+    let isHandedOff = false
     try {
       const r = await answer()
       returned = true
       return r
+    } catch (x) {
+      if (!isHandedOff) dropExposure(claimedExposure)
+      throw x
     } finally {
-      if (returned && spawnPools.get(given.tool_use_id) === snapshot) spawnPools.delete(given.tool_use_id)
+      if (returned) dropSpawnSnapshot(given.tool_use_id)
     }
 
     /** The hook's answer: the spawn, and the probe's records around it. */
@@ -5764,11 +6377,40 @@ export function registerRoster(on: On, options: Options): void {
       const resumePool = (e.resume === undefined ? undefined : agents.get(e.resume.agentId)?.spawnedInPool) ?? spawnPool
       const isPoolResume = resumePool && e.resume !== undefined && agents.get(e.resume.agentId)?.engine === 'claude'
       if (!isRosterType(e.subagentType) && !isListedRoster && claimable === undefined && !isPoolResume) {
-        if (!resumePool) return next(e)
+        // D1 fix round 1: every hand-on to native is `nativeVerdict`'s. A known agent's own record says
+        // whether it ran in the pool; with no record, only a read made now does (D2-6).
+        const recorded = e.resume === undefined ? undefined : agents.get(e.resume.agentId)?.spawnedInPool
+        // Fix round 2 (D2-1): a new spawn always takes the verdict here; the pool took any it could.
+        if (e.resume === undefined || !resumePool || (recorded === undefined && !snapshot.isModeRead)) {
+          const routing = !snapshot.isModeRead ? 'unread' : snapshot.pool ? 'pool' : 'native'
+          const resumed = e.resume?.agentId
+          const isUnowned = resumed !== undefined && !agents.has(resumed) && !notRoster.has(resumed)
+          const v = nativeVerdict({ routing: recorded === false ? 'native' : routing, ...(resumed === undefined ? {} : { agentId: resumed }), ...(isUnowned && routing === 'native' ? { listed: await listRead($, resumed) } : {}) })
+          if (!v.isNative) {
+            void writeLine($, eventLog, { t: 'spawnRefused', resume: resumed ?? null, why: v.why })
+            return { deny: spawnRefusalOf(v.why, e.subagentType, resumed) }
+          }
+          if (resumed !== undefined) noteCoreSwapCheck('foreignAgent', 'checked', 'a resume resolved its owner as native')
+          agentCalls.delete(e.tool_use_id)
+          const r = await next(e)
+          // The reply's agent and its type are known native only once the reply names the agent
+          // (fix round 2, D2-13): a denied or thrown spawn notes nothing. Fix round 3 (D2-18): a
+          // resume's reply confirms only the agent it resumed, which keeps its own type, so a resume
+          // teaches no type; only a new spawn's reply does.
+          return nativeReplyOf(r, resumed, e.subagentType)
+        }
         await writeLine($, eventLog, { t: 'spawnRefused', resume: e.resume?.agentId ?? null, why: 'poolResume' })
         // A record here is a Codex agent's: a known Claude agent's resume is the mod's above (T1's fix round, M4).
         return { deny: e.resume !== undefined && agents.has(e.resume.agentId) ? poolCodexResumeRefusal(e.subagentType) : poolResumeRefusal(e.subagentType) }
       }
+      // D1 (design 5.3), `agent-tool-fields`' check: a call the mod routes carries the fields it binds by.
+      const unbound = spawnFieldProblem(e, 'binding')
+      if (unbound !== undefined) {
+        await failShape($, 'agentToolFields', `an agent.spawn the mod routes came with ${unbound} missing or mistyped`)
+        await writeLine($, eventLog, { t: 'spawnRefused', resume: e.resume?.agentId ?? null, why: 'fields' })
+        return { deny: fieldRefusal(unbound) }
+      }
+      noteCoreSwapCheck('agentToolFields', 'checked', 'an Agent call the mod routes carried the fields it routes and binds by')
       // What cannot start, in the words of a refusal at the gate.
       const cannot = pool !== undefined ? `the ${pool.kind} agent cannot start on your Claude account pool.` : e.subagentType === CLAUDE_TYPE || claimable !== undefined ? 'a subagent-roster:claude agent cannot start.' : 'a Codex agent cannot start.'
       // Issue #126: no start of this instance has set the gate (none was heard, or the one in flight
@@ -5782,7 +6424,19 @@ export function registerRoster(on: On, options: Options): void {
       }
       // V2, review M3-3: below the floor the refusal is the floor's line alone, as the status line
       // is. A built-in spawn that Pool rewrote is refused so; it never runs on the parent account.
-      if (!isCoreSwapOn()) return { deny: belowFloorLine(currentEngineVersion()) ?? `Subagent Roster: core swap is off for this Claude Code version, so ${cannot}` }
+      // D1 (design 5.3): after a failed shape check the refusal names it.
+      const offDeny = () => {
+        const failure = coreSwapFailed()
+        return belowFloorLine(currentEngineVersion()) ?? (failure !== undefined ? `Subagent Roster: core swap is off in this Claude Code process (${failure}), so ${cannot}` : `Subagent Roster: core swap is off for this Claude Code version, so ${cannot}`)
+      }
+      if (!isCoreSwapOn()) return { deny: offDeny() }
+      // The safety fix (S-3), round 2: right before a hand-off to the engine, each path awaits
+      // `claimExposure`, then checks its answer and core swap with `handOffRefusal` in the same
+      // synchronous block as `next(e)`. A refusal there has dispatched nothing; its line may be awaited.
+      const refuseHandOff = async (why: 'busy' | 'off') => {
+        await writeLine($, eventLog, { t: 'spawnRefused', resume: e.resume?.agentId ?? null, why: why === 'busy' ? 'exposure' : 'coreSwapOff' })
+        return { deny: why === 'busy' ? EXPOSURE_BUSY : offDeny() }
+      }
       // The two conditions a Claude worker needs are not known while this check runs (pane fix round 1, V6).
       const check = startWorkerCheck()
       // The settings record (Task 5b): one redacted line per spawn and resume, before its outcome.
@@ -5858,6 +6512,9 @@ export function registerRoster(on: On, options: Options): void {
       const startSettings = withAutoRules(settings, autoJoin.rules)
       const mode = settings.mode
       if (e.resume !== undefined) {
+        // Safety fix round 2 (S-8): the awaited setup (the claim of a pooled agent, its record, the
+        // spawn line) comes first; then the slot's claim and the final check; then only sync setup and
+        // the hand-off. A refusal at the check takes back nothing, because nothing reversible ran.
         let known = agents.get(e.resume.agentId)
         // Block 1, part B: the spawn guard admitted it; the claim makes the agent this session's, and
         // its turn resumes it on its own folder. A claim the broker refuses runs nothing here.
@@ -5889,16 +6546,6 @@ export function registerRoster(on: On, options: Options): void {
         const a = known ?? { ...newAgent(e.resume.agentId, undefined), name: e.name, isForeign: true }
         // Since V2 (Task 1) nothing is claimed from another process: its answer is the foreign one.
         if (known === undefined) agents.set(a.agentId, a)
-        // The turn's start (Task 5f.3b, re-review R3): what an earlier TaskStop left is reset.
-        resetStaleStop(a)
-        // The row (step 4, part B; owner item 259; plan A4): every agent's run holds the redraw timer, named or not.
-        if (holdsRow(a)) rowRuns($, a.agentId)
-        // A5a Task 8 (D5; S8): the resume's spawn names the mode; "a Not Bypass reading was seen" starts
-        // over. Fix round 4: it begins a spawn period, the one its pending turn's mode is chosen in.
-        const period = a.engine === 'claude' && a.isForeign !== true ? noteSpawnMode(a, mode) : undefined
-        a.pending = { prompt: e.prompt, mode, parentMode, toolUseId: e.tool_use_id, isResume: true, settings: startSettings, period }
-        // "The wake as native": the agent's engine turn runs from here to its `turn.complete`.
-        a.engineTurn = true
         await writeLine($, eventLog, {
           t: 'spawn',
           agentId: a.agentId,
@@ -5911,10 +6558,41 @@ export function registerRoster(on: On, options: Options): void {
           toolUseId: e.tool_use_id,
           ...spawnDiagnostics(e),
         })
+        // The safety fix (S-3), round 2: the claim, then the final check, in the same synchronous
+        // block as the sync setup and the hand-off.
+        const held = await claimExposure($, a.agentId)
+        const handOff = handOffRefusal(held)
+        if (handOff !== undefined) return refuseHandOff(handOff)
+        claimedExposure = held as Exposure | undefined
+        // The turn's start (Task 5f.3b, re-review R3): what an earlier TaskStop left is reset.
+        resetStaleStop(a)
+        // The row (step 4, part B; owner item 259; plan A4): every agent's run holds the redraw timer, named or not.
+        if (holdsRow(a)) rowRuns($, a.agentId)
+        // A5a Task 8 (D5; S8): the resume's spawn names the mode; "a Not Bypass reading was seen" starts
+        // over. Fix round 4: it begins a spawn period, the one its pending turn's mode is chosen in.
+        const period = a.engine === 'claude' && a.isForeign !== true ? noteSpawnMode(a, mode) : undefined
+        a.pending = { prompt: e.prompt, mode, parentMode, toolUseId: e.tool_use_id, isResume: true, settings: startSettings, period }
+        // "The wake as native": the agent's engine turn runs from here to its `turn.complete`.
+        a.engineTurn = true
+        isHandedOff = true
+        // Safety fix round 2 (S-7): whatever the reply, the slot is this agent's until its step 0.
         return next(e)
       }
       const joined = agentCalls.get(e.tool_use_id)
       agentCalls.delete(e.tool_use_id)
+      // D1 fix round 1 (D2-8): a new spawn the mod routes (not a Workflow agent's) whose tool call id
+      // joins no Agent call is refused: its call's settings would be dropped. Fix round 2: from the
+      // first spawn on, a reload mid-call included (design 5.3: the call and its spawn share
+      // `tool_use_id`).
+      if (joined === undefined && workflowOf(e) === undefined) {
+        await writeLine($, eventLog, { t: 'spawnRefused', resume: null, why: 'noJoin' })
+        return { deny: JOIN_MISSING }
+      }
+      // The whole-branch fix (WB-4): two calls shared this id, so neither's settings are known to be this spawn's.
+      if (joined?.isShared === true) {
+        await writeLine($, eventLog, { t: 'spawnRefused', resume: null, why: 'sharedJoin' })
+        return { deny: JOIN_AMBIGUOUS }
+      }
       // A5a (design D8, S12): a new Codex spawn's first lines are read from its own prompt here, and
       // a bad form line refuses the spawn: it never runs on the default model, and the refusal quotes
       // nothing. A resume's prompt is plain text (above).
@@ -5925,7 +6603,14 @@ export function registerRoster(on: On, options: Options): void {
           return { deny }
         }
       }
+      // The safety fix (S-3), round 2: the claim, then the final check, with no await from the check
+      // to the hand-off.
+      const held = await claimExposure($, undefined)
+      const handOff = handOffRefusal(held)
+      if (handOff !== undefined) return refuseHandOff(handOff)
+      claimedExposure = held as Exposure | undefined
       const spawn = spawnRecordOf(e, joined, { endsAtSpawn, mode, parentMode, settings: startSettings, spawnPool, kind: pool?.kind })
+      if (claimedExposure !== undefined) claimedExposure.spawn = spawn
       // A Workflow agent of the Claude type (claude-pool step 5): its run is recorded; a Codex spawn's never is.
       const workflow = e.subagentType === CLAUDE_TYPE ? workflowOf(e) : undefined
       if (workflow !== undefined) spawn.workflow = workflow
@@ -5949,13 +6634,17 @@ export function registerRoster(on: On, options: Options): void {
       }
       pendingSpawns.push(spawn)
       waitingSpawns.push(spawn)
+      isHandedOff = true
       // A spawn that throws has no agent: its record is consumed as a reply's that names none (P6 fix 4).
+      // Safety fix round 2 (S-7): a throw, or a reply that names no agent, leaves the exposure held:
+      // that call may still step, late (`consumeUnnamed`). Only evidence closes it.
       const r = await Promise.resolve(next(e)).catch((x: unknown) => {
         consumeUnnamed(spawn)
         throw x
       })
       if (r.agentId === undefined) consumeUnnamed(spawn)
       else {
+        settleExposure(claimedExposure, r.agentId)
         // The reply names its agent: its record is this spawn, whole (P6 fix 3, finding 2), whichever
         // pending spawn another step took. Its first step may already have bound it: the record
         // stays, and takes the reply's name (owner item 259). The name serves the addressing; the
@@ -5981,9 +6670,9 @@ export function registerRoster(on: On, options: Options): void {
       return r
     }
   }).catch(($, e, next) => {
-    // The hook's own snapshot, taken out once: its outcome is this answer (fix round 2).
-    const snapshot = spawnPools.get(e.tool_use_id)
-    spawnPools.delete(e.tool_use_id)
+    // The hook's own snapshot, taken out once: its outcome is this answer (fix round 2). The safety
+    // fix (S-2): a shared entry is no one hook's, so it reads as none, and the call is refused.
+    const snapshot = dropSpawnSnapshot(e.tool_use_id)
     return next.called
       ? next(e)
       : // Block 1, part B: a resume the broker named as a pooled Claude agent never passes to native.
@@ -6000,16 +6689,20 @@ export function registerRoster(on: On, options: Options): void {
             ? { deny: 'Subagent Roster: the spawn hook failed, so no subagent-roster:claude agent was started.' }
             : { deny: 'Subagent Roster: the spawn hook failed, so no Codex agent was started.' }
           : // Mode 2 (step 4): a throw denies; nothing it did not hand on runs natively. The hook's
-            // own snapshot decides; a hook that threw before it read one reads the current mode.
-            (snapshot?.pool ?? isPoolMode(currentSettings(options)))
-            ? { deny: poolCaught(e.subagentType) }
-            : next(e)
+            // own snapshot decides. D1 (design 5.3, #134): only a snapshot that read the routing
+            // choice as native hands on; a hook that threw before it read one denies.
+            // D1 fix round 1: through `nativeVerdict`; a resume needs its owner recorded native.
+            nativeVerdict({ routing: snapshot === undefined || !snapshot.isModeRead ? 'unread' : snapshot.pool ? 'pool' : 'native', ...(e.resume === undefined ? {} : { agentId: e.resume.agentId }) }).isNative
+            ? Promise.resolve(next(e)).then((r) => nativeReplyOf(r, e.resume?.agentId, undefined))
+            : { deny: poolCaught(typeof e.subagentType === 'string' ? e.subagentType : '') }
   })
 
   on('turn.start', async ($, e, next) => {
     // Release 1, part Z (the re-review's finding 2): the entry and its session-end count are set
     // before the first await, so a terminal end during the probe's awaits retires it.
     if (e.agentId !== undefined && !notRoster.has(e.agentId)) turnTexts.set(e.turnId, { text: e.text, endsAtStart: sessionEndCount() })
+    // D1 fix round 2: the turn's owner, for every turn, before any await (`stepOwnerOf`).
+    noteTurnOwner(e.turnId, e.agentId)
     if (isProbe) {
       await probeFirst($, 'turn.start', sawSessionStart())
       await probeTurnStart($, e)
@@ -6076,6 +6769,15 @@ export function registerRoster(on: On, options: Options): void {
   }).catch(($, e) => failCarrier(e, CLAUDE_CARRIER_RESULT))
 
   on('turn.step', async function* ($, e, next) {
+    // D1 fix round 1 (D2-9): a turn whose step this hook saw, whatever it answered. Fix round 2: any
+    // turn whose owner is recorded. The whole-branch fix (WB-5): only its step 0 counts, so a turn
+    // whose first step the stand-in model may have taken is the one exposure, though a later step
+    // came here.
+    if (typeof e.turnId === 'string' && e.index === 0 && turnOwners.has(e.turnId)) steppedTurns.add(e.turnId)
+    // The safety fix (S-1): a step that names an agent, in a turn whose start named none, makes the
+    // turn that agent's, before any await. S-3: a step 0 settles its agent's first exposure.
+    noteStepOwner(e)
+    if (e.index === 0) noteStepSeen(e)
     try {
       return yield* stepOf()
     } finally {
@@ -6084,6 +6786,30 @@ export function registerRoster(on: On, options: Options): void {
     }
 
     async function* stepOf(): Step {
+      // D1 (design 5.3): a step of a turn refused before any binding is refused again (a re-entry).
+      const refused = refusedSteps.get(refusedKey(e))
+      if (refused !== undefined) return yield* refuseStep($, e, refused, 'refusedTurn')
+      const owner = stepOwnerOf(e)
+      // The whole-branch fix (WB-2): a step that names another agent than the one its turn's start
+      // named is no one's: refused, and the contract is broken (`stepShape`).
+      if (owner.kind === 'conflict') return yield* refuseStep($, e, STEP_OWNER_CONFLICT, "a step named another agent than its turn's start", 'stepShape')
+      // D1, `core-swap-step`'s check: a step that carries an agent id, of an agent not known to be
+      // another's, has the shape the mod reads, or fails its turn and turns core swap off. The
+      // whole-branch fix (WB-3): so does a step with neither id while a subagent's turn is live.
+      if (owner.kind === 'ambiguous' || (e.agentId !== undefined && !(typeof e.agentId === 'string' && notRoster.has(e.agentId)))) {
+        const problem = stepShapeProblem(e)
+        if (problem !== undefined) return yield* refuseStep($, e, stepShapeRefusal(problem), `a step came in another shape: ${problem}`, 'stepShape')
+        noteCoreSwapCheck('stepShape', 'checked', 'a step came in the shape the mod reads')
+      }
+      // D1, a missing agent id: a step with none, of a turn a subagent started (its `turn.start`
+      // named it), is that agent's (`stepOwnerOf`), never the main loop's. Fix round 2 (D2-12): at
+      // every step, not only the first. It goes on only when that agent is recorded native.
+      if (e.agentId === undefined && (owner.kind === 'agent' || (e.index === 0 && (turnTexts.has(e.turnId) || endedTurns.has(e.turnId))))) {
+        if (e.index === 0) takeTurnText(e.turnId)
+        if (nativeVerdict(ownerEvidence(owner)).isNative && owner.kind === 'agent') return yield* next(e)
+        if (e.index === 0) return yield* refuseStep($, e, STEP0_NO_AGENT_ID, "a subagent's first step came with no agent id", 'spawnBinding')
+        return yield* refuseStep($, e, STEP_NO_AGENT_ID, "a later step of a subagent's turn came with no agent id", 'stepShape')
+      }
       // Merge task, part 3: step zero takes its turn's text before any await, once; a later step,
       // a refusal and a throw find nothing left to retire.
       const turnText = e.index === 0 ? takeTurnText(e.turnId) : undefined
@@ -6095,7 +6821,9 @@ export function registerRoster(on: On, options: Options): void {
       // step's reads is one its create must see.
       const endsAtStep = sessionEndCount()
       const found = await rosterAgentOf($, e, turnText)
-      if (found === undefined) return yield* next(e)
+      // D1 fix round 1: the step goes on only on `nativeVerdict`'s word.
+      if ('isNative' in found) return found.isNative ? yield* next(e) : yield* refuseStep($, e, STEP_UNOWNED, found.why)
+      if ('refused' in found) return yield* refuseStep($, e, found.refused, found.why, found.fail)
       if (!('reloaded' in found) && e.index === 0) found.endsAtStep = endsAtStep
       if ('reloaded' in found) {
         // The words of the type the agent is listed with (claude-pool step 5, Task 3, B1).
@@ -6340,8 +7068,34 @@ export function registerRoster(on: On, options: Options): void {
   // flight; when Claude Code reports the agent `killed`, its Codex agent is parked too (M2c Task 4),
   // detached, so `next(e)` never waits for that park. The turn ends whatever this hook does.
   on('turn.complete', async ($, e, next) => {
+    // D1 fix round 1 (D2-9; design §6): off the pin, a subagent's turn that ends, not aborted, with
+    // no step this hook saw was never seen by `turn.step`: the stand-in model may have taken its step
+    // on the main session's account. That is the one exposure the design accepts: core swap turns
+    // off for the process, as a failed check does. Fix round 2: the owner is `stepOwnerOf`'s, from
+    // the turn's own start, so a turn whose spawn has not replied yet counts; only an agent recorded
+    // native does not.
+    // The whole-branch fix: the owner is the one the turn's start recorded, which a conflicting id
+    // does not override (WB-2), and the turn counts as seen only when its step 0 was (WB-5).
+    // Safety fix round 2 (S-6): a turn whose start named no agent and whose end names one is that
+    // agent's, by S-1's rule (the stronger evidence wins). A turn whose start this process never saw
+    // stays the main loop's (named limit NL-5), as `stepOwnerOf` reads it.
+    const recorded = typeof e.turnId === 'string' ? turnOwners.get(e.turnId) : undefined
+    const owner = typeof recorded === 'string' ? recorded : recorded === MAIN_TURN && typeof e.agentId === 'string' ? e.agentId : undefined
+    const isStepped = typeof e.turnId === 'string' && steppedTurns.has(e.turnId)
+    // Safety fix round 3 (S-6): exit (c) takes only an agent the turn's start recorded. An agent named
+    // only at the end, or set by a step whose step 0 was not seen, frees nothing. (A bound step 0
+    // marks the turn stepped, and its step 0 has freed the slot already.)
+    const startOwner = typeof recorded === 'string' && typeof e.turnId === 'string' && !stepOwnedTurns.has(e.turnId) ? recorded : undefined
+    const isUnstepped = owner !== undefined && !nativeVerdict({ agentId: owner }).isNative && !isStepped && e.reason !== 'aborted' && !isPin(currentEngineVersion())
+    endTurnOwner(e.turnId)
     // Merge task, part 3: a turn's text that no step took ends with its turn, before any await.
     turnTexts.delete(e.turnId)
+    // The safety fix (S-3), round 2: a turn end credits the exposure slot nothing, but for one case
+    // (exit c): a turn of the agent that ended aborted with no step 0 ran no step, and a new turn of
+    // it would be a resume, which claims again. A spawn that waits reads core swap, which
+    // `failShape` turns off before its first await.
+    if (startOwner !== undefined && !isStepped && e.reason === 'aborted') noteExposureSeen(startOwner)
+    if (isUnstepped) await failShape($, 'stepShape', UNSTEPPED_WHY)
     // The probe reads `$.agent.list()` first, before any broker call or deny flush (M2c Task 1), and
     // logs what it read only after the mod's own work, so nothing else of it runs before the
     // Interrupt (Task 1 review, M3).

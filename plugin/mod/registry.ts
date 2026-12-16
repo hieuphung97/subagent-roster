@@ -18,7 +18,10 @@
 //   (`checkOnlyWhereMeasured`: the auto-session card's `model-step-ask-card`), since such a check
 //   cannot decide a version the capability is not measured on; it keeps its list. Core swap's
 //   `session-version` has a check from V2 Task 6's fix round 1 (`sessionVersionReply`) and keeps its
-//   list until V2's Task 3 empties it; the list decides nothing meanwhile. A capability is
+//   list until V2's Task 3 empties it; the list decides nothing meanwhile.
+//   D1 (design 5.3) gave the other four core swap entries their in-use checks (`stepShape`,
+//   `spawnBinding`, `agentToolFields`, `foreignAgent`), so every core swap entry is decided by its
+//   check on every version. A capability is
 //   `measured` on a version only when every dependency that decides it with no run-time check, or
 //   with such a check, lists that version (`measuredOn`); one whose every deciding dependency has a
 //   check that decides is measured on no version, and its check alone moves its state. V2 deleted the entries
@@ -87,10 +90,33 @@ export type CapabilityId = 'approvalRelay' | 'autoSwitch' | 'autoCard' | 'denyMi
  *   unreadable, and the gate then turns core swap off. Core swap is the gate's, so no capability
  *   state moves; `/roster doctor` shows the result.
  *
+ * Core swap's four in-use checks (D1, design 5.3). Each runs where its dependency is used, on every
+ * version. A shape check that fails is a broken engine contract: it fails that turn or call with the
+ * reason and turns core swap off for the process (`link.ts` `failCoreSwap`); the next Agent call is
+ * refused under Pool and runs natively only when the routing choice was read as native (V2's M3-3).
+ * Agents already routed, and their steps, stay the mod's. `/roster doctor` shows each result.
+ * - `stepShape`: core swap's `core-swap-step`. A step of an agent the mod may own has a non-empty
+ *   string `agentId`, a string `turnId` and a whole `index` from 0. Another shape fails the turn
+ *   (`roster.ts` `stepShapeProblem`).
+ * - `spawnBinding`: core swap's `spawn-binding`. A step 0 binds to its spawn by today's rules. A
+ *   step 0 of an agent listed with a Roster type, while no spawn of its engine is on record, fails
+ *   its turn and the check. An ambiguous binding refuses that turn only and fails nothing (D1,
+ *   design 5.3, Control's call). A step 0 with no agent id on a subagent's turn, or listed with a
+ *   type that is not a string, fails the check too. A step 0 whose agent is not listed, or whose
+ *   list read throws, is refused and fails nothing: the mod cannot tell whose step it is.
+ * - `agentToolFields`: core swap's `agent-tool-fields`. An `agent.spawn` the mod routes has a
+ *   non-empty string `subagentType` and `tool_use_id`; a new spawn a string `prompt`; a resume a
+ *   non-empty string `agentId`; and `description` and `name`, when present, are strings. A missing or
+ *   mistyped one refuses the call with the reason and fails the check (`roster.ts`
+ *   `spawnFieldProblem`). Every other field passes untouched.
+ * - `foreignAgent`: core swap's `foreign-agent`. A resume of an agent this process has no record of
+ *   resolves its owner: the broker, the mark and the agent list. While the broker cannot be reached,
+ *   or the list cannot be read, the resume is refused with the reason; that fails nothing.
+ *
  * `toolCheckShape` has two consumers: the deny-rule mirror, and the WebFetch probe of the sandbox
  * and network translation, whose unknown answer is no allow and fails the translation (I2).
  */
-export type CheckId = 'settingsShape' | 'toolCheckShape' | 'noVerdictSentence' | 'handbackCanary' | 'killedStatusCanary' | 'toolListShape' | 'turnReasonCanary' | 'approveStepShape' | 'sessionVersionReply'
+export type CheckId = 'settingsShape' | 'toolCheckShape' | 'noVerdictSentence' | 'handbackCanary' | 'killedStatusCanary' | 'toolListShape' | 'turnReasonCanary' | 'approveStepShape' | 'sessionVersionReply' | 'stepShape' | 'spawnBinding' | 'agentToolFields' | 'foreignAgent'
 
 export type Capability = {
   readonly id: CapabilityId
@@ -288,9 +314,9 @@ export const DEPENDENCIES: readonly Dependency[] = [
     rows: [53, 95, 118, 123, 151],
     versions: DEPENDENCY_VERSIONS['core-swap-step'],
     basis: `live mod rows on 2.1.319, 2.1.321 (row 123) and 2.1.322 (row 151); Desktop 2.1.317 card steps (rows 110, 116); ${T2I_LIVE}; ${T7D_BINARY} (\`"turn.step"\`, \`agent.register\`, \`agent.offer\`, whose 2.1.325 offer list is first filtered by the managed \`strictPluginOnlyCustomization\`, which spares a plugin's agent but \`skills-dir\`'s, and the output-shape refusal); ${T7D_LIVE}` + V2_PIN,
-    check: null,
-    outcome: 'a version outside the tested minor turns core swap off, with the reason shown (decision 0001 §6)',
-    sites: ['roster.ts turn.step', 'roster.ts startRoster'],
+    check: 'stepShape',
+    outcome: 'a step in another shape fails its turn with the reason, and core swap is off for the process (D1, design 5.3)',
+    sites: ['roster.ts turn.step', 'roster.ts startRoster', 'roster.ts stepShapeProblem'],
   },
   {
     id: 'session-version',
@@ -312,9 +338,9 @@ export const DEPENDENCIES: readonly Dependency[] = [
     rows: [53],
     versions: DEPENDENCY_VERSIONS['spawn-binding'],
     basis: `live mod rows on each version (2.1.323: M2c Task 2i's live rows); ${T7D_BINARY} (\`"agent.spawn"\`); ${T7D_LIVE}` + V2_PIN,
-    check: null,
-    outcome: "a step 0 with no recorded spawn fails its turn: 'no spawn or message was recorded'",
-    sites: ['roster.ts rosterAgentOf'],
+    check: 'spawnBinding',
+    outcome: "a step 0 with no recorded spawn fails its turn: 'no spawn or message was recorded'; with no spawn of its engine on record, core swap is off for the process; an unknown step 0 is refused, never handed on (D1, design 5.3)",
+    sites: ['roster.ts rosterAgentOf', 'roster.ts turn.step'],
   },
   {
     id: 'agent-tool-fields',
@@ -324,9 +350,9 @@ export const DEPENDENCIES: readonly Dependency[] = [
     rows: [110, 122, 133],
     versions: DEPENDENCY_VERSIONS['agent-tool-fields'],
     basis: `live rows and card passes; the fields vary by feature flag, not by version (2.1.323: M2c Task 2i's live rows); ${T7D_BINARY} (\`run_in_background:\`, \`isolation:\`); ${T7D_LIVE}` + V2_PIN,
-    check: null,
-    outcome: "a missing name falls back to the engine's own name, a missing effort to the model's default (logged)",
-    sites: ['roster.ts tool.call Agent', 'steer.ts resolveAgent'],
+    check: 'agentToolFields',
+    outcome: "a field the mod needs to route or bind, missing or mistyped, refuses the call with the reason, and core swap is off for the process (D1, design 5.3); a missing name falls back to the engine's own name, a missing effort to the model's default (logged)",
+    sites: ['roster.ts tool.call Agent', 'roster.ts agent.spawn spawnFieldProblem', 'steer.ts resolveAgent'],
   },
   {
     id: 'foreign-agent',
@@ -336,8 +362,8 @@ export const DEPENDENCIES: readonly Dependency[] = [
     rows: [111, 127, 143, 162, 163],
     versions: DEPENDENCY_VERSIONS['foreign-agent'],
     basis: `card passes on 2.1.321 and the owner measurement on 2.1.322; 2.1.323: the plugin test kit's engine rows (roster.test.ts, an agent this process has no record of), M2c Task 2i; 2.1.325: a resume of an agent another process started reached the mod's \`agent.spawn\` live in M2c Task 7a's \`probe-handover-claim\` with both processes on 2.1.325 (row 216) and M2c Task 7c's unpinned takeover rows, and ${T7D_BINARY.slice('2.1.325: '.length)} (\`"agent.spawn"\`); ${T7D_LIVE}` + V2_PIN,
-    check: null,
-    outcome: "the turn fails closed with the 'another process' answer, and no broker call is made",
+    check: 'foreignAgent',
+    outcome: "the turn fails closed with the 'another process' answer, and no broker call is made; a resume whose owner cannot be resolved is refused with the reason (D1, design 5.3)",
     sites: ['roster.ts serveSpawn', 'roster.ts FOREIGN'],
   },
 
@@ -685,8 +711,9 @@ export function measuredOn(id: CapabilityId | 'coreSwap'): readonly string[] {
  */
 export function isDecidedByCheck(d: Dependency): boolean {
   if (d.check === null) return false
-  // Core swap's one checked entry, `session-version` (V2 Task 6, fix round 1): the gate reads the
-  // same reply its check reads, so the check decides it on every version.
+  // Core swap's checked entries: `session-version` (V2 Task 6, fix round 1), whose reply the gate
+  // reads as its check does, and the four in-use checks (D1, design 5.3). Each decides its entry on
+  // every version.
   if (d.capability === 'coreSwap') return true
   return capabilityOf(d.capability).checkOnlyWhereMeasured !== true
 }
@@ -872,7 +899,7 @@ export const CODEX_DEPENDENCIES: readonly CodexDependency[] = [
     versions: MEASURED_CODEX_VERSIONS,
     basis: "row 12 and the trust rows of M2a Task 6, on 0.167.0; S1-W2a-1 repeated row 187's `config/read` reading on the pinned 0.170.0 (no `[projects]` table, and one entry; `includeLayers` false and true) and got the same answers; on 0.172.0 only the schema is read (`config.projects` unchanged), and the reading is Control's live row; V2's re-pin repeated row 187's `config/read` reading on 0.177.3 and on 0.172.0 (no `config.toml`, one with only `approval_policy`, one trusted `[projects]` entry and an empty `[projects]` table; `includeLayers` false and true), and both gave the same answers (`test/codex-schema/0.177.3/README.md`, step 1); V2's field table: `Config` drops `client_search_provider`, which the broker neither reads nor sets",
     check: 'projectsMap',
-    outcome: 'no readable map refuses the agent (403 project-trust-unresolved, naming a remedy); on a measured Codex a null map whose layers show no [projects] table reads as empty (remediation R3, measured on 0.167.0; the same shapes read on 0.170.0 by S1-W2a-1)',
+    outcome: 'no readable map refuses the agent (403 project-trust-unresolved, naming a remedy); on any Codex version a null map whose layers show no [projects] table reads as empty, decided by the shape of the answer (remediation R3, measured on 0.167.0; the same shapes read on 0.170.0 by S1-W2a-1; D1, bug #139: never by the version)',
     sites: ['broker trust.rs check', 'broker agents.rs trust'],
     decides: false,
   },

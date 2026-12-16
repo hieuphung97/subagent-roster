@@ -23,6 +23,8 @@ let ready: BrokerLink | undefined
 let sessionHash: string | undefined
 // The gate's `coreSwap` as read at `session.start`; off until then.
 let coreSwapOn = false
+// Why one of core swap's in-use checks failed in this process (D1, design 5.3); undefined while none did.
+let coreSwapFailure: string | undefined
 // The engine version `session.start` read, for checks that are pinned per version.
 let engineVersion = ''
 // What the mod keeps of Claude's sandbox-enabled reading on a version whose reading it mirrors from
@@ -49,8 +51,36 @@ export function currentLink(): BrokerLink | undefined {
 /** How long a call to the spawn hook waits for the mod's start at most (issue #126): 5 s, V1's `ADOPTION_WAIT_MS`. */
 export const START_WAIT_MS = 5_000
 
+/**
+ * Whether core swap is on: the gate's verdict, unless one of core swap's in-use checks failed in
+ * this process (`failCoreSwap`; D1, design 5.3).
+ */
 export function isCoreSwapOn(): boolean {
-  return coreSwapOn
+  return coreSwapOn && coreSwapFailure === undefined
+}
+
+/**
+ * Why one of core swap's in-use checks failed in this process (D1, design 5.3), or undefined. It
+ * lasts for this load of the mod: no session start and no later check clears it.
+ */
+export function coreSwapFailed(): string | undefined {
+  return coreSwapFailure
+}
+
+/**
+ * A shape check of core swap failed (a broken engine contract; D1, design 5.3): core swap is off
+ * for the rest of this load of the mod, with the reason. The first reason stays. Returns whether
+ * this call turned it off. Agents already routed are not touched here: their steps stay the mod's.
+ */
+export function failCoreSwap(why: string): boolean {
+  if (coreSwapFailure !== undefined) return false
+  coreSwapFailure = why
+  return true
+}
+
+/** Unit tests only: forget a failure of core swap's in-use checks. */
+export function resetCoreSwapFailureForTests(): void {
+  coreSwapFailure = undefined
 }
 
 /** Sets the gate's verdict, from a start of this instance or a unit test's call. */

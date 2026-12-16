@@ -4,11 +4,12 @@
 export type RosterCapability = 'coreSwap'
 
 /**
- * Why a capability is on or off: the version is in the tested range, the pinned Claude Code (the
- * floor, V2); newer than that, patch, minor or major (on, with one line: not checked on this
- * version; decision 0007 §1); below the floor; unreadable; or the range does not read.
+ * Why a capability is on or off: the version is in the tested range, the pinned Claude Code (V2);
+ * newer than that, patch, minor or major (on, with one line: not checked on this version; decision
+ * 0007 §1); older than that down to the hard floor (on, with the same line; D1); below the hard
+ * floor; unreadable; or the range does not read.
  */
-export type RosterGateReason = 'in-range' | 'newer' | 'below' | 'unreadable' | 'bad-range'
+export type RosterGateReason = 'in-range' | 'newer' | 'older' | 'below' | 'unreadable' | 'bad-range'
 
 /** The gate's verdict on one capability. */
 export type RosterVerdict = {
@@ -19,6 +20,8 @@ export type RosterVerdict = {
   reason: RosterGateReason
   /** The tested range as drawn, floor to top: the pin twice, `2.1.346–2.1.346` (V2). */
   tested: string
+  /** The lowest version admitted: the hard floor (D1), or the floor a replay of an older gate gave. */
+  floor: string
 }
 
 /** What the gate read and decided. */

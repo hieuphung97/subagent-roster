@@ -832,8 +832,8 @@ export type CodexState = {
    */
   relay: CodexClass
   /**
-   * The protocol-subset fingerprint against the measured Codex: `measured`, `checked`,
-   * `failed` or `unverified`.
+   * The compatible check of the Codex binary's protocol subset: `measured` (a measured
+   * version), `checked` (its schema serves the pinned subset), `failed` or `unverified`.
    */
   subset: string
   /**
@@ -876,8 +876,8 @@ export type CodexStateEvent = {
    */
   relay: CodexClass
   /**
-   * The protocol-subset fingerprint against the measured Codex: `measured`, `checked`,
-   * `failed` or `unverified`.
+   * The compatible check of the Codex binary's protocol subset: `measured` (a measured
+   * version), `checked` (its schema serves the pinned subset), `failed` or `unverified`.
    */
   subset: string
   /**
@@ -1098,10 +1098,13 @@ export type ErrorBody = {
    * runs on the system ChatGPT account found that account at a usage limit that has not
    * passed; nothing was started and no other account was tried; `untilMs` holds the reset and
    * `otherAccounts` whether the pool holds another ChatGPT account that is switched on; A5a);
-   * `codex-too-old` (403: a Codex create found the app-server it would run on older than the
-   * pinned Codex, or its `initialize.userAgent` named no readable version; the text names the
-   * version as read, or "an unreadable version", the pin and the update command; no thread
-   * was started; V2); for a Codex create that names a model or an
+   * `codex-too-old` (403: V2's refusal of a Codex older than the pin; a broker since D1 never
+   * sends it, and it stays so that an older mod still reads it); `codex-incompatible` (403: a
+   * Codex create, turn or move found that the app-server it would run on does not serve the
+   * protocol subset the broker uses, each method and field with a compatible type, or that its
+   * schema could not be generated; the text and `safe` name the first missing method or field,
+   * or that the schema could not be generated; no thread was started and no turn ran; a refused
+   * turn parks the agent; D1); for a Codex create that names a model or an
    * effort (decision 0009, way H; pane plan, Task P6), `codex-model-invalid` (400: the name is
    * not 1 to 128 characters of ASCII letters, digits and `. - _ : / @ +` with a letter or a digit
    * first; never echoed), `codex-models-unreadable` (503: no

@@ -2,16 +2,20 @@
 // registry (`registry.ts`) reads, for this process:
 // - `measured`: the running Claude Code version is one every deciding dependency with no run-time
 //   check was measured on (an entry with a check lists no version: its check decides; V2 Task 4);
-// - `checked`: its run-time check passed in this process (only from `assumed` or `unverified`);
-// - `assumed`: neither, on a release version at or above the floor (decision 0007 §1);
-// - `unverified`: neither, on a version below the floor or one that does not read;
+// - `checked`: its run-time check passed in this process (only from `assumed` or `unverified`), and
+//   no other check of the capability holds a failure (D1: each check keeps its own result);
+// - `assumed`: neither, on a release version at or above the hard floor (`HARD_FLOOR`; decision
+//   0007 §1, D1);
+// - `unverified`: neither, on a version below the hard floor; and on a version that does not read
+//   as `major.minor.patch`, whatever passed (D1);
 // - `failed`: its check, or an in-use canary, disagreed, or the registry records its reading failed
 //   on this version. A failure wins over every other state.
 //
 // What each class does:
-// - safety: acts when `measured` or `checked`, and also when `assumed`, except the approval relay
-//   and the auto-session card, which never act on a version they were not measured on; otherwise
-//   it takes its fail-closed outcome, visibly (`canAct` is false, and the caller says why);
+// - safety: acts when `measured` or `checked`; under `assumed` only on the pin (D1, design 5.2),
+//   and there never the approval relay or the auto-session card, which never act on a version they
+//   were not measured on; otherwise it takes its fail-closed outcome, visibly (`canAct` is false,
+//   and the caller says why);
 // - cost: runs unless `failed`, labelled "not yet tested on this version" while `assumed` or
 //   `unverified`;
 // - render: always runs.
@@ -43,12 +47,13 @@ import type { EngineInterface } from 'claude-code'
 import { eventLog, type RosterAgent } from './agent'
 import { probeStatusWords } from './approvestep'
 import { writeLine } from './eventlog'
-import { compareVersions, describeVerdict, evaluate, isEnabled, parseVersion, statusLine, TESTED, type VersionCheck } from './gate'
-import { brokerDownLine, currentEngineVersion } from './link'
+import { compareVersions, describeVerdict, evaluate, isEnabled, isPin, parseVersion, statusLine, TESTED, type VersionCheck } from './gate'
+import { brokerDownLine, coreSwapFailed, currentEngineVersion } from './link'
 import { sessionBlock } from './pair'
 import type { RosterGate } from '../types/index.d.ts'
 import { CAPABILITIES, capabilityOf, CODEX_DEPENDENCIES, codexCapabilityOf, DEPENDENCIES, dependenciesOf, failureOn, isDecidedByCheck, measuredOn, passSignalVersions, type Capability, type CapabilityId, type CheckId } from './registry'
 import { applyReport, CODEX_TOAST_MS, codexChangeLine, codexRowStates, codexStateOf, codexStatusWords, codexView } from './codex'
+import { HARD_FLOOR } from './versions.gen'
 
 /** The prefix the mod's own toast texts open with. */
 const TOAST_PREFIX = 'Subagent Roster: '
@@ -102,6 +107,73 @@ export function noteVersionCheck(r: VersionCheck): void {
   results.set('coreSwap:sessionVersionReply', { state: r.state, why: r.why })
 }
 
+/** Core swap's four in-use checks (D1, design 5.3; `registry.ts`). */
+export type CoreSwapCheck = 'stepShape' | 'spawnBinding' | 'agentToolFields' | 'foreignAgent'
+
+/**
+ * Keeps one of core swap's in-use check results for `/roster doctor` (D1, design 5.3). A failure
+ * stays: a later pass does not hide it. Core swap's own state is the gate's and `link.ts`
+ * `failCoreSwap`'s, not a capability state here.
+ */
+export function noteCoreSwapCheck(check: CoreSwapCheck, state: 'checked' | 'failed', why: string): void {
+  const key = `coreSwap:${check}`
+  if (state === 'checked' && results.get(key)?.state === 'failed') return
+  results.set(key, { state, why })
+}
+
+/**
+ * The words of core swap turning off for the process (D1 fix round 1, D2-10). A pure function, so
+ * a test can name them.
+ */
+export function coreSwapOffLine(check: CoreSwapCheck, why: string): string {
+  return `Subagent Roster: core swap is now off in this Claude Code process, because its ${check} check failed (${why}). No Roster agent starts here until Claude Code restarts. Agents already running go on.`
+}
+
+/**
+ * Tells the person once that core swap turned off for the process (decision 0003 §3's process
+ * change; D1 fix round 1, D2-10): the event log's line and the change toast. Its caller calls it
+ * only for the first failure. Never throws.
+ */
+export async function announceCoreSwapFailed($: EngineInterface, check: CoreSwapCheck, why: string): Promise<void> {
+  const line = coreSwapOffLine(check, why)
+  await writeLine($, eventLog, { t: 'coreSwapOff', check, why, version: currentEngineVersion() }).catch(() => undefined)
+  // The whole-branch fix (WB-7): the status line says core swap is off from now on.
+  redrawStatus($)
+  try {
+    $.ui.toast(toastText(line, await toastSurfaces($)), { timeoutMs: CHANGE_TOAST_MS })
+  } catch {
+    // Announcing never fails the hook that found the failure.
+  }
+}
+
+/**
+ * The words of core swap off because one of its checks failed in this process (`failCoreSwap`'s
+ * reason, `<check>: <why>`), for the status line and the pane (the whole-branch fix, WB-7).
+ */
+export function coreSwapFailedWords(failure: string): string {
+  return `core swap off in this Claude Code process: its ${failure.replace(/^(\w+): /, '$1 check failed: ')}. No Roster agent starts here until Claude Code restarts`
+}
+
+/**
+ * Whether core swap is on now for the report (the whole-branch fix, WB-7): the gate's verdict, and
+ * no in-use check failed in this process. The status line, the pane and the matrix read this, not
+ * the version verdict alone.
+ */
+export function isCoreSwapOnNow(g: RosterGate | null): boolean {
+  return g !== null && isEnabled(g, 'coreSwap') && coreSwapFailed() === undefined
+}
+
+/** The words of core swap turned off by a failed check in this process (`coreSwapFailedWords`), or undefined. */
+export function coreSwapFailedNow(): string | undefined {
+  const failure = coreSwapFailed()
+  return failure === undefined ? undefined : coreSwapFailedWords(failure)
+}
+
+/** A core swap check's kept result (`noteCoreSwapCheck`), or undefined while it has not run. */
+export function coreSwapCheckResult(check: CoreSwapCheck): { readonly state: 'checked' | 'failed'; readonly why: string } | undefined {
+  return results.get(`coreSwap:${check}`)
+}
+
 /** Unit tests only: forgets every check result of this module instance. */
 export function resetCapabilitiesForTests(): void {
   overrides.clear()
@@ -115,23 +187,24 @@ function versionNow(version?: string): string {
 
 /**
  * A capability's state on the running version (or the one given), in this order: a failure in
- * this process, a failure the registry records on this version, measured, checked, then `assumed`
- * on a release version at or above the floor (read by `parseVersion`, so a development build or
- * any other spelling stays `unverified`). Measured needs the version in `measuredOn` and every
- * run-time check that decides one of the capability's entries passed in this process
- * (`isMeasuredHere`).
+ * this process; `unverified` on a version that does not read as `major.minor.patch` (`parseVersion`:
+ * a development build or any other spelling), whatever passed (D1); a failure the registry records
+ * on this version; measured; checked; then `assumed` on a release version at or above the hard
+ * floor (`HARD_FLOOR`; D1). Measured needs the version in `measuredOn` and every run-time check that
+ * decides one of the capability's entries passed in this process (`isMeasuredHere`).
  */
 export function stateOf(id: CapabilityId, version?: string): CapabilityState {
   const o = overrides.get(id)
   if (o?.state === 'failed') return 'failed'
   const v = versionNow(version)
+  const parsed = parseVersion(v)
+  if (parsed === null) return 'unverified'
   // A reading measured to fail on this version (the registry's `failedOn`; the Task 5 remediation).
   if (failureOn(id, v) !== undefined) return 'failed'
   if (isMeasuredHere(id, v)) return 'measured'
   if (o?.state === 'checked') return 'checked'
-  const parsed = parseVersion(v)
-  const floor = parseVersion(TESTED.coreSwap.min)
-  if (parsed !== null && floor !== null && compareVersions(parsed, floor) >= 0) return 'assumed'
+  const floor = parseVersion(HARD_FLOOR)
+  if (floor !== null && compareVersions(parsed, floor) >= 0) return 'assumed'
   return 'unverified'
 }
 
@@ -163,20 +236,20 @@ export function whyOf(id: CapabilityId, version?: string): string {
   return on.length === 0 ? 'measured on no version yet' : `measured on ${inWords(on)}, not on ${shown}`
 }
 
-/** The safety capabilities that never act under `assumed`: they act only where measured (or checked). */
+/** The safety capabilities that never act under `assumed`, the pin included: they act only where measured (or checked). */
 const NOT_ON_ASSUMED: readonly CapabilityId[] = ['approvalRelay', 'autoCard']
 
 /**
- * Whether the capability acts: safety when `measured` or `checked`, and under `assumed` unless it
- * is the approval relay or the auto-session card (decided here, after `stateOf`); cost unless
- * `failed`; render always.
+ * Whether the capability acts: safety when `measured` or `checked`, and under `assumed` only on the
+ * pin (`isPin`; D1, design 5.2), and there not the approval relay or the auto-session card (decided
+ * here, after `stateOf`); cost unless `failed`; render always.
  */
 export function canAct(id: CapabilityId, version?: string): boolean {
   const s = stateOf(id, version)
   switch (capabilityOf(id).class) {
     case 'safety':
       if (s === 'measured' || s === 'checked') return true
-      return s === 'assumed' && !NOT_ON_ASSUMED.includes(id)
+      return s === 'assumed' && isPin(versionNow(version)) && !NOT_ON_ASSUMED.includes(id)
     case 'cost':
       return s !== 'failed'
     case 'render':
@@ -211,6 +284,10 @@ export function fullStatusLine(g: RosterGate | null): string {
   // With core swap off no Roster agent runs, so no capability is named as running or checked: the
   // gate's words say it all (remediation M3).
   if (g === null || !isEnabled(g, 'coreSwap')) return line
+  // The whole-branch fix (WB-7): a check that failed in this process turned core swap off; its
+  // words, with the reason, stand in for the version verdict's.
+  const failed = coreSwapFailedNow()
+  if (failed !== undefined) return `Subagent Roster: ${failed}`
   const segment = capabilitySegment(g.version)
   // The approve step probe, a measurement option that denies every relayed approval while on, is
   // named whenever it is on (the Task 2g review's M4). "Codex X not yet tested" sits beside the
@@ -236,7 +313,11 @@ export function fullStatusLine(g: RosterGate | null): string {
  */
 export function needsLine(g: RosterGate | null, notice?: string): string | undefined {
   const parts: (string | undefined)[] = g === null ? ['version not read yet; every capability is off'] : g.verdicts.filter((v) => !v.isEnabled).map((v) => describeVerdict(g, v))
-  if (g !== null && isEnabled(g, 'coreSwap')) {
+  // The whole-branch fix (WB-7): core swap off after a failed check is a need, with the reason;
+  // nothing that needs core swap on is said beside it.
+  const failed = g !== null && isEnabled(g, 'coreSwap') ? coreSwapFailedNow() : undefined
+  if (failed !== undefined) parts.push(failed)
+  else if (g !== null && isEnabled(g, 'coreSwap')) {
     parts.push(failedSegment(g.version))
     const codex = codexView()
     const isCodexNeed = codex !== undefined && ((codex.version === undefined && codex.answered) || codexRowStates().includes('failed'))
@@ -344,16 +425,33 @@ export function isReached(id: CapabilityId, version?: string): boolean {
 }
 
 /**
- * A run-time check passed. A non-sticky failure (the settings shape) is cleared by it; a sticky one
- * (an in-use canary) is not. Never throws.
+ * A run-time check passed. A non-sticky failure (the settings shape) of the same check is cleared by
+ * it; a sticky one (an in-use canary) is not. Each check keeps its own result (D1, design 5.5): while
+ * another check of the capability holds a failure, the capability stays failed, with that check's
+ * reason. Never throws.
  */
 export async function markChecked($: EngineInterface, id: CapabilityId, check: CheckId, why: string, a?: RosterAgent): Promise<void> {
   const from = stateOf(id)
   results.set(`${id}:${check}`, { state: 'checked', why })
   const o = overrides.get(id)
   if (o?.state === 'failed' && o.isSticky) return
+  const other = otherFailure(id, check)
+  if (other !== undefined) {
+    // A sticky failure always holds the override, so another check's failure here is not sticky.
+    overrides.set(id, { state: 'failed', why: other.why, isSticky: false, check: other.check })
+    return
+  }
   overrides.set(id, { state: 'checked', why, isSticky: false, check })
   await announce($, id, from, why, a, true)
+}
+
+/** Another check's latest result for `id` that is a failure, or undefined: the first in the order the checks ran. */
+function otherFailure(id: CapabilityId, check: CheckId): { check: CheckId; why: string } | undefined {
+  for (const [key, r] of results) {
+    const [cap, c] = key.split(':') as [string, CheckId]
+    if (cap === id && c !== check && r.state === 'failed') return { check: c, why: r.why }
+  }
+  return undefined
 }
 
 /**
@@ -513,7 +611,7 @@ export function matrixLine(r: MatrixRow): string {
 /**
  * `/roster doctor`: the registry checked against this process's Claude Code version, one line per
  * dependency (measured here or not, its rows, its run-time check and what this process found), then
- * the version lists: the gate's floor, the pinned version (V2 Task 3), with the
+ * the version lists: the gate's hard floor (D1), the pinned version (V2 Task 3), with the
  * versions the core-swap dependencies were measured on, and the approval relay's pin (`pinned`, `PASS_SIGNAL_VERSIONS`, which the caller
  * passes: relay.ts imports this module) against the pass sentence's.
  */
@@ -568,7 +666,7 @@ export function codexDoctorLines(): string[] {
 export function agreementLines(pinned?: readonly string[]): string[] {
   const swap = measuredOn('coreSwap')
   const sorted = [...swap].sort((a, b) => compareSpelled(a, b))
-  const lines = [`Version lists: the gate admits Claude Code from the floor ${TESTED.coreSwap.min}, the pinned version; the core-swap dependencies were measured on ${inWords(sorted)}.`]
+  const lines = [`Version lists: the gate admits Claude Code from the hard floor ${HARD_FLOOR}, and the pinned version is ${TESTED.coreSwap.max}; the core-swap dependencies were measured on ${inWords(sorted)}.`]
   if (pinned !== undefined) {
     const pass = passSignalVersions()
     const same = pinned.length === pass.length && pinned.every((x) => pass.includes(x))
