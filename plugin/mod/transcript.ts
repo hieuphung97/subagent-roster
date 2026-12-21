@@ -214,7 +214,7 @@ export function isStepText(line: string): boolean {
  * `seq`, and its labels, reason word and reset. For the person's eyes only.
  */
 export type AccountNotice = { seq: number } & (
-  | { kind: 'moved'; from: string; to: string; turnId?: string; resetsAtMs?: number; reason?: string }
+  | { kind: 'moved'; from: string; to: string; turnId?: string; resetsAtMs?: number; reason?: string; systemAccount?: true }
   | { kind: 'skipped'; label: string; reason: string; resetsAtMs?: number; error?: string; feature?: string; why?: string }
 )
 
@@ -802,7 +802,9 @@ function accountNotice(type: string, seq: number, data: Record<string, unknown>)
     const turnId = str(data.turnId)
     // Task 8: `ineligible` when the old folder did not offer the agent's model.
     const reason = str(data.reason)
-    return { seq, kind: 'moved', from, to, ...(turnId === undefined ? {} : { turnId }), ...reset, ...(reason === undefined ? {} : { reason }) }
+    // A3a (design 5.5): the broker's mark of a move onto the system ChatGPT account; only `true` counts.
+    const mark = data.systemAccount === true ? { systemAccount: true as const } : {}
+    return { seq, kind: 'moved', from, to, ...(turnId === undefined ? {} : { turnId }), ...reset, ...(reason === undefined ? {} : { reason }), ...mark }
   }
   const label = str(data.label)
   const reason = str(data.reason)

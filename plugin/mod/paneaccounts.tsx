@@ -87,9 +87,14 @@
 // record. Both facts are drawn. `label` carries the account's key: it is never drawn. A 64-bit time
 // arrives as a decimal string and is parsed by `msOf`, never drawn raw.
 //
+// L1a, Task 6 (design 6.3): an account at its limit draws its reset when `limitUntilMs` gives one
+// ("limit · resets HH:MM", open "limit reached, resets at HH:MM"); with only a retry mark
+// (`retryUntilMs`) "limit · retry HH:MM", open "limit reached, retry at HH:MM" (the owner's words,
+// item 4); with neither time "limit reached". A retry time is never drawn as a reset.
+//
 // The presses (Task P4): an open account offers, in this order and each by today's rule, "Sign in
-// again…" (`panesignin.tsx`'s `againAction`: not for a system entry), `Move up`, `Move down`, `Turn
-// off` or `Turn on`, `Remove…` (not for the system Codex home), `Clear` (a refused record only), and
+// again…" (`panesignin.tsx`'s `againAction`: not for a system entry), `Move up`, `Move down` (A3a,
+// design 5.3: neither on the system entry, nor across it; `canMove`), `Turn off` or `Turn on`, `Remove…` (not for the system Codex home), `Clear` (a refused record only), and
 // always the way back ("← Accounts", first; design round 2, K1). `pressOf` turns one press into at
 // most one write (`AccountWrite`), sent by `pane.tsx` through `paneclient.ts`'s write calls with the key read from the accounts view. Remove
 // of an account that is on says "Turn it off first." and sends nothing; Remove of one that is off
@@ -242,7 +247,8 @@ export function stateWords(a: AccountView, all: readonly AccountView[]): string 
       break
     case 'limit': {
       const t = at(a.limitUntilMs)
-      words = t === undefined ? 'limit reached' : `limit reached, resets at ${t}`
+      const r = at(a.retryUntilMs)
+      words = t !== undefined ? `limit reached, resets at ${t}` : r !== undefined ? `limit reached, retry at ${r}` : 'limit reached'
       break
     }
     case 'signedOut':
@@ -289,7 +295,8 @@ export function shortState(a: AccountView, all: readonly AccountView[], nowMs?: 
       break
     case 'limit': {
       const t = resetAt(msOf(a.limitUntilMs), nowMs)
-      words = t === undefined ? 'limit reached' : joinFields(['limit', `resets ${t}`])
+      const r = resetAt(msOf(a.retryUntilMs), nowMs)
+      words = t !== undefined ? joinFields(['limit', `resets ${t}`]) : r !== undefined ? joinFields(['limit', `retry ${r}`]) : 'limit reached'
       break
     }
     case 'signedOut':
@@ -476,9 +483,22 @@ export type AccountWrite =
 /** What a press does: one write, a note (nothing sent), or the Remove confirm opened or closed. */
 export type PressOutcome = { write: AccountWrite } | { note: string } | { confirm: string | undefined }
 
-/** One vendor's accounts in the person's order. */
+/**
+ * One vendor's accounts in the person's order, the system entry last (A3a, design 5.3): this
+ * build's broker lists it last; an older broker's place for it is not followed. So the pane draws
+ * it last, and an order this mod sends names it last, which a broker of either build takes.
+ */
 function vendorList(view: AccountsView, vendor: string): AccountView[] {
-  return view.accounts.filter((a) => a.vendor === vendor).sort((x, y) => x.position - y.position)
+  return view.accounts.filter((a) => a.vendor === vendor).sort((x, y) => Number(x.system) - Number(y.system) || x.position - y.position)
+}
+
+/**
+ * Whether the account at `at` of `list` may move one place `up` or down (A3a, design 5.3): inside
+ * the list, never the system entry, and never across it. The broker refuses every other order.
+ */
+function canMove(list: readonly AccountView[], at: number, up: boolean): boolean {
+  const to = up ? at - 1 : at + 1
+  return at >= 0 && to >= 0 && to < list.length && !list[at]!.system && !list[to]!.system
 }
 
 /** Whether Remove of `a` takes the last extra Claude account while a Codex entry stays. */
@@ -569,9 +589,9 @@ export function pressOf(view: AccountsView, a: AccountView, kind: PressKind): Pr
   }
   switch (kind) {
     case 'up':
-      return at > 0 ? moved(at - 1) : { note: '' }
+      return canMove(list, at, true) ? moved(at - 1) : { note: '' }
     case 'down':
-      return at >= 0 && at < list.length - 1 ? moved(at + 1) : { note: '' }
+      return canMove(list, at, false) ? moved(at + 1) : { note: '' }
     case 'switch':
       return { write: { call: 'switch', label: a.label, enabled: !a.enabled } }
     case 'remove':
@@ -654,8 +674,8 @@ function actionRows(st: PaneStyle, view: AccountsView, a: AccountView, c: Accoun
   let remove
   let removeAt = 0
   if (c !== undefined) {
-    if (at > 0) acts.push(st.action(pressKey('up', a), 'Move up', () => c.press(a, 'up')))
-    if (at < list.length - 1) acts.push(st.action(pressKey('down', a), 'Move down', () => c.press(a, 'down')))
+    if (canMove(list, at, true)) acts.push(st.action(pressKey('up', a), 'Move up', () => c.press(a, 'up')))
+    if (canMove(list, at, false)) acts.push(st.action(pressKey('down', a), 'Move down', () => c.press(a, 'down')))
     acts.push(st.action(pressKey('switch', a), a.enabled ? 'Turn off' : 'Turn on', () => c.press(a, 'switch')))
     removeAt = acts.length
     if (!a.system) remove = st.action(pressKey('remove', a), 'Remove…', () => c.press(a, 'remove'))

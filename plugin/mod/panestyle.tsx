@@ -154,7 +154,7 @@ export function graphemes(text: string): string[] {
 function twoCells(c: string): boolean {
   if (EMOJI.test(c)) return true
   const n = c.codePointAt(0) ?? 0
-  return WIDE.some(([lo, hi]) => n >= lo && n <= hi)
+  return WIDE.some((r) => n >= r[0] && n <= r[1])
 }
 
 /** An emoji base that the emoji presentation selector (U+FE0F) after it draws as an emoji: `\p{Emoji}`. */

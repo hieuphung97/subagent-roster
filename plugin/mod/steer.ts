@@ -41,7 +41,7 @@
 import type { EngineInterface } from 'claude-code'
 
 import { agents, eventLog, logCall, resolveAgent, taskStopStops, wordsOf, type Creation, type RosterAgent } from './agent'
-import { call, describe } from './broker'
+import { callAgent, describe } from './broker'
 import type { Steer } from './contract.gen'
 import { writeLine } from './eventlog'
 import { currentLink } from './link'
@@ -193,7 +193,7 @@ export async function serveSendMessage<R>($: EngineInterface, e: SendEvent, next
       return { result: { success: false, message: `${PREFIX}: the broker is unavailable, so the message did not reach the ${w.agent}.` } }
     }
     const body: Steer = { text: message }
-    const r = await call($, link, 'POST', `/agents/${a.brokerId}/steer`, body)
+    const r = await callAgent($, link, 'POST', `/agents/${a.brokerId}/steer`, body, a.from)
     await logCall($, a, 'Steer', r, { to })
     if (r.kind === 'ok') {
       a.transcript.lines.push(`A message from the main conversation reached the running ${w.turn}: ${clip(message, 200)}`)
@@ -280,10 +280,10 @@ async function statusCanary($: EngineInterface, a: RosterAgent, status: string):
 }
 
 /** Why a status read after an abort stops the agent, before the agent's own state is read: `killed` only while the kill mapping acts. */
-function killWhy(status: string): string {
+function killWhy(a: RosterAgent, status: string): string {
   if (status !== 'killed') return `status ${status}`
   if (!canAct('stopKill')) return 'stop and kill mapping failed'
-  return hasSessionEnded() ? 'session ended' : 'killed'
+  return hasSessionEnded(a) ? 'session ended' : 'killed'
 }
 
 /** Whether a TaskStop of the agent is in progress (Task 5f.3, 5f.3b): it, not an abort, stops the agent. */
@@ -300,7 +300,7 @@ function stopWhy(a: RosterAgent, status: string): string {
   if (status !== 'killed') return `status ${status}`
   // The stop and kill mapping is a cost capability: off once it failed (decision 0003 §3).
   if (!canAct('stopKill')) return 'stop and kill mapping failed'
-  if (hasSessionEnded()) return 'session ended'
+  if (hasSessionEnded(a)) return 'session ended'
   if (a.isEnded || a.transcript.agentEnded !== undefined) return 'ended'
   if (a.stopInFlight === true) return 'stop in flight'
   if (a.endingStop !== undefined) return 'already stopping'
@@ -335,7 +335,7 @@ async function afterLostCreate($: EngineInterface, a: RosterAgent, creating: Cre
       park(canAct('park') ? 'park' : 'stop')
       return
     }
-    const r = await call($, link, 'POST', `/agents/${a.brokerId}/interrupt`)
+    const r = await callAgent($, link, 'POST', `/agents/${a.brokerId}/interrupt`, undefined, a.from)
     await logCall($, a, 'Interrupt', r, { reason: 'aborted', turnId })
   } catch {
     // Never throws: an unread landing is left to the session's end and the lease.
@@ -477,7 +477,7 @@ export async function parkAtContinuation($: EngineInterface, a: RosterAgent, cre
   // `force` (M2c Task 7e, A2 (b)): the read saw no continuation, but Claude Code no longer lists the
   // agent: the landing is parked, never left running unfollowed. Not where this instance's session
   // end began meanwhile (a removal: the session's end ends it).
-  if (!isUnlisted && (force === undefined || sessionEndCount() !== endsBefore || hasSessionEnded())) return false
+  if (!isUnlisted && (force === undefined || sessionEndCount() !== endsBefore || hasSessionEnded(a))) return false
   void (async () => {
     try {
       await creating.settled
@@ -569,7 +569,7 @@ export async function onTurnComplete($: EngineInterface, e: CompleteEvent, stopK
     await flush()
     const status = await listStatus($, a.agentId)
     await statusCanary($, a, status)
-    const why = killWhy(status)
+    const why = killWhy(a, status)
     if (why === 'killed') {
       // A recreate whose create is not sent yet reads the mark and never sends it (review finding
       // 2); one already sent keeps the hand-over: its landing is stopped.
@@ -601,7 +601,7 @@ export async function onTurnComplete($: EngineInterface, e: CompleteEvent, stopK
     // flight's branch; killed parks it, anything else interrupts it.
     if (isLostUnread(a) && stopKilled !== undefined) {
       const status = await listStatus($, a.agentId)
-      const isPark = killWhy(status) === 'killed' || status === 'unknown'
+      const isPark = killWhy(a, status) === 'killed' || status === 'unknown'
       void afterLostCreate($, a, LOST_SETTLED, isPark ? (how) => stopKilled(a, how) : undefined, e.turnId)
       await writeLine($, eventLog, { t: 'abort', agentId: a.agentId, turnId: e.turnId, interrupt: false, why: 'lost create', status })
       return
@@ -629,7 +629,7 @@ export async function onTurnComplete($: EngineInterface, e: CompleteEvent, stopK
       await writeLine($, eventLog, { t: 'abort', agentId: a.agentId, turnId: e.turnId, interrupt: false, why: 'no Codex agent' })
       const status = await listStatus($, a.agentId)
       await statusCanary($, a, status)
-      let why = killWhy(status)
+      let why = killWhy(a, status)
       let decision = 'interrupt-only'
       // A2 (a) (the re-review's a2-a4-lifecycle F1): Claude Code no longer lists the agent before its
       // create was sent (a continuation, or a list that cannot be read): the create is never sent,
@@ -685,7 +685,7 @@ export async function onTurnComplete($: EngineInterface, e: CompleteEvent, stopK
   await flush()
   // 3. The Interrupt. The status read beside it is logging only: whether Claude Code already
   //    reports the agent `killed` when `turn.complete` fires (row 126).
-  const interrupting = call($, link, 'POST', `/agents/${a.brokerId}/interrupt`)
+  const interrupting = callAgent($, link, 'POST', `/agents/${a.brokerId}/interrupt`, undefined, a.from)
   void listStatus($, a.agentId).then((status) => writeLine($, eventLog, { t: 'statusAtFire', agentId: a.agentId, turnId: e.turnId, status }))
   const r = await interrupting
   await logCall($, a, 'Interrupt', r, { reason: 'aborted', turnId: e.turnId })

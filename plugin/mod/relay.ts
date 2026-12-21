@@ -99,7 +99,7 @@
 import type { EngineInterface, Timer, ToolCheckResult } from 'claude-code'
 
 import { absorb, agents, eventLog, logCall, type RosterAgent } from './agent'
-import { call, describe, type BrokerLink } from './broker'
+import { callAgent, describe, type BrokerLink } from './broker'
 import { MAX_WAIT_SECS, SHAPES, type AgentEventsPage, type ApprovalRequested } from './contract.gen'
 import { mismatch } from './ensure'
 import { writeLine } from './eventlog'
@@ -114,7 +114,7 @@ import type { Escape } from './settings'
 import { approverShapeError, isApproveStepOn, logApproveStep, shown } from './approvestep'
 import { owesContinue } from './transcript'
 import { noteFacts } from './facts'
-import { noteBlocksOf } from './accountline'
+import { noteBlocksOf, noteSystemMarks } from './accountline'
 
 /** The relay tool's short name; the tool is `mcp__subagent-roster__approve`. */
 export const APPROVE_NAME = 'approve'
@@ -1077,7 +1077,7 @@ async function sendAnswer($: EngineInterface, a: RosterAgent, b: Binding, decisi
     await logDecision($, b, 'answer', 'deny', `queued: the approval call was aborted before its ${decision} was posted`)
     return 'queued'
   }
-  const r = await call($, link, 'POST', `/agents/${a.brokerId}/approvals/${b.approvalId}`, { decision })
+  const r = await callAgent($, link, 'POST', `/agents/${a.brokerId}/approvals/${b.approvalId}`, { decision }, a.from)
   if (r.kind === 'down') {
     // Queued before the line is written, so a flush that reads the bindings meanwhile finds it (review finding 1).
     b.isSent = false
@@ -1230,9 +1230,29 @@ async function answerInput($: EngineInterface, a: RosterAgent, link: BrokerLink,
     await writeLine($, eventLog, { t: 'input', agentId: a.agentId, inputId, method, answered: false })
     return
   }
-  const r = await call($, link, 'POST', `/agents/${a.brokerId}/inputs/${inputId}`, { result: body })
+  const r = await callAgent($, link, 'POST', `/agents/${a.brokerId}/inputs/${inputId}`, { result: body }, a.from)
   await logCall($, a, 'AnswerInput', r, { inputId, method })
   if (r.kind !== 'ok') a.transcript.lines.push(`That answer was not delivered (${describe(r)}); the broker answers the request with its fail-closed default after its timeout.`)
+}
+
+/** What a moved agent's request asked for, in words; a request outside the contract is named as one. */
+export function movedAsk(data: Record<string, unknown>): string {
+  const isReadable = (data.kind === 'command' || data.kind === 'fileChange') && mismatch(SHAPES.ApprovalRequested, data) === undefined
+  const req = data as unknown as ApprovalRequested
+  return `Codex asked for ${isReadable ? describeRequest({ kind: req.kind as 'command' | 'fileChange', command: str(req.command), paths: req.kind === 'fileChange' ? pathsOf(req) : req.paths }) : 'a request'}`
+}
+
+/**
+ * Denies a request of a moved agent's open turn that no engine turn follows (E2, T3-08): the card can
+ * only be raised inside the agent's own turn. Whether the broker took the deny.
+ */
+export async function denyUnattended($: EngineInterface, a: RosterAgent, link: BrokerLink, data: Record<string, unknown>): Promise<boolean> {
+  const approvalId = data.approvalId
+  if (typeof approvalId !== 'string' || !/^[A-Za-z0-9_.:-]{1,200}$/.test(approvalId)) return false
+  await writeLine($, eventLog, { t: 'approve', stage: 'request', agentId: a.agentId, approvalId, kind: data.kind === 'command' || data.kind === 'fileChange' ? data.kind : null, decision: 'deny', why: 'unattended' })
+  const r = await callAgent($, link, 'POST', `/agents/${a.brokerId}/approvals/${approvalId}`, { decision: 'deny' }, a.from)
+  await logCall($, a, 'AnswerApproval', r, { approvalId, decision: 'deny', via: 'moved' })
+  return r.kind === 'ok'
 }
 
 async function takeApproval($: EngineInterface, a: RosterAgent, link: BrokerLink, data: Record<string, unknown>): Promise<void> {
@@ -1240,6 +1260,8 @@ async function takeApproval($: EngineInterface, a: RosterAgent, link: BrokerLink
   const stamp = (data as { codexRelay?: unknown }).codexRelay
   const stampProblem = codexStampProblem(stamp)
   const approvalId = (data as { approvalId?: unknown }).approvalId
+  // E2 (T3-07): taken already from the moved agent's state.
+  if (typeof approvalId === 'string' && a.movedApprovals?.has(approvalId) === true) return
   if (stampProblem !== undefined && typeof approvalId === 'string' && /^[A-Za-z0-9_.:-]{1,200}$/.test(approvalId)) {
     // R5 (M2c Task 3 remediation): every request this mod's broker sends carries the Codex relay
     // state; one without it, or with a state the mod does not know, is denied now, with the reason,
@@ -1251,7 +1273,7 @@ async function takeApproval($: EngineInterface, a: RosterAgent, link: BrokerLink
         : 'a request'
     t.lines.push(`Codex asked for ${what}. ${codexRelayDenial(stamp)}, so Subagent Roster denied it without asking you, and the Codex turn continues.`)
     await writeLine($, eventLog, { t: 'approve', stage: 'request', agentId: a.agentId, approvalId, kind: typeof kind === 'string' ? safeClip(kind, 40) : null, decision: 'deny', why: 'codex stamp' })
-    const r = await call($, link, 'POST', `/agents/${a.brokerId}/approvals/${approvalId}`, { decision: 'deny' })
+    const r = await callAgent($, link, 'POST', `/agents/${a.brokerId}/approvals/${approvalId}`, { decision: 'deny' }, a.from)
     await logCall($, a, 'AnswerApproval', r, { approvalId, decision: 'deny', via: 'tool.call' })
     return
   }
@@ -1268,10 +1290,14 @@ async function takeApproval($: EngineInterface, a: RosterAgent, link: BrokerLink
   const deny = async (line: string, why: string) => {
     t.lines.push(line)
     await writeLine($, eventLog, { t: 'approve', stage: 'request', agentId: a.agentId, approvalId: req.approvalId, kind: req.kind, decision: 'deny', why })
-    const r = await call($, link, 'POST', `/agents/${a.brokerId}/approvals/${req.approvalId}`, { decision: 'deny' })
+    const r = await callAgent($, link, 'POST', `/agents/${a.brokerId}/approvals/${req.approvalId}`, { decision: 'deny' }, a.from)
     await logCall($, a, 'AnswerApproval', r, { approvalId: req.approvalId, decision: 'deny', via: 'tool.call' })
   }
   const what = req.kind === 'command' || req.kind === 'fileChange' ? describeRequest({ kind: req.kind, command: str(req.command), paths: req.kind === 'fileChange' ? pathsOf(req) : req.paths }) : `a ${safeClip(req.kind, 40)} request`
+  // E2 (T3-13): a moved agent's turn, where what this session forbids is not known, or it asks nobody.
+  if (a.relayRefusal !== undefined) {
+    return deny(`Codex asked for ${what}. ${a.relayRefusal}, so Subagent Roster denied it without asking you, and the Codex turn continues.`, 'moved')
+  }
   if (a.mode === 'auto' && a.isAutoSwitched === true) {
     // The continuation of a turn auto mode was switched on during (Task 5j.B): at most one switch.
     return deny(
@@ -1364,12 +1390,15 @@ function startDrain($: EngineInterface, a: RosterAgent, model: string): { over: 
       const link = currentLink()
       if (link === undefined) return
       const after = a.transcript.cursor
-      const r = await call<AgentEventsPage>($, link, 'GET', `/agents/${a.brokerId}/events?after=${after}&wait=${MAX_WAIT_SECS}`)
+      const r = await callAgent<AgentEventsPage>($, link, 'GET', `/agents/${a.brokerId}/events?after=${after}&wait=${MAX_WAIT_SECS}`, undefined, a.from)
       // Anything but a page is left to the next carrier poll, which handles errors and restarts.
       if (r.kind !== 'ok' || mismatch(SHAPES.AgentEventsPage, r.body) !== undefined) return
       // Dogfood E4, fix round 2: a page that ends the turn at a usage limit is left unread for the
       // carrier's poll, whose continue follows the turn the broker moved it to; the request is void.
       if (a.wokenTurn === undefined && owesContinue(a.transcript, r.body.events)) {
+        // A3a (the review of the whole branch, WB-1): the page left unread has its marks noted here:
+        // the broker's queue may drop them before the carrier's poll.
+        await noteSystemMarks($, a, r.body.events)
         end(TURN_OVER)
         return
       }
@@ -1378,6 +1407,8 @@ function startDrain($: EngineInterface, a: RosterAgent, model: string): { over: 
       absorb(a, after, r.body, model)
       // A5a Task 10 (fix round 1): every fold takes its blocks in its own step (none for a Codex agent).
       void noteBlocksOf($, a)
+      // A3a (fix round 1, T1-6): a marked move on this page raises its notice, once.
+      await noteSystemMarks($, a, r.body.events)
       await noteCodexOf($, a)
       await answerRequests($, a, link)
     }
@@ -1411,7 +1442,7 @@ async function startSwitch($: EngineInterface, a: RosterAgent, b: Binding): Prom
   const link = currentLink()
   if (link === undefined || a.brokerId === undefined) return false
   const turnId = a.transcript.turnId
-  const r = await call($, link, 'POST', `/agents/${a.brokerId}/interrupt`)
+  const r = await callAgent($, link, 'POST', `/agents/${a.brokerId}/interrupt`, undefined, a.from)
   await logCall($, a, 'Interrupt', r, { reason: 'auto switch', approvalId: b.approvalId })
   if (r.kind !== 'ok') return false
   a.autoSwitch = { binding: b, turnId }

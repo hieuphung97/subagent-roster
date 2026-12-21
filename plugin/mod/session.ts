@@ -13,6 +13,13 @@
 //   It never runs `ensure`: a failure is logged, and the broker's lease covers it. A create or turn
 //   the broker takes afterwards (a `/clear` goes on under a new session id with no
 //   `session.start`) starts the heartbeat again.
+// - A superseded instance (E2, #135; `succession.ts` `fateOf`): its conversation went on in
+//   another process, which no event tells. Each beat looks first: such an instance renews nothing,
+//   tells the broker once (`broker.ts` `giveUp`), and its heartbeat stops. It never runs `ensure`. Nor
+//   does one a reload replaced (#131; `loaded.ts`): the broker ends what it left. A look that cannot
+//   tell decides nothing (design 13.7 (2)): the beat renews as before, and the next one looks again.
+// - One heartbeat is one session's (E2, fix round 1; `broker.ts`). The end of a session, and what the
+//   broker answers it late, stop that session's heartbeat and no other's.
 // - Known limit: leftovers after `session.end`, a lease expiry or a shutdown reach only the
 //   broker's ledger (decision 0002, owner decision 2).
 // - `/clear`, a plugin reload (`unload`) and a continuation end the session's Roster agents through
@@ -27,11 +34,13 @@
 import type { EngineInterface, Timer } from 'claude-code'
 
 import { agents, eventLog, logAgentRecords, logCall, markBrokerRestarted } from './agent'
-import { call } from './broker'
+import { call, callFrom, giveUp, holdNext, leaveSession, originOf, sessionOf, type BrokerLink, type Hold, type Origin, type Session } from './broker'
 import { SHAPES, type AgentState, type SessionEnded } from './contract.gen'
 import { mismatch } from './ensure'
 import { writeLine } from './eventlog'
-import { currentLink, reEnsure, retryUnreachedTold } from './link'
+import { currentLink, isSupersededSaid, isUnreached, reEnsure, retryUnreachedTold } from './link'
+import { keepPulse } from './loaded'
+import { fateOf, goneAs, noteDrawn } from './succession'
 import { recordStateEnd } from './stop'
 import { brokerEnd } from './agentline'
 
@@ -42,12 +51,17 @@ export const SESSION_END_POST_MS = 1_000
 
 type Options = Readonly<Record<string, unknown>>
 
-let heartbeat: Timer | undefined
+/** The running heartbeat: its timer, and the session it keeps, that of the event that started it. */
+type Heartbeat = { readonly from: Origin; timer?: Timer }
+let heartbeat: Heartbeat | undefined
 let isSessionEnded = false
 
-/** Whether `session.end` ran: no heartbeat and no `ensure` after it. */
-export function hasSessionEnded(): boolean {
-  return isSessionEnded
+/**
+ * Whether `session.end` ran: no heartbeat and no `ensure` after it. For an agent whose session is
+ * known, whether that one is over (E2, T3-04): the end of another session says nothing of it.
+ */
+export function hasSessionEnded(a?: { readonly from?: Origin; readonly hadEndedSession?: boolean }): boolean {
+  return a?.from === undefined ? isSessionEnded : a.from.session.left !== undefined || (isSessionEnded && a.hadEndedSession === true)
 }
 
 // What this mod instance read of its surface (Task 4b): `session.start`'s surface and whether a
@@ -59,6 +73,7 @@ let isStartInteractive = false
 export function noteSessionStart(e: { surface?: unknown; isInteractive?: unknown; cwd?: unknown }): void {
   startSurface = typeof e.surface === 'string' ? e.surface : null
   isStartInteractive = e.isInteractive === true
+  if (isStartInteractive) noteDrawn()
   if (typeof e.cwd === 'string' && e.cwd.startsWith('/')) startCwd = e.cwd
 }
 
@@ -95,12 +110,12 @@ export async function isInteractiveSession($: EngineInterface): Promise<boolean>
  */
 let sessionEnds = 0
 
-/** How many times this instance's session end began. */
+/** How many times the end of this instance's current session began: the late end of an earlier one counts nothing (E2, T3-04). */
 export function sessionEndCount(): number {
   return sessionEnds
 }
 
-/** The `session.end` hook's first act (any reason). */
+/** The `session.end` of the current session (any reason), before anything is awaited. */
 export function noteSessionEndBegun(): void {
   sessionEnds++
 }
@@ -109,22 +124,27 @@ export function noteSessionEndBegun(): void {
  * Starts the heartbeat if it is not running. Called once the broker has taken a create or a turn,
  * which shows the session is live again: after a `/clear`, `session.end` fires but the process goes
  * on under a new session id with no `session.start`, and its new agents need the lease kept too.
+ * `from`: the event that create or turn came from.
  */
-export function startHeartbeat($: EngineInterface, options: Options): void {
+export function startHeartbeat($: EngineInterface, options: Options, from: Origin = originOf($)): void {
+  // E2: an earlier session's late work shows nothing of the one that is live now.
+  if (from.session.left !== undefined) return
   isSessionEnded = false
-  if (heartbeat !== undefined && !isHeartbeatCut) return
-  runHeartbeat($, options)
+  if (heartbeat !== undefined && !isHeartbeatCut && heartbeat.from.session.left === undefined) return
+  runHeartbeat($, options, from)
 }
 
 /** Set when a heartbeat's call came back cut by its own dispatch's abort: every later call of it would be too. */
 let isHeartbeatCut = false
 
-function runHeartbeat($: EngineInterface, options: Options): void {
-  heartbeat?.cancel()
+function runHeartbeat($: EngineInterface, options: Options, from: Origin): void {
+  heartbeat?.timer?.cancel()
   isHeartbeatCut = false
-  heartbeat = $.clock.every(HEARTBEAT_MS, () => {
-    void beat($, options)
+  const mine: Heartbeat = { from }
+  mine.timer = $.clock.every(HEARTBEAT_MS, () => {
+    void beat($, options, mine)
   })
+  heartbeat = mine
 }
 
 /**
@@ -136,12 +156,13 @@ function runHeartbeat($: EngineInterface, options: Options): void {
  */
 export function moveHeartbeatOffCut($: EngineInterface, options: Options, isAborted: boolean): void {
   if (isSessionEnded || heartbeat === undefined || (!isAborted && !isHeartbeatCut)) return
-  runHeartbeat($, options)
+  runHeartbeat($, options, heartbeat.from)
 }
 
-/** Cancels the heartbeat. */
-export function stopHeartbeat(): void {
-  heartbeat?.cancel()
+/** Cancels the heartbeat; with `only`, that one alone, whatever runs by now. */
+export function stopHeartbeat(only?: Heartbeat): void {
+  if (only !== undefined && heartbeat !== only) return only.timer?.cancel()
+  heartbeat?.timer?.cancel()
   heartbeat = undefined
 }
 
@@ -150,20 +171,58 @@ export function isHeartbeatRunning(): boolean {
   return heartbeat !== undefined
 }
 
+/**
+ * The session is over for this instance (E2, #135; `goneAs`): the broker is told, and the heartbeat
+ * stops. Only an answer that may mean the broker did not take it (a 500, a lost reply) leaves the
+ * heartbeat on, for the next beat to tell it again; that beat renews nothing either.
+ */
+async function declareGone($: EngineInterface, link: BrokerLink, s: Session, mine: Heartbeat, hold: Hold): Promise<void> {
+  // Never after its time, nor after the session's own end: a later session's call may have left.
+  const r = await giveUp($, link, s, () => hold.isOpen() && s.left !== 'end')
+  if (r.kind === 'down' && r.cut === true && heartbeat === mine) isHeartbeatCut = true
+  await logCall($, undefined, 'SessionSucceeded', r)
+  if ((r.kind === 'down' && !isUnreached(r)) || (r.kind === 'http' && r.status >= 500 && !isUnreached(r))) return
+  stopHeartbeat(mine)
+}
+
 /** One heartbeat: a session-authenticated read of a live agent. Never throws. */
-async function beat($: EngineInterface, options: Options): Promise<void> {
+async function beat($: EngineInterface, options: Options, mine: Heartbeat): Promise<void> {
   try {
-    if (isSessionEnded) return stopHeartbeat()
+    if (heartbeat !== mine || isSessionEnded) return stopHeartbeat(mine)
     // The event log's `agentRecord` line first (V2 Task 1).
     await logAgentRecords($, 'heartbeat')
     const a = [...agents.values()].find((x) => x.brokerId !== undefined && !x.isEnded)
-    if (a === undefined) return stopHeartbeat()
+    if (a === undefined) return stopHeartbeat(mine)
     const link = currentLink()
     if (link === undefined) return
+    keepPulse()
+    const s = await sessionOf($, mine.from)
+    // A session that is over by now has nothing to declare: a later one's calls may have left.
+    if (s === undefined || s.left !== undefined) return stopHeartbeat(mine)
+    // E2 (T3-05): from this look on, no call of a later session leaves before the look found nothing,
+    // or the declaration was answered or failed. A look that takes too long lets the later session go
+    // on. A row found is declared all the same while its session is still the current one, in a
+    // sending window of its own, however long the look took (design 13.7 (2), T3-06). Once a later
+    // session began and this look's window passed, its calls may have left: nothing of this one
+    // follows them (T3-05).
+    const looking = holdNext($, s)
+    let hold = looking
+    try {
+      await fateOf($)
+      if (goneAs(s.id) !== undefined) {
+        if (s.left !== undefined && !looking.isOpen()) return stopHeartbeat(mine)
+        hold = holdNext($, s)
+        looking.release()
+        return await declareGone($, link, s, mine, hold)
+      }
+    } finally {
+      looking.release()
+      hold.release()
+    }
     // A broker that ended idle is started again and the read sent once more (Install, C2). An
     // `ensure` that started a new broker marks each live Claude agent for a claim (`ensure.ts` `ensure`).
-    const { reply: r, ensured } = await retryUnreachedTold($, options.brokerPath, link, (at) => call<AgentState>($, at, 'GET', `/agents/${a.brokerId}`))
-    if (r.kind === 'down' && r.cut === true) isHeartbeatCut = true
+    const { reply: r, ensured } = await retryUnreachedTold($, options.brokerPath, link, (at) => call<AgentState>($, at, 'GET', `/agents/${a.brokerId}`, undefined, mine.from))
+    if (r.kind === 'down' && r.cut === true && heartbeat === mine) isHeartbeatCut = true
     await logCall($, a, 'Heartbeat', r, r.kind === 'ok' ? { state: r.body.status } : {})
     if (r.kind === 'ok' && r.body.status === 'ended') {
       // Recorded as a resume's read is (Task 5h.C2): a later final names no command as running,
@@ -180,7 +239,11 @@ async function beat($: EngineInterface, options: Options): Promise<void> {
       a.isEnded = true
       brokerEnd($, a)
     }
-    else if (r.kind === 'unauthorized' && !isSessionEnded) {
+    else if (r.kind === 'http' && (r.code === 'session-succeeded' || r.code === 'stale-session')) stopHeartbeat(mine)
+    else if (r.kind === 'unauthorized' && heartbeat === mine && !isSessionEnded) {
+      // A superseded instance's late 401 is no restart to recover from (E2): it keeps nothing.
+      // So only one that proves it is the current instance goes on (T3-06).
+      if (s.left !== undefined || (await isSupersededSaid($, mine.from))) return stopHeartbeat(mine)
       // The broker restarted: every agent's next turn reads its end, and the session registers again.
       markBrokerRestarted()
       // The read's own `ensure` ran already (Install, C2): no second one.
@@ -191,13 +254,28 @@ async function beat($: EngineInterface, options: Options): Promise<void> {
   }
 }
 
+/** A session that ends: what its end is sent as, and what the next session's calls wait for. */
+export type Ending = { readonly session: Session; readonly isCurrent: boolean; readonly hold: Hold }
+
 /**
- * The session ends: cancel the heartbeat, post `POST /sessions/end` (bounded), write the marker.
- * Never runs `ensure`, and never throws.
+ * `session.end`'s entry, before it awaits anything (E2, T3-04): the session named `id` is over, its
+ * heartbeat stops, and the next session's calls wait for `hold`. The late end of a session
+ * this instance left already touches nothing of the current one.
  */
-export async function endSession($: EngineInterface, reason: string): Promise<void> {
-  isSessionEnded = true
-  stopHeartbeat()
+export function beginSessionEnd($: EngineInterface, id?: string): Ending {
+  const { session, isCurrent } = leaveSession(id)
+  if (isCurrent) {
+    isSessionEnded = true
+    stopHeartbeat()
+  }
+  return { session, isCurrent, hold: holdNext($, session) }
+}
+
+/**
+ * The session ends: post `POST /sessions/end` as that session (bounded), write the marker. Never runs
+ * `ensure`, and never throws.
+ */
+export async function endSession($: EngineInterface, reason: string, ending: Ending = beginSessionEnd($)): Promise<void> {
   let outcome = 'no broker'
   const link = currentLink()
   if (link !== undefined) {
@@ -206,7 +284,7 @@ export async function endSession($: EngineInterface, reason: string): Promise<vo
       timer = $.clock.after(SESSION_END_POST_MS, () => resolve('late'))
     })
     try {
-      const r = await Promise.race([call<SessionEnded>($, link, 'POST', '/sessions/end'), late])
+      const r = await Promise.race([callFrom<SessionEnded>($, link, ending.session, 'POST', '/sessions/end', undefined, ending.hold.isOpen), late])
       if (r === 'late') {
         outcome = 'timeout'
         await writeLine($, eventLog, { t: 'call', route: 'EndSession', outcome: 'timeout', boundMs: SESSION_END_POST_MS })
@@ -220,5 +298,6 @@ export async function endSession($: EngineInterface, reason: string): Promise<vo
       timer?.cancel()
     }
   }
+  ending.hold.release()
   await writeLine($, eventLog, { t: 'session.end', reason, outcome })
 }

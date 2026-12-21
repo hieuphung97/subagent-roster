@@ -1,6 +1,6 @@
 {
   "name": "subagent-roster",
-  "version": "0.5.0",
+  "version": "0.11.0",
   "description": "Run Claude Code subagents on your other Claude and ChatGPT accounts.",
   "author": {
     "name": "Hieu Phung"

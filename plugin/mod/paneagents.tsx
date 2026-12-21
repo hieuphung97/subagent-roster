@@ -37,6 +37,7 @@ import type { Move } from './panemoves'
 import { joinFields, type PaneStyle } from './panestyle'
 import { CLAUDE_TYPE, ROSTER_TYPE } from './roster'
 import { noBackticks, stripUnsafe } from './safe'
+import { withoutMark } from './succession'
 
 export { ANOTHER_ACCOUNT }
 export { packFields } from './panestyle'
@@ -74,7 +75,7 @@ export function accountPart(view: AccountsView | undefined, label: string | null
  * that first line is blank.
  */
 function shownDescription(description: string | undefined): string {
-  return noBackticks(shown(firstLine(description) ?? '', 60)).trim()
+  return noBackticks(shown(firstLine(withoutMark(description)) ?? '', 60)).trim()
 }
 
 /**
@@ -165,7 +166,7 @@ export function agentsSection(
   const nativeRows = (isDone: boolean) =>
     others
       .filter((n) => NATIVE_DONE.has(n.status) === isDone)
-      .flatMap((n, i) => st.item(`native-${isDone ? 'done' : 'running'}-${i}`, shown(n.description || n.type, 60), ['native'], [shown(n.status, 20)]))
+      .flatMap((n, i) => st.item(`native-${isDone ? 'done' : 'running'}-${i}`, shown(withoutMark(n.description) || n.type, 60), ['native'], [shown(n.status, 20)]))
   // A group: its heading and its rows (`st.group`).
   const group = (title: string, rows: RenderChildren[]): RenderChildren[] => (rows.length === 0 ? [] : [st.group(`group-${title.toLowerCase()}`, rows, st.heading(title))])
   const running = [...mineRows(false), ...nativeRows(false)]

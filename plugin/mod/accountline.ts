@@ -35,6 +35,15 @@
 //
 // A move is also kept for the pane's Agents section (`panemoves.ts`), by key, in memory only.
 //
+// A3a (design 5.5; words W2): the broker marks a start on the system ChatGPT account, and a move onto
+// it, while the pool lists another ChatGPT account (`systemAccount` on a create's result, also one
+// found by its key, and on `account/moved`). The first mark in a session raises one toast,
+// `SYSTEM_NOTICE` (`noteSystemAccount`). A mark counts for the session of the agent's current turn
+// (`a.from`): only when that is the instance's current session generation. The flag
+// (`systemNoticeGeneration`, beside `toastedPassOvers`, in memory) holds the generation it was raised
+// in, so it is clear for each later generation, and a reload starts it empty. It is set before the
+// toast. The words reach no step, final, tool result or transcript line.
+//
 // A5a Task 10: a block of Auto mode (`worker/blocked`) is drawn on the carrier row as one of T20's two
 // fixed lines (`noteBlocksOf`), never with anything of the event.
 //
@@ -44,7 +53,7 @@
 import type { EngineInterface } from 'claude-code'
 
 import { agents, eventLog, type RosterAgent } from './agent'
-import { call } from './broker'
+import { call, currentGeneration } from './broker'
 import { toastSurfaces, toastText } from './capability'
 import { safeClip } from './codex'
 import { writeLine } from './eventlog'
@@ -64,6 +73,16 @@ const MAX_DATE_MS = 8_640_000_000_000_000
 
 /** The pass-over keys this mod instance has toasted (owner item 132): `label|reset`, or `label|reason` with no reset. */
 const toastedPassOvers = new Set<string>()
+
+/**
+ * A3a (design 5.5): the session generation in which this mod instance raised the notice of the system
+ * ChatGPT account; undefined before it raised any. The flag is set for the current generation alone:
+ * when the generation goes up, it reads as clear.
+ */
+let systemNoticeGeneration: number | undefined
+
+/** A3a, W2: the notice of the system ChatGPT account, word for word. */
+export const SYSTEM_NOTICE = 'Subagent Roster: an agent now runs on your System default ChatGPT account.'
 
 const MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec']
 
@@ -308,9 +327,73 @@ export async function noteAccountsOf($: EngineInterface, a: RosterAgent): Promis
         rows.push([callId, rowLine])
         if (rows.length > MAX_ACCOUNT_ROWS) rows.splice(0, rows.length - MAX_ACCOUNT_ROWS)
       }
+      // A3a: a move onto the system ChatGPT account, after the move's own toast.
+      if (n.kind === 'moved' && n.systemAccount === true) await noteSystemMark($, a, n.seq)
     }
   } catch {
     // Telling a move never fails the hook that read it.
+  }
+}
+
+/**
+ * A3a (design 5.5): whether a mark of a turn of session generation `turnGeneration` raises the notice
+ * now, the instance's current generation being `nowGeneration`. When it does, the flag is set here,
+ * before any toast. A mark of an earlier (or another) generation raises none and sets nothing.
+ */
+export function takeSystemNotice(turnGeneration: number, nowGeneration: number): boolean {
+  if (turnGeneration !== nowGeneration || systemNoticeGeneration === nowGeneration) return false
+  systemNoticeGeneration = nowGeneration
+  return true
+}
+
+/**
+ * A3a (design 5.5): the mark of the move at `seq`, taken once for the agent's broker agent
+ * (`a.systemMark`): a later reader of the same event raises nothing. The seq is taken before any
+ * await. Never throws.
+ */
+async function noteSystemMark($: EngineInterface, a: RosterAgent, seq: number): Promise<void> {
+  const last = a.systemMark
+  if (last !== undefined && last.brokerId === a.brokerId && seq <= last.seq) return
+  a.systemMark = { brokerId: a.brokerId, seq }
+  await noteSystemAccount($, a)
+}
+
+/**
+ * A3a (design 5.5; fix round 1, T1-6): the marks of a page that a reader takes without the carrier's
+ * fold (a stop's wait for the end, the watcher, a self turn's wait, the relay's drain, an auto
+ * switch's poll). Each marked `account/moved` raises the notice as `noteAccountsOf` would, once. It
+ * reads the page only: it moves no cursor, folds nothing and writes no line. Never throws.
+ *
+ * The review of the whole branch, WB-1: every reader calls it on the whole page it received, before
+ * any cut, early return or hand-off of the rest to another reader (the carrier's cut, the drain's
+ * page left for the carrier, a replaced watcher's page, a park's wait that folds only its fresh
+ * events, the orphan wait, the evicting poll): the broker's queue may drop the rest before another
+ * reader reads it.
+ */
+export async function noteSystemMarks($: EngineInterface, a: RosterAgent, events: readonly { seq: unknown; data?: unknown }[]): Promise<void> {
+  for (const x of events) {
+    const d = x.data
+    if (typeof d !== 'object' || d === null || (d as { type?: unknown }).type !== 'account/moved' || (d as { systemAccount?: unknown }).systemAccount !== true) continue
+    const seq = typeof x.seq === 'string' && /^[0-9]+$/.test(x.seq) ? Number(x.seq) : typeof x.seq === 'number' ? x.seq : NaN
+    if (Number.isSafeInteger(seq)) await noteSystemMark($, a, seq)
+  }
+}
+
+/**
+ * A3a (design 5.5; W2): the broker's mark that the agent `a` starts on, or moved onto, the system
+ * ChatGPT account. Raises one toast in a session, at its first mark: the mark counts for the session
+ * of the agent's current turn (`a.from`; a call made with none goes as the current session). The
+ * surfaces are read first; then the flag's test, its set and the toast, with no await between. The
+ * words go to the toast alone. Never throws.
+ */
+export async function noteSystemAccount($: EngineInterface, a: RosterAgent): Promise<void> {
+  try {
+    const surfaces = await toastSurfaces($)
+    const turnGeneration = a.from?.session.generation ?? currentGeneration()
+    if (!takeSystemNotice(turnGeneration, currentGeneration())) return
+    $.ui.toast(toastText(SYSTEM_NOTICE, surfaces), { timeoutMs: ACCOUNT_TOAST_MS })
+  } catch {
+    // A notice that fails never fails its caller.
   }
 }
 

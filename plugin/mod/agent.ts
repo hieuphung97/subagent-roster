@@ -11,7 +11,7 @@
 
 import type { EngineInterface, TurnUsage } from 'claude-code'
 
-import type { Reply } from './broker'
+import type { Origin, Reply } from './broker'
 import type { AgentEventsPage, AgentParked, ApprovalRequested, TurnStarted, Usage } from './contract.gen'
 import { newLog, writeLine } from './eventlog'
 import type { TokenFacts } from './facts'
@@ -232,6 +232,13 @@ export type RosterAgent = {
    */
   endsAtStep?: number
   /**
+   * The event this agent's current turn came from (E2, T3-03; `broker.ts` `originOf`): its step 0, or
+   * the resume that moved it here. Every call on this agent is sent as that session.
+   */
+  from?: Origin
+  /** E2 (T3-04): an earlier turn of this agent was in a session that is over: that end is still the agent's until a create or a turn lands. */
+  hadEndedSession?: boolean
+  /**
    * Set by a TaskStop once it marks the stop in flight (Task 5f.3 review, P1): resolves `false` when
    * core's TaskStop was denied (or threw), `true` when the Codex agent is to be stopped. A create not
    * yet sent waits for it and is never sent on `true`; one that landed meanwhile follows no turn.
@@ -272,8 +279,32 @@ export type RosterAgent = {
    * its turn's end starts (`turn.complete`: an Agent-tool agent's unfollowed park and the Workflow-end
    * park). Unset for every other park (a TaskStop's, a kill's); cleared with the park's other marks
    * when a resume starts (`resumeParked`). The texts that say when the park happened read it.
+   * `'moved'` (E2): the broker parked the agent before it moved to this session.
    */
-  parkCause?: 'turnEnd'
+  parkCause?: 'turnEnd' | 'moved'
+  /** E2 (#135): the mark of a Codex agent's task (`succession.ts`), which its create sends and a move names. */
+  mark?: string
+  /**
+   * E2: an agent that moved here from the session this one continues (`roster.ts` `recordMoved`), and
+   * the line the person was told: a restore of its task is denied with it again.
+   */
+  movedHere?: string
+  /**
+   * E2 (T3-07, T3-08): the Codex turn that was open when the agent moved here, and the approvals it
+   * waited for, until an engine turn of this session follows it (`roster.ts` `followMoved`).
+   */
+  movedTurn?: { readonly turnId: string; readonly pending: readonly unknown[]; readonly mode?: string }
+  /**
+   * E2 (T3-13): why no request of the followed turn may reach the person: what this session forbids
+   * could not be read, or it runs in `dontAsk`. Every request is then denied with it. Per engine turn.
+   */
+  relayRefusal?: string
+  /** E2 (T3-14): the mod asked Claude Code to wake this moved agent, so its wake's words are the mod's. */
+  isMovedWoken?: boolean
+  /** E2: the approvals taken from the moved agent's state, or denied before any turn followed it: an event that brings one again asks nothing. */
+  movedApprovals?: ReadonlySet<string>
+  /** E2 (T3-08): the moved turn's requests the mod knows of and has not accounted for yet, by id: each gets its own line. */
+  movedKnown?: Map<string, Record<string, unknown>>
   /**
    * Counts the parks and the resumes that supersede them (the M2c Task 4 remediation, R4): a park
    * marks the agent parked (`isParked`) only while no resume came after it, so a TaskStop's park that
@@ -369,6 +400,12 @@ export type RosterAgent = {
   waitLine?: [string, string]
   /** The highest `account/*` event's `seq` already told (claude-pool step 2, Task 5; `accountline.ts`). */
   accountSeq?: number
+  /**
+   * A3a (design 5.5): the last marked `account/moved` (`systemAccount`) whose notice this agent has
+   * taken: its broker agent and its `seq`. Every reader of a page takes each mark once
+   * (`noteSystemMarks`, `accountline.ts`), so a mark read twice, by two readers, counts once.
+   */
+  systemMark?: { brokerId: string | undefined; seq: number }
   /**
    * The account lines drawn on carrier rows (claude-pool step 2, Task 5): each the carrier call's id
    * and the line, the last 8. Read only by the terminal's row drawing (`rowLinesOf`), never by text a

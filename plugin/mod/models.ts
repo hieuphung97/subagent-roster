@@ -24,7 +24,8 @@
 // lists. Its effort: the call's Codex-only effort, else the call's level, sent as asked even when
 // this list does not offer it (so the option never takes its place), else `codexEffort`, else the
 // named model's default when this list holds it. A Codex-only effort the call named (`minimal`,
-// `max`) is sent as named in every case: the broker refuses `max` with the chosen model's levels.
+// `max`) is sent as named in every case: the broker judges it by the chosen model's levels, `max`
+// as any other, and refuses one the model lacks with those levels.
 
 import { isCodexEffort } from './codexname'
 import { isCodexFloorName } from './modelname'

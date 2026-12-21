@@ -10,8 +10,9 @@
 
 import type { EngineInterface } from 'claude-code'
 
+import { noteSystemAccount } from './accountline'
 import { logCall, wordsOf, type RosterAgent } from './agent'
-import { call, type BrokerLink } from './broker'
+import { callAgent, type BrokerLink } from './broker'
 import { SHAPES, type AgentCreated } from './contract.gen'
 import { mismatch } from './ensure'
 import { followQueue } from './facts'
@@ -30,7 +31,7 @@ export const FIND_WAIT_S = 20
 
 /** `GET /agents/created/{key}?wait=`: what became of the create. Never throws. */
 export async function findCreated($: EngineInterface, link: BrokerLink, a: RosterAgent, key: string, waitS = FIND_WAIT_S): Promise<Found> {
-  const r = await call<AgentCreated>($, link, 'GET', `/agents/created/${key}?wait=${waitS}`)
+  const r = await callAgent<AgentCreated>($, link, 'GET', `/agents/created/${key}?wait=${waitS}`, undefined, a.from)
   await logCall($, a, 'FindCreated', r, {})
   if (r.kind === 'ok') {
     const wrong = mismatch(SHAPES.AgentCreated, r.body)
@@ -58,6 +59,8 @@ export async function resolveLost($: EngineInterface, a: RosterAgent, link: Brok
   if (found.kind === 'created') {
     a.lostCreate = undefined
     recordCreated(a, found.body)
+    // A3a (design 5.5): a result found by its key counts as the reply would.
+    if (found.body.systemAccount === true) await noteSystemAccount($, a)
     return true
   }
   if (found.kind === 'abandoned') a.lostCreate = undefined

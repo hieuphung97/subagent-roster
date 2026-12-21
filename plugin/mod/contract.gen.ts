@@ -10,6 +10,9 @@ export const MAX_WAIT_SECS = 20 as const
 /** The longest Auto rules a start carries, as the worker's JSON text `{"autoMode":{…}}`, in bytes (A5a, D11). */
 export const AUTO_RULES_MAX = 65536 as const
 
+/** The header that says which Claude Code session a request is from: `<generation> <session id>` (E2). */
+export const SESSION_HEADER = 'roster-session' as const
+
 /**
  * 200 of `steer`, `interrupt`, `approvals`, `inputs`: the broker passed it on.
  *
@@ -45,6 +48,12 @@ export type AccountMoved = {
    * decimal string; absent when it named none.
    */
   resetsAtMs?: string | null
+  /**
+   * A3a (design 5.5): `true` when a Codex agent moved onto the system ChatGPT account (the
+   * system Codex home) while the pool file that the move's pick read listed at least one Codex
+   * entry, in any state. Absent otherwise, and always for a Claude agent.
+   */
+  systemAccount?: boolean | null
   /**
    * The new folder's label.
    */
@@ -146,7 +155,8 @@ export type AccountView = {
    */
   label: string
   /**
-   * The latest usage-limit mark that counts now, in ms since the Unix epoch (as a string).
+   * The latest usage-limit mark with a known reset that counts now, in ms since the Unix epoch
+   * (as a string). A reset time only: a retry mark's end is never here.
    */
   limitUntilMs?: string | null
   /**
@@ -174,6 +184,12 @@ export type AccountView = {
    * Whether the pane may offer its removal: a file entry with no agent placed on it.
    */
   removable: boolean
+  /**
+   * The latest retry mark that counts now (a usage-limit refusal with no reset known: the
+   * account is passed over until then), in ms since the Unix epoch (as a string). No reset:
+   * nothing waits for it. The state is `limit` when this or `limitUntilMs` is set.
+   */
+  retryUntilMs?: string | null
   /**
    * One of `ready`, `inUse`, `limit`, `signedOut`, `needsSignIn`, `refused`, `duplicate`,
    * `off`. A stored `refused` or `signedOut` is kept when the entry is off (`enabled` false);
@@ -221,7 +237,8 @@ export type AccountsView = {
 }
 
 /**
- * `agent/claimed`, once per claim (decision 0003 §8): the agent moved to the claiming session.
+ * `agent/claimed`, once per claim (decision 0003 §8) and once per move (`POST /agents/move`): the
+ * agent moved to another session.
  *
  * Route: agent event data: agent/claimed.
  */
@@ -279,6 +296,14 @@ export type AgentCreated = {
    */
   model?: string | null
   protocolVersion: number
+  /**
+   * A3a (design 5.5): `true` when the agent starts on the system ChatGPT account (the system
+   * Codex home) while the pool file lists at least one Codex entry, in any state: a placed
+   * create whose pick took it, or a sandboxed create. Absent otherwise. The result that
+   * `GET /agents/created/{createKey}` keeps carries it too. The mod's notice reads it alone; a
+   * mod that does not know it changes nothing.
+   */
+  systemAccount?: boolean | null
   threadId: string
   turnId: string
 }
@@ -358,6 +383,54 @@ export type AgentEventsPage = {
 }
 
 /**
+ * `POST /agents/move` 200: what became of it, always with an `outcome`. `moved` is recorded, with
+ * the old session's succession, before the answer. The old mod instance is fenced, as
+ * [`SessionSucceeded`] says, only while it still is the session the agent belongs to. A repeat by the
+ * new owner gets that first answer again, whole, and changes nothing; `GET /agents/{id}` says how the
+ * agent is now. A caller that was succeeded itself gets 409 `session-succeeded`.
+ *
+ * Route: POST /agents/move 200.
+ */
+export type AgentMoved = {
+  /**
+   * With `moved`: the agent as `GET /agents/{id}` answers it (an [`AgentState`] body), its running
+   * turn and its pending approvals included.
+   */
+  agent?: unknown
+  /**
+   * With `refused-no-succession`: the Claude Code session that owns the agent.
+   */
+  claudeSessionId?: string | null
+  /**
+   * With `moved`: the newest event a poll had acknowledged at the move. Poll on from it.
+   */
+  cursor?: string | null
+  /**
+   * With `moved`: its effort, as `AgentCreated.effort`.
+   */
+  effort?: string | null
+  /**
+   * With `moved`: the model the agent runs on, as `AgentCreated.model`.
+   */
+  model?: string | null
+  /**
+   * `moved`: the agent is the calling session's. `refused-no-succession`: the rows do not lead
+   * from another session to the calling one; `claudeSessionId` says where they start.
+   * `refused-ended`: no live agent has this mark and this task (it ended, or this broker never had it).
+   * `refused-other-session`: the agent's owner is not the session the rows start from, or it was
+   * succeeded by another one.
+   */
+  outcome: string
+  protocolVersion: number
+  /**
+   * With `refused-no-succession`: what tells the owner's transcript, as the owner named it: at the
+   * agent's create, or after the move that gave it the agent ([`NameTranscript`]). Absent: the owner
+   * named none yet, so no transcript proves a succession.
+   */
+  transcriptId?: string | null
+}
+
+/**
  * `agent/parked`, exactly once per park (decision 0003 §4, §8): the park procedure completed (its
  * turn and every known child turn interrupted, their background terminals cleaned, the tier's
  * rounds run in park mode) and the thread kept: nothing was archived, no `agent/ended` follows,
@@ -433,6 +506,13 @@ export type AgentState = {
    */
   interruptConfirmed: boolean
   leftovers: Leftover[]
+  /**
+   * True for a `parked` agent whose park ended, with its processes, and is not in the broker's
+   * database yet, since the database took no write (E2, issue #135). What the park left is in
+   * `leftovers` all the same. The broker tries on, and names the park in its failure file. Absent
+   * otherwise.
+   */
+  parkUnrecorded?: boolean | null
   /**
    * The approval requests still waiting for the owner's answer, each as its `approval/requested`
    * carried it (an [`ApprovalRequested`] body), for a live agent of this incarnation only (decision
@@ -981,6 +1061,17 @@ export type ContinueAgent = {
 }
 
 /**
+ * One `continued-in` row of a Claude Code session's transcript (E2, issue #135): the session
+ * `sessionId` went on in the session `continuedInSessionId`. Claude Code writes it as the old
+ * session's last row, and the mod carries it as read. It is a file the person's own programs can
+ * write, so it proves a succession between honest sessions only (a named limit).
+ */
+export type ContinuedIn = {
+  continuedInSessionId: string
+  sessionId: string
+}
+
+/**
  * `POST /agents` request body: a new agent, its thread and its first turn (§5).
  *
  * Route: POST /agents request body.
@@ -1007,8 +1098,8 @@ export type CreateAgent = {
    */
   backgroundJobs?: boolean | null
   /**
-   * For `engine: "claude"`, required: Claude Code's agent id of the agent, 1 to 200
-   * characters with no control character (else 400).
+   * For `engine: "claude"`, and with `mark`, required: Claude Code's agent id of the agent, 1
+   * to 200 characters with no control character (else 400).
    */
   claudeAgentId?: string | null
   /**
@@ -1021,8 +1112,9 @@ export type CreateAgent = {
   claudeKind?: string | null
   claudeSandbox: ClaudeSandbox
   /**
-   * For `engine: "claude"`, required: the parent's Claude Code session id, 1 to 200
-   * characters with no control character (else 400).
+   * For `engine: "claude"`, and with `mark`, required: the parent's Claude Code session id, 1
+   * to 200 characters with no control character (else 400). It is the session that the request's
+   * `SESSION_HEADER` names, when it names one; another one is 400.
    */
   claudeSessionId?: string | null
   /**
@@ -1048,8 +1140,8 @@ export type CreateAgent = {
   developerInstructions?: string | null
   /**
    * The Codex reasoning effort; absent keeps the user's Codex default. Named, it is checked
-   * after the model: it must be one of the chosen model's levels where the agent runs; `max`
-   * is refused, and so is any other effort, a malformed one included (`codex-effort-refused`).
+   * after the model: it must be one of the chosen model's levels where the agent runs; any
+   * other effort is refused, a malformed one included (`codex-effort-refused`).
    */
   effort?: string | null
   /**
@@ -1060,6 +1152,15 @@ export type CreateAgent = {
    * `askCommands`, and every later `StartTurn.cwd` (the worker keeps its create folder).
    */
   engine?: string | null
+  /**
+   * For a Codex agent (E2, issue #135): the reference its Claude task carries, 8 to 64 of
+   * `A-Z a-z 0-9 _ -`. It binds the agent to `claudeAgentId` and to the
+   * session of `SESSION_HEADER` (required with it), and `POST /agents/move` finds the agent by it. It
+   * is no secret and gives no right by itself. One mark names one agent, for good: a create with a
+   * mark that another agent or another create in flight has is 400. Absent: the agent never moves. A marked agent is not handed over
+   * (`POST /agents/{id}/handover` is 409 `not-handed-over`). Ignored for a Claude agent.
+   */
+  mark?: string | null
   /**
    * The Codex model; absent keeps the user's Codex default. Named, it passes the name floor (1 to
    * 128 characters of ASCII letters, digits and `. - _ : / @ +`, the first a letter or a digit),
@@ -1074,6 +1175,14 @@ export type CreateAgent = {
    */
   permissionMode?: string | null
   prompt: string
+  /**
+   * With `mark` (E2): what tells the transcript file of the session of `SESSION_HEADER` from every
+   * other file, as its own mod read it for this create. 1 to 100 visible ASCII characters, else 400.
+   * The broker does not read it: it keeps it with the agent this create makes, in memory, while
+   * that session owns the agent, and gives it out in `AgentMoved.transcriptId`. No other call
+   * sets it. An agent with none cannot be proved to follow its session.
+   */
+  transcriptId?: string | null
 }
 
 /**
@@ -1105,7 +1214,10 @@ export type ErrorBody = {
    * `cwd-protected`, `project-untrusted`, `project-trust-unresolved`, `forbidden-peer`,
    * `not-owner`, `agent-ended`, `agent-parking`, `not-handed-over`, `codex-untested`,
    * `instance-busy`, `create-key-used`, `create-abandoned`, `create-in-flight`,
-   * `create-unknown`; `not-claude` (404: `GET /agents/claude/{claudeAgentId}` names no Claude
+   * `create-unknown`; `session-succeeded` (409: the calling mod instance's Claude Code session
+   * went on in another session, which its agents belong to from then on; nothing was done;
+   * E2, issue #135); `stale-session` (409: the request's `SESSION_HEADER` states a session that its
+   * mod instance has left; nothing was done; E2); `not-claude` (404: `GET /agents/claude/{claudeAgentId}` names no Claude
    * agent; block 1, part B); for a Claude agent (decision 0008 §5 (b)), `worker-refused` (502: the
    * worker exited, timed out, failed the init guard, could not be followed, or its row could
    * not be recorded while a create or a resume booted it, or a follow-up's prompt could not
@@ -1158,7 +1270,7 @@ export type ErrorBody = {
    * model list the create could use can be read, or the chosen model is not known),
    * `codex-model-unlisted` (409: no account the create could run on lists the model; `safe`
    * names every listed model, sorted) and `codex-effort-refused`
-   * (409: `max`, or any effort that is not one of the chosen model's levels; `safe` names the
+   * (409: any effort that is not one of the chosen model's levels; `safe` names the
    * model and every one of its levels; the effort is never echoed); nothing
    * was started. A pane route that answers 404 for a missing
    * object always names a code, so an uncoded 404 there means this broker has no such route.
@@ -1556,6 +1668,57 @@ export type ModelList = {
 }
 
 /**
+ * `POST /agents/move` request body (E2, issue #135): the calling session, which the request's
+ * `SESSION_HEADER` names (required), takes the Codex agent of a restored Claude task from the session
+ * that it continues. Nothing is sent to Codex: an open turn, its commands and its pending approvals run
+ * on. 500 when the store took no record in time: the agent stays with its owner, and a repeat is safe.
+ * The owner's session is succeeded all the same, since the rows prove it ([`SessionSucceeded`]).
+ *
+ * Route: POST /agents/move request body.
+ */
+export type MoveAgent = {
+  /**
+   * The task's own Claude Code agent id: with the mark, it names one agent.
+   */
+  claudeAgentId: string
+  /**
+   * `CreateAgent.mark`, as the task carries it.
+   */
+  mark: string
+  /**
+   * The proof: the `continued-in` rows that lead from the owner's session to the calling one, in
+   * order. One continuation is one row. Empty asks whose agent it is: the answer is
+   * `refused-no-succession`, with the owner's session id. At most 1,000.
+   */
+  succession: ContinuedIn[]
+}
+
+/**
+ * `POST /agents/transcript` request body (E2, design 13.7 (1)): the session that a move gave the
+ * marked agent names its own transcript, so that the session that continues it can prove so. The
+ * broker keeps it only when the calling session, of the generation that the request's
+ * `SESSION_HEADER` states (required), owns the agent now; a move clears it. It reads nothing of it.
+ * The reply is [`Accepted`]: `accepted` false when the caller does not own the agent, or a move of it
+ * is being recorded. 400 when `transcriptId` is not 1 to 100 visible ASCII characters.
+ *
+ * Route: POST /agents/transcript request body.
+ */
+export type NameTranscript = {
+  /**
+   * The task's own Claude Code agent id: with the mark, it names one agent.
+   */
+  claudeAgentId: string
+  /**
+   * `CreateAgent.mark`, as the task carries it.
+   */
+  mark: string
+  /**
+   * What tells the caller's transcript, as `CreateAgent.transcriptId`.
+   */
+  transcriptId: string
+}
+
+/**
  * The broker refuses this body with an unknown field, at any depth.
  *
  * `POST /accounts/order` request body: one vendor's labels in their new order.
@@ -1680,7 +1843,9 @@ export type SessionAgentsView = {
 }
 
 /**
- * `POST /sessions/end` 200: every agent of the calling session is ending (§8).
+ * `POST /sessions/end` 200: every agent of the calling session is ending (§8). One that comes late
+ * (`SESSION_HEADER`), or for a succeeded session, ends nothing and lists no agent, so the mod may send
+ * it again until it is answered.
  *
  * Route: POST /sessions/end 200.
  */
@@ -1697,6 +1862,26 @@ export type SessionEnded = {
 export type SessionRegistered = {
   protocolVersion: number
   registered: boolean
+}
+
+/**
+ * `POST /sessions/succeeded` request body (E2, issue #135): the session of the request's
+ * `SESSION_HEADER`, which is required, went on in another one, as its transcript's `continued-in` row
+ * ([`ContinuedIn`]) reads. The reply is [`Accepted`], the same for a repeat. It takes effect at once,
+ * also while the broker's database takes no write: the record follows. From then on every request of
+ * that session is 409 `session-succeeded`, but for `POST /sessions/end` (200, ending nothing) and this
+ * one. The mod instance goes on once it states a higher generation, and only the earlier session stays
+ * succeeded. At once the session's sign-ins are ended and its Claude workers detached. Its Codex agents
+ * are parked after a short grace (their threads kept), and stay in reach of `POST /agents/move` for a
+ * day, then end `stopped`/`session-ended`. One that comes late is 409 `stale-session`: that session's
+ * agents were parked when the instance went on, so the mod sends this one first. 400 when `sessionId`
+ * is not the header's session, or the two ids are equal.
+ *
+ * Route: POST /sessions/succeeded request body.
+ */
+export type SessionSucceeded = {
+  continuedInSessionId: string
+  sessionId: string
 }
 
 /**
@@ -1925,8 +2110,9 @@ export type TurnLimit = {
   reason?: string | null
   /**
    * The reset, in ms since the Unix epoch, as a decimal string (64-bit values travel as
-   * strings); absent when the refusal named none, or one outside the next 8 days; for
-   * `reason: "ineligible"`, outside the next 32 days.
+   * strings); absent when the refusal named none, or one that was not after the refusal and
+   * within the 32 days after it (L1a: the account then holds a 15-minute mark, which is no
+   * reset); for `reason: "ineligible"`, outside the next 32 days.
    */
   resetsAtMs?: string | null
 }
@@ -2008,6 +2194,7 @@ export const SHAPES = {
   AgentCreated: { protocolVersion: 'integer', agentId: 'string', threadId: 'string', turnId: 'string' },
   AgentEnded: { type: 'string', agentId: 'string', status: 'string', reason: 'string', tier: 'string', leftovers: 'array', inconclusive: 'boolean', interruptConfirmed: 'boolean' },
   AgentEventsPage: { protocolVersion: 'integer', agentId: 'string', events: 'array', cursor: 'string', timedOut: 'boolean' },
+  AgentMoved: { protocolVersion: 'integer', outcome: 'string' },
   AgentParked: { type: 'string', agentId: 'string', tier: 'string', leftovers: 'array', inconclusive: 'boolean', interruptConfirmed: 'boolean' },
   AgentState: { protocolVersion: 'integer', agentId: 'string', threadId: 'string', status: 'string', tier: 'string', interruptConfirmed: 'boolean', inconclusive: 'boolean', leftovers: 'array' },
   AnswerApproval: { decision: 'string' },
@@ -2036,6 +2223,8 @@ export const SHAPES = {
   LabelBody: { label: 'string' },
   ModeSet: { protocolVersion: 'integer', agentId: 'string', outcome: 'string', turnActive: 'boolean' },
   ModelList: { protocolVersion: 'integer', models: 'array' },
+  MoveAgent: { mark: 'string', claudeAgentId: 'string', succession: 'array' },
+  NameTranscript: { mark: 'string', claudeAgentId: 'string', transcriptId: 'string' },
   OrderAccounts: { vendor: 'string', labels: 'array' },
   RegisterSession: { nonceHash: 'string' },
   ReturnSwitch: { on: 'boolean' },
@@ -2044,6 +2233,7 @@ export const SHAPES = {
   SessionAgentsView: { protocolVersion: 'integer', agents: 'array' },
   SessionEnded: { protocolVersion: 'integer', agents: 'array' },
   SessionRegistered: { protocolVersion: 'integer', registered: 'boolean' },
+  SessionSucceeded: { sessionId: 'string', continuedInSessionId: 'string' },
   SetMode: { permissionMode: 'string', claudeSandbox: 'object' },
   SettingsPatch: { revision: 'string', reset: 'array' },
   ShutdownAck: { protocolVersion: 'integer', stopping: 'boolean' },

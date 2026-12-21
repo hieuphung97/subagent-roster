@@ -48,9 +48,9 @@
 
 import type { EngineInterface, Timer } from 'claude-code'
 
-import { noteFoldedOf } from './accountline'
+import { noteFoldedOf, noteSystemMarks } from './accountline'
 import { eventLog, logCall, markStopInFlight, resolveAgent, wordsOf, type Creation, type RosterAgent } from './agent'
-import { call, describe, type BrokerLink, type Reply } from './broker'
+import { callAgent, describe, type BrokerLink, type Reply } from './broker'
 import { MAX_WAIT_SECS, SHAPES, type AgentEnded, type AgentEventsPage, type AgentParked, type AgentState } from './contract.gen'
 import { mismatch } from './ensure'
 import { resolveLost } from './created'
@@ -118,7 +118,7 @@ type WaitEnd = 'bound' | 'polls'
  */
 async function readEnd($: EngineInterface, a: RosterAgent, link: BrokerLink, configured: unknown, waited?: WaitEnd): Promise<StopOutcome> {
   const w = wordsOf(a)
-  const r = await retryUnreached($, configured, link, (at) => call<AgentState>($, at, 'GET', `/agents/${a.brokerId}`))
+  const r = await retryUnreached($, configured, link, (at) => callAgent<AgentState>($, at, 'GET', `/agents/${a.brokerId}`, undefined, a.from))
   await logCall($, a, 'GetAgent', r, { why: 'stop', ...(r.kind === 'ok' ? { state: r.body.status, endStatus: r.body.endStatus ?? null, endReason: r.body.endReason ?? null } : {}) })
   if (r.kind === 'ok') {
     const s = r.body
@@ -146,7 +146,7 @@ export async function stopAgent($: EngineInterface, options: Options, a: RosterA
   if (link === undefined) return { text: 'the broker is unavailable, so the stop was not sent; leftovers unknown', isEnding: false }
   // A broker that ended idle is started again and the stop sent once more (Install, C2): that
   // `ensure` is the stop's one, and the fallback below runs no other.
-  const { reply: r, ensured } = await retryUnreachedTold($, options.brokerPath, link, (at) => call<AgentState>($, at, 'POST', `/agents/${a.brokerId}/stop`))
+  const { reply: r, ensured } = await retryUnreachedTold($, options.brokerPath, link, (at) => callAgent<AgentState>($, at, 'POST', `/agents/${a.brokerId}/stop`, undefined, a.from))
   await logCall($, a, 'StopAgent', r, r.kind === 'ok' ? { state: r.body.status } : {})
   if (r.kind === 'http' && r.status === 404) return readEnd($, a, currentLink() ?? link, options.brokerPath)
   if (r.kind === 'down' || r.kind === 'unauthorized') {
@@ -183,11 +183,14 @@ export async function awaitEnd($: EngineInterface, a: RosterAgent, link: BrokerL
     const read = a.transcript.agentEnded
     if (read !== undefined) return ended(read)
     const wait = Math.max(1, Math.min(MAX_WAIT_SECS, Math.ceil((deadline - now) / 1000)))
-    const p = await call<AgentEventsPage>($, link, 'GET', `/agents/${a.brokerId}/events?after=${cursor}&wait=${wait}`)
+    const p = await callAgent<AgentEventsPage>($, link, 'GET', `/agents/${a.brokerId}/events?after=${cursor}&wait=${wait}`, undefined, a.from)
     if (p.kind === 'ok' && mismatch(SHAPES.AgentEventsPage, p.body) === undefined) {
       // A4 (feature fix round 2, F4): the broker drops what this poll passes, and no reader may come
       // after the end, so the page's facts are noted before the end is taken.
       noteFacts(a, p.body.events, cursor)
+      // A3a (fix round 1, T1-6): a move onto the system ChatGPT account on this page raises its
+      // notice before the end is taken. The page is read only: no cursor of the carrier moves.
+      await noteSystemMarks($, a, p.body.events)
       const ev = p.body.events.map((x) => x.data).find(isAgentEnded)
       if (ev !== undefined) return ended(ev)
       const c = Number(p.body.cursor)
@@ -266,7 +269,7 @@ export async function parkAgent($: EngineInterface, options: Options, a: RosterA
     // so the `agent/parked` already read, the refusal's own park, is the one this park resolves on.
     if (!(a.parkedAtRest === true && t.parksDue === 0)) t.agentParked = undefined
     // That `ensure` is the park's one (Install, C2): the fallback below runs no other.
-    const { reply: r, ensured } = await retryUnreachedTold($, options.brokerPath, link, (at) => call<AgentState>($, at, 'POST', `/agents/${a.brokerId}/park`))
+    const { reply: r, ensured } = await retryUnreachedTold($, options.brokerPath, link, (at) => callAgent<AgentState>($, at, 'POST', `/agents/${a.brokerId}/park`, undefined, a.from))
     a.parkedAtRest = undefined
     await logCall($, a, 'ParkAgent', r, r.kind === 'ok' ? { state: r.body.status } : {})
     if ((r.kind === 'http' && (r.status === 404 || (r.status === 409 && r.code === 'agent-ended'))) || r.kind === 'down' || r.kind === 'unauthorized') {
@@ -300,7 +303,7 @@ export async function parkAgent($: EngineInterface, options: Options, a: RosterA
     if (read !== undefined && (t.parksDue === undefined || t.parksDue === 0)) return parkedOf(read)
     const wait = Math.max(1, Math.min(MAX_WAIT_SECS, Math.ceil((deadline - now) / 1000)))
     const after = a.transcript.cursor
-    const p = await call<AgentEventsPage>($, link, 'GET', `/agents/${a.brokerId}/events?after=${after}&wait=${wait}`)
+    const p = await callAgent<AgentEventsPage>($, link, 'GET', `/agents/${a.brokerId}/events?after=${after}&wait=${wait}`, undefined, a.from)
     if (p.kind === 'ok' && mismatch(SHAPES.AgentEventsPage, p.body) === undefined) {
       const fresh = p.body.events.filter((x) => Number(x.seq) > a.transcript.cursor)
       if (fresh.length > 0) {
@@ -312,6 +315,9 @@ export async function parkAgent($: EngineInterface, options: Options, a: RosterA
       // A move or a skip this page told (claude-pool step 2, Task 5): a toast, never a line. A5a Task
       // 10 (fix round 1, T10-2): its blocks first, in this step, for the call that serves now.
       await noteFoldedOf($, a)
+      // A3a (the review of the whole branch, WB-1): the marks of the whole page, the events this
+      // wait did not fold too; a mark taken above counts once.
+      await noteSystemMarks($, a, p.body.events)
       const data = p.body.events.map((x) => x.data)
       const ended = data.find(isAgentEnded)
       if (ended !== undefined) {
@@ -328,7 +334,7 @@ export async function parkAgent($: EngineInterface, options: Options, a: RosterA
     return readLive(readEnd($, a, link, options.brokerPath))
   }
   // Past the bound: one read. A parked state is still a park (it may not have completed).
-  const s = await retryUnreached($, options.brokerPath, link, (at) => call<AgentState>($, at, 'GET', `/agents/${a.brokerId}`))
+  const s = await retryUnreached($, options.brokerPath, link, (at) => callAgent<AgentState>($, at, 'GET', `/agents/${a.brokerId}`, undefined, a.from))
   await logCall($, a, 'GetAgent', s, { why: 'park', ...(s.kind === 'ok' ? { state: s.body.status } : {}) })
   if (s.kind === 'ok' && mismatch(SHAPES.AgentState, s.body) === undefined && s.body.status === 'parked') {
     const when = (await $.clock.now()) >= deadline ? ` after ${Math.round(STOP_WAIT_MS / 1000)} s` : ` after ${STOP_POLLS} event polls without agent/parked`

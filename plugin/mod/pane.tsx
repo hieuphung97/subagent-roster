@@ -656,6 +656,8 @@ export function readyWords(v: AccountsView, vendor?: string): string {
  * "Next reset" (design 2, O1): over the accounts whose state is a limit, the earliest reset time
  * Accounts draws ("limit · resets HH:MM", or "limit · resets Dec 6 HH:MM" on another day), then how many accounts are at a limit ("HH:MM · N
  * account(s)"); "none" when no account is; "none known" when one is and none has a reset time.
+ * Reset marks only (L1a, design 6.2): an account at its limit for a retry mark alone
+ * (`retryUntilMs`) counts as at a limit and gives no time.
  */
 export function nextResetLine(v: AccountsView): string {
   const limited = v.accounts.filter((a) => a.state === 'limit')

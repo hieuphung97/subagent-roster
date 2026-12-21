@@ -22,9 +22,9 @@
 // is today's Reset while one is set and nothing while none is, and only that Select's handler knows
 // its value (safety F5, at `deskControlsOf`); before a read, or after a failed one, each setting is
 // one line "Label: value". The two needs are space-between rows, the state right, `warning` when not met. The return
-// switch is a row, its label and a Select "On" / "Off", its two help lines under it; a choice sends
+// switch is a row, its label and a Select "On" / "Off", its help lines under it (two, then W4); a choice sends
 // the chosen value, and the value already kept sends nothing; with no press, its line "Label: on"
-// and its two help lines. On Desktop each heading's lines ("Defaults per kind", the needs) are a
+// and its help lines. On Desktop each heading's lines ("Defaults per kind", the needs) are a
 // group each (`st.group`, with its heading; no card). The Codex models' lines (pane P6) are one
 // group with no heading.
 //
@@ -38,7 +38,7 @@
 // all grey. A row's press opens that setting ALONE (`opened`, this module's memory): "← Settings"
 // first, its name, then its choices (`st.settingChoice`; the current one with a green ✔) or today's
 // Input and Reset; then its explanation in today's words (only the return switch has one: its two
-// sentences); the last press's note; the hint. A choice's press goes back to the list and sends
+// sentences, then W4 of A3a's design, section 6); the last press's note; the hint. A choice's press goes back to the list and sends
 // today's write for it: the mode's write; an effort's write, or today's Reset for "As Claude Code
 // decides" / "As Codex decides"; "First usable account" and "Current account until its limit" are
 // the return switch turned on and off (a press with no value: the opposite of the drawn one). The
@@ -81,6 +81,8 @@ export type SettingsUi = Pick<ReturnType<EngineInterface['ui']['resolve']>, 'Inp
 export const RETURN_LABEL = 'New subagents go to the first usable account'
 export const RETURN_HELP = 'Off: stay on the current account until it reaches its limit, then move on.'
 export const RETURN_WHEN = 'Takes effect from the next new subagent.'
+/** W4 (A3a design, section 6), the owner's words: drawn after today's help of "New subagents", last. */
+export const RETURN_SYSTEM_LAST = 'The System default account is always left as soon as another account is usable.'
 
 /** What a default reads until it is set. */
 export const AS_DECIDES = 'As Claude Code decides'
@@ -509,7 +511,7 @@ function terminalList(st: PaneStyle, kit: SettingsUi, settings: PaneRead<RosterS
 
 /**
  * One opened setting on the terminal (design 2, S1): "← Settings" first, its name, its choices or
- * today's Input, its explanation in today's words (the return switch's two sentences; no other
+ * today's Input, its explanation in today's words (the return switch's two sentences and W4; no other
  * setting has one today), the last press's note, the hint. Undefined when it cannot be drawn (its
  * write could not be sent): the list is drawn instead. Opening and going back send nothing; a
  * choice's press closes the view and sends today's write for it (V3: see `stay` for the two current
@@ -560,7 +562,7 @@ function openedView(st: PaneStyle, kit: SettingsUi, name: SettingName, settings:
     const isDrawn = () => controls.now === undefined || controls.now().accounts?.returnWhenIdle === isOn
     body.push(st.settingChoice('return-first', isOn, RETURN_ON_WORDS, isOn ? stay(isDrawn) : choose({ kind: 'return' })))
     body.push(st.settingChoice('return-current', !isOn, RETURN_OFF_WORDS, !isOn ? stay(isDrawn) : choose({ kind: 'return' })))
-    help.push(RETURN_HELP, RETURN_WHEN)
+    help.push(RETURN_HELP, RETURN_WHEN, RETURN_SYSTEM_LAST)
   } else {
     const vendor = name.startsWith('claude') ? 'claude' : 'codex'
     const field = name.endsWith('model') ? 'model' : 'effort'
@@ -634,15 +636,15 @@ function desktopSection(st: PaneStyle, kit: SettingsUi, settings: PaneRead<Roste
   if (modelLines.length > 0) parts.push(st.group('group-codex-models', modelLines))
   if (accounts !== undefined) {
     // The return switch: one group with no heading. With a press (round 2, part B1; owner item 411):
-    // its row, the label at the left and the Select "On" / "Off" at the right, its two sentences as
+    // its row, the label at the left and the Select "On" / "Off" at the right, its two sentences and W4 as
     // captions under the row; a choice carries the chosen value. With none: today's line and notes.
     const isOn = accounts.returnWhenIdle
     const { Select } = kit
     const onSelect = (chosen: string) => (chosen === 'on' || chosen === 'off' ? controls!.press({ kind: 'return', on: chosen === 'on' }) : undefined)
     const back =
       controls === undefined
-        ? [st.line(`${RETURN_LABEL}: ${isOn ? 'on' : 'off'}`), st.note(RETURN_HELP), st.note(RETURN_WHEN)]
-        : [st.settingSelect('return-row', RETURN_LABEL, <Select key="return" options={RETURN_OPTIONS} value={isOn ? 'on' : 'off'} onSelect={onSelect} />, undefined, [RETURN_HELP, RETURN_WHEN])]
+        ? [st.line(`${RETURN_LABEL}: ${isOn ? 'on' : 'off'}`), st.note(RETURN_HELP), st.note(RETURN_WHEN), st.note(RETURN_SYSTEM_LAST)]
+        : [st.settingSelect('return-row', RETURN_LABEL, <Select key="return" options={RETURN_OPTIONS} value={isOn ? 'on' : 'off'} onSelect={onSelect} />, undefined, [RETURN_HELP, RETURN_WHEN, RETURN_SYSTEM_LAST])]
     parts.push(st.group('group-return', back))
   }
   if (controls?.note !== undefined && controls.note !== '') parts.push(st.line(controls.note))

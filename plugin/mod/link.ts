@@ -6,10 +6,12 @@ import { atom, update } from 'claude-code'
 import type { EngineInterface } from 'claude-code'
 
 import type { RosterBroker } from '../types/index.d.ts'
-import type { BrokerLink, Reply } from './broker'
+import { giveUp, holdNext, originOf, sessionOf, type BrokerLink, type Origin, type Reply } from './broker'
 import { PROTOCOL_VERSION } from './contract.gen'
 import { redrawStatus } from './capability'
 import { brokerPath, ensure, isConfigured, newSession } from './ensure'
+import { proveLoaded } from './loaded'
+import { fateOf, goneAs } from './succession'
 import { blockSession, checkShipped, currentPair, ensureExecutable, FILES_LINE, isGone, isShipped, MARKER_UNREADABLE, readMarkerState, sessionBlock, setPair } from './pair'
 
 // State references are literals: the engine's scan reads them from the source.
@@ -293,8 +295,11 @@ function noteBrokerDown($: EngineInterface, isDown: boolean): void {
   redrawStatus($)
 }
 
-/** Runs `ensure` against the session's pair, or the configured, shipped or development broker, and stores what it found. */
-export async function runEnsure($: EngineInterface, configured: unknown): Promise<RosterBroker> {
+/**
+ * Runs `ensure` against the session's pair, or the configured, shipped or development broker, and stores
+ * what it found. `mayStart` is asked right before the program starts: false starts nothing and changes nothing.
+ */
+export async function runEnsure($: EngineInterface, configured: unknown, mayStart?: () => Promise<boolean>): Promise<RosterBroker> {
   // Install, C3 (`pair.ts`): a session whose pair an update broke starts nothing and runs nothing.
   const blocked = sessionBlock()
   if (blocked !== undefined) {
@@ -337,6 +342,10 @@ export async function runEnsure($: EngineInterface, configured: unknown): Promis
   session ??= newSession()
   const { nonce, nonceHash } = await session
   sessionHash = nonceHash
+  if (mayStart !== undefined && !(await mayStart())) {
+    if (before !== undefined) await update($, broker, () => before!)
+    return { state: 'failed', path, reason: 'this mod instance is no longer the current one' }
+  }
   const ensured = await ensure($, path, nonceHash)
   // A dispatch a person's stop cut (M2c Task 7j, the Task 7i review's LC7i-1; `broker.ts`
   // `isAbortError`): its `ensure` failed for that cut alone, so it changes neither the link nor the
@@ -368,15 +377,80 @@ export async function runEnsure($: EngineInterface, configured: unknown): Promis
 const CUT_REASON = "a person's stop cut this dispatch, so its broker calls failed for that alone; the link is kept as it was"
 
 /**
+ * Whether this instance cannot prove that it is the current one (E2, #135): a reload replaced it (#131;
+ * `loaded.ts`), or its conversation went on elsewhere (`succession.ts` `fateOf`). Each sign is
+ * Claude Code's own and is read without the broker, which may have forgotten them both. The
+ * conversation's is read last, after the pulse's wait (T3-16). It ends within a fixed time: 5 s for the
+ * pulse, 2 s for the row, and the time limits of the programs. Never throws.
+ */
+export async function isSuperseded($: EngineInterface): Promise<boolean> {
+  return (await proveLoaded($)) !== 'yes' || (await fateOf($)) !== 'here'
+}
+
+/**
+ * `isSuperseded`, before a reconnect (design 13.7 (2), T3-06): when the look found this session's own
+ * row, the succession is declared to the broker this instance last reached, in a sending window of its
+ * own, however long the look took. `from`: the event that led here. Never throws.
+ */
+export async function isSupersededSaid($: EngineInterface, from: Origin): Promise<boolean> {
+  if (!(await isSuperseded($))) return false
+  try {
+    const link = ready
+    const s = (await sessionOf($, from)) ?? from.session
+    if (link === undefined || s.left !== undefined || goneAs(s.id) === undefined) return true
+    const hold = holdNext($, s)
+    try {
+      await giveUp($, link, s, hold.isOpen)
+    } finally {
+      hold.release()
+    }
+  } catch {
+    // Not said: the next look says it.
+  }
+  return true
+}
+
+/**
+ * The second look, after `ensure` registered this instance's session at `link` (fix round 3, T3-06 and
+ * T3-16): no check before an act can rule out what happens right after it. When the conversation went
+ * on elsewhere or is not proved to be here, or a reload replaced this instance, the session just
+ * registered is given up at once (`broker.ts` `giveUp`), so nothing of it keeps an agent alive. Seconds
+ * that cannot be counted give no link, and end nothing. The conversation's sign is read last here too.
+ * Never throws.
+ */
+async function isStillCurrent($: EngineInterface, link: BrokerLink, from: Origin): Promise<boolean> {
+  const loaded = await proveLoaded($)
+  const fate = await fateOf($)
+  if (loaded === 'yes' && fate === 'here') return true
+  if (ready === link) ready = undefined
+  const s = (await sessionOf($, from)) ?? from.session
+  if (loaded !== 'no' && goneAs(s.id) === undefined) return false
+  const hold = holdNext($, s)
+  try {
+    await giveUp($, link, s, hold.isOpen)
+  } finally {
+    hold.release()
+  }
+  return false
+}
+
+/**
  * Runs `ensure` again with the session's nonce hash; the link once the broker is ready, marked
  * `isStarted` when `roster-broker start` started a new broker (claude-pool step 4, T5a: a restart).
  * `ensure` itself has then marked every live Claude agent for a claim (Install, C2).
  */
 export async function reEnsure($: EngineInterface, configured: unknown): Promise<(BrokerLink & { isStarted?: true }) | undefined> {
-  const result = await runEnsure($, configured)
-  if (result.state !== 'ready' || ready === undefined) return undefined
-  if (result.registered !== 'started') return ready
-  return { ...ready, isStarted: true }
+  // E2 (#135): a superseded instance starts no broker and registers its old session with none,
+  // whatever call led here (a late 401 above all). Read here, after the answer and before `ensure`,
+  // and once more after it.
+  const from = originOf($)
+  if (await isSupersededSaid($, from)) return undefined
+  // A reload may have come while the conversation's sign was read: one more beat, right before the program.
+  const result = await runEnsure($, configured, async () => (await proveLoaded($)) === 'yes')
+  const link = ready
+  if (result.state !== 'ready' || link === undefined || !(await isStillCurrent($, link, from))) return undefined
+  if (result.registered !== 'started') return link
+  return { ...link, isStarted: true }
 }
 
 /** A `down` whose connection was never made: no broker read the request (`ENOENT`, `ECONNREFUSED`). */

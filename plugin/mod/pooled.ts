@@ -26,7 +26,7 @@
 
 import type { EngineInterface } from 'claude-code'
 
-import { call } from './broker'
+import { call, originOf, type Origin } from './broker'
 import { eventLog } from './agent'
 import { SHAPES, type Claimed, type ClaudeAgentKnown } from './contract.gen'
 import { mismatch } from './ensure'
@@ -75,6 +75,7 @@ export function hasRefusedPooled(agentId: string | undefined): boolean {
 export function parkPooledOnce($: EngineInterface, options: Readonly<Record<string, unknown>>, agentId: string): void {
   if (refused.has(agentId)) return
   refused.add(agentId)
+  const from = originOf($)
   void (async () => {
     try {
       const link = currentLink() ?? (await reEnsure($, options.brokerPath))
@@ -82,7 +83,7 @@ export function parkPooledOnce($: EngineInterface, options: Readonly<Record<stri
         await writeLine($, eventLog, { t: 'ClaimPooled', agentId, outcome: 'no broker' })
         return
       }
-      const r = await retryUnreached($, options.brokerPath, link, (at) => call($, at, 'POST', '/agents/claim', { claudeAgentId: agentId, fromSessionId: '' }))
+      const r = await retryUnreached($, options.brokerPath, link, (at) => call($, at, 'POST', '/agents/claim', { claudeAgentId: agentId, fromSessionId: '' }, from))
       await writeLine($, eventLog, { t: 'ClaimPooled', agentId, reply: r })
     } catch {
       // Swallowed: the refusal or the deny stands without the park.
@@ -137,6 +138,7 @@ function isDownFresh(now: number | undefined): boolean {
  */
 export async function knownClaude($: EngineInterface, options: Readonly<Record<string, unknown>>, agentId: string, cached = false): Promise<ClaudeAgentKnown | null | 'down'> {
   if (cached && knownIds.has(agentId) && (knownIds.get(agentId) !== 'down' || (currentLink() === undefined && isDownFresh(await nowOf($))))) return knownIds.get(agentId)!
+  const from = originOf($)
   try {
     for (let i = 0; i < 2; i++) {
       const link = (i === 0 ? currentLink() : undefined) ?? (await reEnsure($, options.brokerPath))
@@ -145,7 +147,7 @@ export async function knownClaude($: EngineInterface, options: Readonly<Record<s
         if (cached) keep(agentId, 'down')
         return 'down'
       }
-      const r = await call<ClaudeAgentKnown>($, link, 'GET', `/agents/claude/${encodeURIComponent(agentId)}`)
+      const r = await call<ClaudeAgentKnown>($, link, 'GET', `/agents/claude/${encodeURIComponent(agentId)}`, undefined, from)
       if (r.kind === 'down' || r.kind === 'unauthorized' || isUnreached(r)) continue
       const got = r.kind === 'ok' ? (mismatch(SHAPES.ClaudeAgentKnown, r.body) === undefined ? r.body : 'down') : r.status === 404 ? null : 'down'
       await writeLine($, eventLog, { t: 'knownClaude', agentId, known: got === 'down' ? 'down' : got !== null })
@@ -161,15 +163,15 @@ export async function knownClaude($: EngineInterface, options: Readonly<Record<s
 /**
  * Claims the pooled agent the broker knows by this id, from this session (block 1, part B): the
  * broker answers with the agent only when this session is the one its row names; a claim starts no
- * worker. Undefined on any other answer, logged as `ClaimClaude`. Never throws.
+ * worker. `from`: the resume it answers. Undefined on any other answer, logged as `ClaimClaude`. Never throws.
  */
-export async function claimClaude($: EngineInterface, options: Readonly<Record<string, unknown>>, agentId: string): Promise<Claimed | undefined> {
+export async function claimClaude($: EngineInterface, options: Readonly<Record<string, unknown>>, agentId: string, from?: Origin): Promise<Claimed | undefined> {
   try {
     const link = currentLink() ?? (await reEnsure($, options.brokerPath))
     if (link === undefined) return undefined
     const fromSessionId = String(await $.session.id())
     // A broker that ended idle is started again and the claim sent once more (Install, C2).
-    const r = await retryUnreached($, options.brokerPath, link, (at) => call<Claimed>($, at, 'POST', '/agents/claim', { claudeAgentId: agentId, fromSessionId }))
+    const r = await retryUnreached($, options.brokerPath, link, (at) => call<Claimed>($, at, 'POST', '/agents/claim', { claudeAgentId: agentId, fromSessionId }, from))
     const ok = r.kind === 'ok' && mismatch(SHAPES.Claimed, r.body) === undefined
     await writeLine($, eventLog, { t: 'ClaimClaude', agentId, outcome: ok ? 'claimed' : r.kind === 'http' ? (r.code ?? r.status) : r.kind })
     return ok ? (r as { body: Claimed }).body : undefined

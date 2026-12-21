@@ -30,6 +30,7 @@ import { firstLine, railBody, rowBody } from './agentrow'
 import { shownEffort, shownModel, tokenCount } from './facts'
 import { registerAgentLine } from './agentline'
 import { noBackticks, stripUnsafe } from './safe'
+import { noteDrawn, withoutMark } from './succession'
 import { toolLines, toolRowsOf, viewNow, type ToolLine } from './toolrows'
 import { writeLine } from './eventlog'
 import { beginStart, runEnsure, setCoreSwap } from './link'
@@ -37,6 +38,7 @@ import { markPaneOpened, PANE, registerPane, rosterLine } from './pane'
 import { readAccounts } from './paneclient'
 import { checkOrphaned } from './pair'
 import { PASS_SIGNAL_VERSIONS } from './relay'
+import { noteLoaded } from './loaded'
 import { CLAUDE_CARRIER_NAME, registerRoster, startRoster } from './roster'
 import { readHoldAtStart } from './settings'
 import { noteSessionStart } from './session'
@@ -217,6 +219,8 @@ export const register: Register = (on, given) => {
     try {
       // Where this instance runs: whether the session is interactive (`session.ts`).
       noteSessionStart(e)
+      // E2: the sign that this instance is the loaded one (#131; `loaded.ts`).
+      noteLoaded($)
       await clearRelease2($)
       // The M2c probe's Task 5 readings (`m2cprobe.ts`): off by default.
       if (isM2cProbeOn(options)) {
@@ -240,7 +244,10 @@ export const register: Register = (on, given) => {
         }
       }
       await update($, warned, () => false)
-      if ((await $.session.surfaces()).length > 0) await announce($)
+      if ((await $.session.surfaces()).length > 0) {
+        noteDrawn()
+        await announce($)
+      }
       // The broker only serves capabilities the gate allows: with every one off, start nothing.
       if (g.verdicts.some((v) => v.isEnabled)) {
         await runEnsure($, options.brokerPath)
@@ -427,14 +434,16 @@ export const register: Register = (on, given) => {
     const isNamed = e.props.name !== undefined && e.props.name !== e.props.id
     const isCodex = a.engine !== 'claude'
     const word = isCodex ? 'Codex' : a.kind !== undefined ? a.kind : CLAUDE_CARRIER_NAME
+    // E2: the mark on a Codex task's description is the mod's own, never drawn.
+    const label = withoutMark(e.props.label)
     // Track D, Task K3: on `desktop` the rail's row is `<kind>  <label>` only, with no clock read.
-    if (e.surface === 'desktop') return isNamed ? next(e) : next({ ...e, props: { ...e.props, body: railBody(word, e.props.label, isCodex) } })
+    if (e.surface === 'desktop') return isNamed ? next(e) : next({ ...e, props: { ...e.props, body: railBody(word, label, isCodex) } })
     // A clock that refuses (claude-pool step 4, T2): logged once, and the row passed on.
     const now = await viewNow($, 'render')
     if (now === undefined) return next(e)
     const name = isNamed ? noBackticks(stripUnsafe(firstLine(e.props.name) ?? '')).trim() : ''
     // The Codex label is text Codex controls: both helpers (clause 9; `rowBody` applies `stripUnsafe`).
-    const info = isCodex ? { ...e.props, label: noBackticks(e.props.label) } : e.props
+    const info = isCodex ? { ...e.props, label: noBackticks(label) } : e.props
     const body = rowBody(name === '' ? word : name, info, now, { model: shownModel(a), effort: shownEffort(a), tokens: tokenCount(a), queued: a.queued?.length ?? 0 })
     return next({ ...e, props: { ...e.props, body } })
   }).catch(($, e, next) => next(e))
