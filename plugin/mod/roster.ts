@@ -273,8 +273,6 @@ export function SYSTEM_LIMIT(time: string): string {
 }
 /** T12's first sentence with no reset time (the owner's words of 2026-12-09). */
 export const SYSTEM_LIMIT_UNTIMED = 'Subagent Roster: your ChatGPT account (System default) is at its usage limit, and this agent could run only on that account, so no agent was started.'
-/** T12's second sentence: shown only when the refusal says the pool holds another ChatGPT account (`otherAccounts`). */
-export const SYSTEM_LIMIT_OTHERS = "Your other ChatGPT accounts serve Codex agents only in Bypass permissions with Claude Code's sandbox off."
 
 /** The latest time a `Date` holds, in milliseconds. */
 const MAX_DATE_MS = 8_640_000_000_000_000
@@ -282,15 +280,16 @@ const MAX_DATE_MS = 8_640_000_000_000_000
 /**
  * T12 (A5a, D9) from a `codex-system-limit` refusal's own fields, never from its `safe` or its
  * message: the reset when `untilMs` is a decimal count of milliseconds a `Date` can hold, else the
- * owner's form with no time; the second sentence only when `otherAccounts` is `true`.
+ * owner's form with no time. A5b (B3, B7): T12 is one sentence. It shows only when there is no
+ * Codex pool, so there is no other ChatGPT account to name; an older broker's `otherAccounts` is
+ * not read.
  */
-export function systemLimitText(untilMs: string | undefined, otherAccounts: boolean | undefined, nowMs: number, offsetOf: (ms: number) => number = localOffset): string {
+export function systemLimitText(untilMs: string | undefined, nowMs: number, offsetOf: (ms: number) => number = localOffset): string {
   const until = untilMs !== undefined && /^[0-9]{1,16}$/.test(untilMs) ? Number(untilMs) : undefined
   // Fix pass B (T11-1): the time is read shifted by the local offset (`resetWords`), so a reset near
   // the `Date` ceiling that the shift takes past it is no usable time: the form with no time shows.
   const offset = until === undefined || until > MAX_DATE_MS ? undefined : offsetOf(until)
-  const first = until === undefined || offset === undefined || !Number.isFinite(offset) || Math.abs(until + offset * 60_000) > MAX_DATE_MS ? SYSTEM_LIMIT_UNTIMED : SYSTEM_LIMIT(resetWords(until, nowMs, offset))
-  return otherAccounts === true ? `${first} ${SYSTEM_LIMIT_OTHERS}` : first
+  return until === undefined || offset === undefined || !Number.isFinite(offset) || Math.abs(until + offset * 60_000) > MAX_DATE_MS ? SYSTEM_LIMIT_UNTIMED : SYSTEM_LIMIT(resetWords(until, nowMs, offset))
 }
 
 /**
@@ -2936,7 +2935,7 @@ async function landCreate($: EngineInterface, a: RosterAgent, c: CreateArgs, bod
     // A5a, D4: the account could not start the worker in Auto; the broker ended it. T6, by its place.
     if (r.kind === 'http' && r.code === 'claude-no-auto') return r.accountPosition === undefined ? NO_AUTO_CREATE_UNPLACED : NO_AUTO_CREATE(r.accountPosition)
     // A5a, D9: the system ChatGPT account is at its limit, and the create could run only there. T12.
-    if (a.engine !== 'claude' && r.kind === 'http' && r.code === 'codex-system-limit') return systemLimitText(r.untilMs, r.otherAccounts, await $.clock.now())
+    if (a.engine !== 'claude' && r.kind === 'http' && r.code === 'codex-system-limit') return systemLimitText(r.untilMs, await $.clock.now())
     return `${w.failed} ${describe(r)}`
   }
   const wrong = mismatch(SHAPES.AgentCreated, r.body)
@@ -3676,8 +3675,10 @@ async function* resumeStep($: EngineInterface, e: TurnStepInput, a: RosterAgent,
     return yield* parkedEndedStep($, e, a, parkedBy, lines.filter((l) => l !== parkedLine), parkCause)
   }
   // A 403 `claude-mode-refused` refuses the turn for its mode: the agent is not gone, so the final
-  // names the code (decision 0008 §5 (a)). Every other 403 is read as gone.
-  const gone = (r.kind === 'http' && ((r.status === 409 && r.code === 'agent-ended') || r.status === 404 || (r.status === 403 && r.code !== 'claude-mode-refused'))) || r.kind === 'down' || r.kind === 'unauthorized'
+  // names the code (decision 0008 §5 (a)). So does a 403 `cwd-protected`: the turn's folder is one
+  // the agent may not write (a pool folder its set still denies, B13 fault 5), and the agent lives
+  // on for a message in another folder (A5b, review WB-1). Every other 403 is read as gone.
+  const gone = (r.kind === 'http' && ((r.status === 409 && r.code === 'agent-ended') || r.status === 404 || (r.status === 403 && r.code !== 'claude-mode-refused' && r.code !== 'cwd-protected'))) || r.kind === 'down' || r.kind === 'unauthorized'
   if (gone) {
     if (r.kind === 'down' || r.kind === 'unauthorized') {
       // The turn's own `ensure` ran already (Install, C2): its link, and no second `ensure`.

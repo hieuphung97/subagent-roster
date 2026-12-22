@@ -35,7 +35,7 @@ export type BrokerLink = { socket: string; nonce: string }
 
 export type Reply<T = unknown> =
   | { kind: 'ok'; status: 200; body: T }
-  | { kind: 'http'; status: number; code?: string; message: string; safe?: string; safeWhole?: string; accountPosition?: number; untilMs?: string; otherAccounts?: boolean; off?: { feature: string; why: string } }
+  | { kind: 'http'; status: number; code?: string; message: string; safe?: string; safeWhole?: string; accountPosition?: number; untilMs?: string; off?: { feature: string; why: string } }
   | { kind: 'unauthorized'; status: 401; code?: string; message: string; safe?: string }
   | { kind: 'down'; message: string; cut?: true }
 
@@ -316,13 +316,12 @@ async function send<T>($: Host, link: BrokerLink, s: Session, method: string, pa
   if (res.status === 401) return { kind: 'unauthorized', status: 401, message: text, ...(code === undefined ? {} : { code }), ...(safe === undefined ? {} : { safe }) }
   const said = res.status === 200 ? `a 200 reply that is not a JSON object` : text
   // A5a: `accountPosition` (a start refused `claude-no-auto`) when it is a positive integer,
-  // `untilMs` (`accounts-out`, `codex-system-limit`) when it is a string, and `otherAccounts`
-  // (`codex-system-limit`) when it is a boolean, in both forms.
+  // and `untilMs` (`accounts-out`, `codex-system-limit`) when it is a string, in both forms. A5b
+  // (B7): an older broker's `otherAccounts` is not copied; nothing reads it.
   const pos = obj?.accountPosition
   const extra = {
     ...(typeof pos === 'number' && Number.isInteger(pos) && pos > 0 ? { accountPosition: pos } : {}),
     ...(typeof obj?.untilMs === 'string' ? { untilMs: obj.untilMs } : {}),
-    ...(typeof obj?.otherAccounts === 'boolean' ? { otherAccounts: obj.otherAccounts } : {}),
     // D2: the Codex feature that is off, and why, when the broker names one.
     ...(typeof obj?.feature === 'string' && typeof obj.why === 'string' ? { off: { feature: obj.feature, why: obj.why } } : {}),
   }

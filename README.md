@@ -74,7 +74,7 @@ The uninstall leaves these files and folders of Subagent Roster. You can delete 
 
 - macOS only.
 - Bypass permissions and Auto are the supported modes. Manual, accept edits, plan mode and Claude Code's sandbox are not supported yet.
-- In Auto mode, Codex subagents run on the account your Codex CLI is signed in to.
+- Outside Bypass permissions, a Codex subagent that reaches a usage limit is not moved to your next account. Its turn fails with Codex's message. A new Codex subagent is placed as usual: Roster passes over an account while it is marked as at its limit for that subagent's model.
 - In Auto mode a subagent on your extra accounts does not ask you anything. When Auto blocks an action, the subagent's view says so, and it goes on without that action.
 - Your own subscription accounts only. An API key is refused.
 - A Claude Code installed with npm or Homebrew is not found. Use Claude Code's own installer.
@@ -92,4 +92,4 @@ Apache-2.0. See `LICENSE`. Third-party licences are in `THIRD-PARTY-NOTICES`.
 
 Subagent Roster is not affiliated with Anthropic or OpenAI.
 
-Version 0.11.0, from source commit `1cc206e066dc3b45963b448a443e7aa539ca1911`. See `SOURCE`.
+Version 0.12.0, from source commit `4e31d594c7ed5b6002f99fc73661c17313ad42fa`. See `SOURCE`.
