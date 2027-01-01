@@ -121,6 +121,8 @@ export type Transcript = {
   agentEnded?: AgentEnded
   /** The last `agent/parked` seen (M2c Task 4): a park's own wait reads it when the carrier read it first. */
   agentParked?: AgentParked
+  /** The `agentParked` that stood when the last turn began: a park of before that turn (S4; `foundParked`). */
+  parkedBeforeTurn?: AgentParked
   /** `approval/requested` and `input/requested` events not answered yet, oldest first (Task 2). */
   requests: Record<string, unknown>[]
   /** The newest `codex/state` not yet noted (`capability.ts` `noteCodexOf`; M2c Task 3). */
@@ -276,6 +278,7 @@ export function beginTurn(t: Transcript, turnId: string, adoptRoot = false): voi
   if (adoptRoot) t.movedTurn = turnId
   t.pendingContinue = undefined
   t.turnId = turnId
+  t.parkedBeforeTurn = t.agentParked
   t.answer = undefined
   t.answerFinal = undefined
   t.gapped = false

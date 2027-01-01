@@ -228,7 +228,8 @@ function markParked(a: RosterAgent, text: string): string {
  * the abort a TaskStop's kill raises sends no Interrupt. Never throws for a broker failure.
  *
  * `post === false` (claude-pool step 2, Task 4): the broker has parked the agent, or is parking it,
- * at a usage-limit refusal, as an answer of the continue route proved. Nothing is posted: the
+ * at a usage-limit refusal, as an answer of the continue route proved; or it parked the agent by itself,
+ * as a turn's 409 `signin-busy` proved (S4). Nothing is posted: the
  * agent counts as parked (while this park is current, until a read finds it live) and only the wait
  * runs. While a refused Claude turn's chain counts its parks (`parksDue`), the wait, in both modes,
  * resolves on a read `agent/parked` only once no counted park is due, and a page's own

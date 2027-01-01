@@ -158,7 +158,7 @@ export type RosterAgent = {
    */
   /** `isTurnRun`: a Codex turn was started and its poll then failed, so the final names the model that ran (dogfood D4, fix 1). */
   /** `isFollowFailure`: a failed step's text (issue #95), whose last words may say how to go on: they are checked again as it is sent (A6, T8-2). */
-  /** `isAlone`: the text of a continue whose turn did not run, which is the whole final (`ALONE` in `roster.ts`). */
+  /** `isAlone`: the text of a continue, or of a repost after the worker's own turn, whose turn did not run, which is the whole final (`ALONE` in `roster.ts`). */
   final?: { text: string; usage: TurnUsage | null; end?: FinalEnd; isTurnRun?: true; isFollowFailure?: true; isAlone?: true }
   /** Whether the current Claude turn's final stop was emitted. */
   finalEmitted: boolean
@@ -373,7 +373,8 @@ export type RosterAgent = {
   continues?: number
   /**
    * The broker parked this agent at a usage-limit refusal that ended the turn (claude-pool step 2,
-   * Task 4): an answer of the continue route proved it parked, being parked or ending. The turn-end
+   * Task 4): an answer of the continue route proved it parked, being parked or ending. So does a turn's
+   * 409 `signin-busy` for an agent that the mod did not know as parked (S4; `foundParked`). The turn-end
    * park awaits that park with no POST.
    */
   brokerParked?: true

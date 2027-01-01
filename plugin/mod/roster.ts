@@ -1601,6 +1601,46 @@ async function resumeParked($: EngineInterface, a: RosterAgent, by: 'killed' | '
     : `This agent's ${w.agent} was being parked when ${when}, and the park did not complete; this turn resumes it on the same thread.`
 }
 
+/** The marks that say that an agent is parked and how, as they stood before `resumeParked` cleared them. */
+type ParkMarks = Pick<RosterAgent, 'endingStop' | 'endingKind' | 'isParked' | 'parkCause'> & { routinePark: RosterAgent['transcript']['routinePark']; generation: number }
+
+/** Keeps the park's marks for a turn start that the broker may refuse; read directly before `resumeParked`. */
+function parkMarksOf(a: RosterAgent): ParkMarks {
+  // `resumeParked` counts itself: a park or a resume after it makes the count another one.
+  return { endingStop: a.endingStop, endingKind: a.endingKind, isParked: a.isParked, parkCause: a.parkCause, routinePark: a.transcript.routinePark, generation: (a.parkGeneration ?? 0) + 1 }
+}
+
+/**
+ * S4: the broker refused the turn that would have resumed this agent (409 `signin-busy`), and the agent
+ * is parked there as it was. Its marks are put back, so the turn's end posts no park and waits for none,
+ * and the next message resumes it as this one did. Not when the agent ended, or when a newer stop, park
+ * or resume came while the post was out: the marks are theirs then. `isKilled` and `stopInFlight` stay
+ * cleared: each reader of them that a parked agent can meet reads `endingStop` or `isParked` beside them.
+ */
+function putParkBack(a: RosterAgent, m: ParkMarks): void {
+  if (a.isEnded || a.endingStop !== undefined || a.parkGeneration !== m.generation) return
+  a.endingStop = m.endingStop
+  a.endingKind = m.endingKind
+  a.isParked = m.isParked
+  a.parkCause = m.parkCause
+  a.transcript.routinePark = m.routinePark
+}
+
+/**
+ * S4: the broker refused a turn with 409 `signin-busy`, which it says of a parked agent alone, and the mod
+ * did not know this agent as parked: the broker parked it by itself, after the worker's own turn or for its
+ * mode. So the turn's end posts no park and awaits the broker's (`brokerParked`). That `agent/parked` was
+ * read since the last turn began, or is still to be read; one read before that turn is an earlier park's and
+ * is dropped, as a posted park drops it. `count`: the park count when the flow began; the guards are
+ * `putParkBack`'s.
+ */
+function foundParked(a: RosterAgent, count: number | undefined): void {
+  if (a.isEnded || a.endingStop !== undefined || a.parkGeneration !== count) return
+  const t = a.transcript
+  if (t.agentParked === t.parkedBeforeTurn) t.agentParked = undefined
+  a.brokerParked = true
+}
+
 /**
  * When a park happened, in a resume's words: when the agent's last turn ended, for the park the mod
  * starts at a Claude turn's end (`parkCause`; claude-pool step 5, Task 5); otherwise by who stopped it.
@@ -2888,13 +2928,19 @@ export const CHANGE_OPEN =
  */
 export const RELOAD_FAILED =
   'Codex turn failed: this agent started in Bypass permissions, and Roster could not verify that its change to the sandbox is complete, so this turn did not run. A later message can try again.'
+/** What a turn's start says, after the agent's own words, when the broker refused it with 409 `signin-busy` (S4, 6.9). */
+const SIGNIN_TURN = "this agent's account is being signed in again, so this turn did not run. Send the message again when the account is signed in again."
+/** The same for a continue, after a usage limit or a mode refusal: a part of the turn ran before it. */
+const SIGNIN_CONTINUE = "this agent's account is being signed in again, so the turn could not go on. What it did so far stays. Send a message to go on when the account is signed in again."
 /**
  * The codes of a refused turn start, or of a refused continue, whose final is one text alone (`ALONE`): the
- * turn did not run, so no line about how it runs stands beside the text.
+ * turn did not run, so no line about how it runs stands beside the text. The text is looked up by the code
+ * and by the route that was refused.
  */
-const FINAL_ALONE: ReadonlyMap<string, string> = new Map([
-  ['change-open', CHANGE_OPEN],
-  ['reload-failed', RELOAD_FAILED],
+const FINAL_ALONE: ReadonlyMap<string, (w: Words, route: 'turn' | 'continue') => string> = new Map([
+  ['change-open', () => CHANGE_OPEN],
+  ['reload-failed', () => RELOAD_FAILED],
+  ['signin-busy', (w: Words, route: 'turn' | 'continue') => `${w.failed} ${route === 'turn' ? SIGNIN_TURN : SIGNIN_CONTINUE}`],
 ])
 /**
  * How a later step of a Roster agent the mod has no record of ends: the mod was reloaded mid-turn
@@ -4008,6 +4054,10 @@ async function* resumeStep($: EngineInterface, e: TurnStepInput, a: RosterAgent,
   let parkedBy: 'killed' | 'TaskStop' | undefined
   // Read before `resumeParked` clears it: an answer after the resume's turn was refused still names it.
   const parkCause = a.parkCause
+  // S4: what a 409 `signin-busy` puts back, while this step is still the one that runs the agent.
+  let parkMarks: ParkMarks | undefined
+  const parkCount = a.parkGeneration
+  const owner = stepSignals.get(a)
   if (a.endingStop !== undefined && a.endingKind === 'park') {
     // The wait is this Claude turn's: when the turn ends meanwhile, no turn is started (B1).
     const wait = { turnId: e.turnId, isCut: false }
@@ -4021,6 +4071,7 @@ async function* resumeStep($: EngineInterface, e: TurnStepInput, a: RosterAgent,
     if (!a.isEnded && (hasSessionEnded(a) || end.isEnding)) return yield* parkedEndedStep($, e, a, 'killed')
     if (!a.isEnded) {
       parkedBy = 'killed'
+      parkMarks = parkMarksOf(a)
       parkedLine = await resumeParked($, a, parkedBy, end.isParked === true)
       // Claude-pool step 4, T5b: the resume of a clean routine park writes no line; the log keeps it.
       if (parkCause === 'turnEnd' && end.isParked === true && a.transcript.routinePark === 'quiet') parkedLine = undefined
@@ -4028,6 +4079,7 @@ async function* resumeStep($: EngineInterface, e: TurnStepInput, a: RosterAgent,
   } else if (a.isParked === true && a.endingStop === undefined) {
     if (hasSessionEnded(a)) return yield* parkedEndedStep($, e, a, 'TaskStop')
     parkedBy = 'TaskStop'
+    parkMarks = parkMarksOf(a)
     parkedLine = await resumeParked($, a, parkedBy, true)
   }
   a.transcript.routinePark = undefined
@@ -4278,8 +4330,12 @@ async function* resumeStep($: EngineInterface, e: TurnStepInput, a: RosterAgent,
     // After D's repost no interrupt was sent (the bound above): the reply alone.
     return yield* finalStep($, e, a, lines, isInterrupted ? `${w.failed} ${describe(r)} (the earlier turn did not end after the interrupt).` : `${w.failed} ${describe(r)}`, null, undefined, replyReason(r))
   }
-  const alone = r.kind === 'http' && r.status === 409 && r.code !== undefined ? FINAL_ALONE.get(r.code) : undefined
+  const alone = r.kind === 'http' && r.status === 409 && r.code !== undefined ? FINAL_ALONE.get(r.code)?.(w, 'turn') : undefined
   if (alone !== undefined) {
+    if (r.kind === 'http' && r.code === 'signin-busy' && stepSignals.get(a) === owner) {
+      if (parkMarks !== undefined) putParkBack(a, parkMarks)
+      else foundParked(a, parkCount)
+    }
     // The governance lines are said once for an agent: the next turn says those that this one leaves out.
     a.isGoverned = wasGoverned
     return yield* finalStep($, e, a, ALONE, alone, null, undefined, replyReason(r))
@@ -4791,7 +4847,7 @@ function takeContinued($: EngineInterface, a: RosterAgent, mark: NonNullable<Ros
  * the route, which parked the agent at the refusal.
  */
 function isParkedAnswer(t: RosterAgent['transcript'], r: Extract<Reply, { kind: 'http' }>): boolean {
-  // `reload-failed` and `change-open` are said of a parked agent alone, and start nothing.
+  // `reload-failed`, `change-open` and `signin-busy` are said of a parked agent alone, and start nothing.
   if (r.status === 409) return r.code === 'not-limited' || (r.code !== undefined && FINAL_ALONE.has(r.code))
   if (r.status === 502) {
     // A5a Task 9: a 502 `claude-no-auto` is a boot refused before its prompt step, as `worker-refused` is.
@@ -5222,8 +5278,9 @@ export async function continueAfterLimit(
       continue
     }
     // A5c (T2, T3): the broker tells that the change of the agent's thread stopped, or that an earlier one is open.
+    // S4: or that the agent's account is being signed in again.
     // No turn ran, so its text takes the place of the refused one. Once the posts are over nothing replaces that.
-    const alone = r.kind === 'http' && r.status === 409 && r.code !== undefined ? FINAL_ALONE.get(r.code) : undefined
+    const alone = r.kind === 'http' && r.status === 409 && r.code !== undefined ? FINAL_ALONE.get(r.code)?.(wordsOf(a), 'continue') : undefined
     if (alone !== undefined) {
       a.final = { text: alone, usage: mapUsage(addUsage(a.switchedUsage, refusal.usage), model), isAlone: true }
       // This final names no model, and no later one names the refused turn's.
@@ -7172,6 +7229,7 @@ export async function selfTurnWait($: EngineInterface, a: RosterAgent, link: Bro
   // Fix round 6 (T8-21): the step that owns the carrier at this flow's entry. A new step installs its
   // signal before its step zero clears the old slot, so only this tells a newer owner at the cut.
   const owner = stepSignals.get(a)
+  const parkCount = a.parkGeneration
   const st = await callAgent<AgentState>($, link, 'GET', `/agents/${a.brokerId}`, undefined, a.from)
   const running = st.kind === 'ok' && st.body.status === 'active' ? (st.body.turnId ?? undefined) : undefined
   if (running !== undefined) {
@@ -7229,6 +7287,12 @@ export async function selfTurnWait($: EngineInterface, a: RosterAgent, link: Bro
   // Fix round 2 (SF-7): as `resumeStep`'s: the next carrier call folds the park and ends the turn.
   if (isParkUnclean(r)) {
     a.uncleanPark = { parked: parkedBefore }
+    return
+  }
+  // S4: as `resumeStep`'s: the worker was parked at its own turn's end, and the account is being signed in again.
+  if (r.kind === 'http' && r.status === 409 && r.code === 'signin-busy') {
+    if (stepSignals.get(a) === owner) foundParked(a, parkCount)
+    a.final = { text: `${wordsOf(a).failed} ${SIGNIN_TURN}`, usage: null, isAlone: true }
     return
   }
   if (r.kind !== 'ok') {
@@ -9414,6 +9478,7 @@ export function registerRoster(on: On, options: Options): void {
       if (turnEndHow === 'park' && a.engine === 'claude' && a.workflow === undefined) a.transcript.routinePark = 'due'
       // After a continue that ended the turn with the agent proved parked (claude-pool step 2, Task 4),
       // the park awaits the broker's own and posts nothing: a POST would answer with no event of its own.
+      // So too after a turn refused with `signin-busy` (S4, `foundParked`).
       void startKilledStop($, options, a, e.turnId, turnEndHow, a.brokerParked !== true)
     }
     if (a !== undefined) a.brokerParked = undefined

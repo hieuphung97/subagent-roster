@@ -192,7 +192,8 @@ export type AccountView = {
    */
   position: number
   /**
-   * Whether the pane may offer its removal: a file entry with no agent placed on it.
+   * Whether the pane may offer its removal: a file entry that no agent holds. A kept Codex park
+   * and a Claude agent at rest do not hold it.
    */
   removable: boolean
   /**
@@ -358,8 +359,9 @@ export type AgentEnded = {
    * refused while a create or a resume booted it, could not start for a create, or failed the
    * init guard at a later `system/init` (decision 0008 §5 (b)).
    * `stop`, `session-ended`, `lease-expired`, `shutdown`, `handover-expired` (decision 0003 §5:
-   * an agent handed over and never claimed, with status `stopped`), `broker-restarted` or
-   * `shutdown-leftovers` (§7). A reconciled end (`broker-restarted`, `shutdown-leftovers`) has no
+   * an agent handed over and never claimed, with status `stopped`), `account-removed` (the removal
+   * of its account, with status `stopped`), `broker-restarted` or `shutdown-leftovers` (§7). A
+   * reconciled end (`broker-restarted`, `shutdown-leftovers`) has no
    * live owner and reaches it only through `GET /agents/{id}`: `shutdown-leftovers`, with status
    * `stopped`, is an agent a clean broker shutdown ended with its probe kept for leftovers,
    * reconciled by the next broker once nothing was left.
@@ -518,8 +520,8 @@ export type AgentState = {
   agentId: string
   /**
    * Once `ended`: `stop`, `session-ended`, `lease-expired`, `shutdown`, `handover-expired`,
-   * `broker-restarted`, `shutdown-leftovers` or `worker-exited` (the reason of `agent/ended`,
-   * or of a reconciliation, §7, §9).
+   * `broker-restarted`, `shutdown-leftovers`, `account-removed` or `worker-exited` (the reason of
+   * `agent/ended`, or of a reconciliation, §7, §9).
    * `shutdown-leftovers`, with `endStatus` `stopped`, is an agent a clean broker shutdown ended
    * with its probe kept for leftovers, reconciled by the next broker once nothing was left.
    */
@@ -1307,7 +1309,11 @@ export type ErrorBody = {
    * agent's worker runs a turn it started by itself; nothing was written to it; "The wake as
    * native"), `agent-detached` (409: a turn or a continue names a Claude agent that is
    * detached and was not claimed since; nothing was started and the agent stays detached;
-   * the client claims it, `POST /agents/claim`, and sends the request once more); for either engine and `POST /sessions`, `broker-stopping` (503: the broker is
+   * the client claims it, `POST /agents/claim`, and sends the request once more), `signin-busy`
+   * (409: a turn's start or a continue of a parked Claude agent whose account is being signed in
+   * again, or still holds the mark of such a sign-in; no worker was started and the agent stays as it
+   * was, but when the turn's own change into `auto` had to park an idle worker first: then that worker
+   * has ended and the agent stays parked; S4, #271); for either engine and `POST /sessions`, `broker-stopping` (503: the broker is
    * stopping, by a stop or by its idle end, and ran nothing for the request; the next broker
    * may be sent it again); for the pane's routes (decision 0009; pane plan, Task P2),
    * `accounts-refused` (409: an account verb refused; `safe` holds its reason),
