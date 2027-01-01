@@ -435,7 +435,7 @@ export const DEPENDENCIES: readonly Dependency[] = [
     ],
     rows: [171, 173, 175, 177, 178, 179, 180, 181],
     versions: DEPENDENCY_VERSIONS['model-step-ask-card'],
-    basis: "live TUI and headless rows on CLI 2.1.322 (M2c Tasks 2d, 2f and 2g); on CLI 2.1.323, M2c Task 2i's `probe-card-adopted` (the card's Yes allows, Esc denies) and the plugin test kit's card rows",
+    basis: "live TUI and headless rows on CLI 2.1.322 (M2c Tasks 2d, 2f and 2g); on CLI 2.1.323, M2c Task 2i's live TUI row, since deleted (the card's Yes allows, Esc denies) and the plugin test kit's card rows",
     check: 'approveStepShape',
     outcome:
       "the file change is denied with the reason shown, as before (owner decision 29 as amended again): the mod's own step relays it, auto mode gives no verdict, and nobody is asked",
@@ -450,7 +450,7 @@ export const DEPENDENCIES: readonly Dependency[] = [
     ],
     rows: [176],
     versions: DEPENDENCY_VERSIONS['host-can-use-tool'],
-    basis: "the host row on CLI 2.1.322 and on Desktop's bundled 2.1.321 by its path (M2c Task 2f), and on CLI 2.1.323 (M2c Task 2i's `probe-card-host-adopted`); what real Desktop draws is the owner's checklist" + V2_PIN,
+    basis: "the host row on CLI 2.1.322 and on Desktop's bundled 2.1.321 by its path (M2c Task 2f), and on CLI 2.1.323 (M2c Task 2i's live host row, since deleted); what real Desktop draws is the owner's checklist" + V2_PIN,
     check: null,
     outcome: 'a host that answers otherwise gives no pass sentence after the ask, so the request is denied',
     sites: ['relay.ts serveApprove'],

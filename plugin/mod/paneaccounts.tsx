@@ -99,8 +99,13 @@
 // most one write (`AccountWrite`), sent by `pane.tsx` through `paneclient.ts`'s write calls with the key read from the accounts view. Remove
 // of an account that is on says "Turn it off first." and sends nothing; Remove of one that is off
 // asks once more ("Remove <name>?", with the rows `Remove` and `Cancel`), and warns when it is the
-// last extra Claude account while a Codex entry stays (owner item 288 (1)). Nothing else sends a
+// last extra Claude account (`lastClaudeWords`; A3b, D12). Nothing else sends a
 // write: no tool and no command argument.
+//
+// A3b (design 6.9 and 7): the default Claude login's entry (`isClaudeSystem`) has words of its own for
+// a login that cannot be used (`LOGIN_WORDS`). It is greyed then: dim, with no mark, and not ready.
+// While it is on, one grey line stands under its row (`SYSTEM_CLAUDE_LINE`). The ChatGPT system entry
+// and the pool entries keep their words.
 
 import type { EngineInterface } from 'claude-code'
 
@@ -234,6 +239,23 @@ export function resetAt(ms: number | undefined, nowMs: number | undefined): stri
   return `${MONTHS[r.m]} ${r.d} ${t}`
 }
 
+/** Whether `a` is the default Claude login's entry (A3b). */
+export function isClaudeSystem(a: Pick<AccountView, 'vendor' | 'system'>): boolean {
+  return a.system && a.vendor === 'claude'
+}
+
+/** The owner's words for a default Claude login that cannot be used, by the entry's state (A3b, design 7). */
+const LOGIN_WORDS: ReadonlyMap<string, string> = new Map([
+  ['signedOut', 'not signed in'],
+  ['apiKey', 'signed in with an API key'],
+  ['notRead', 'not read yet'],
+])
+
+/** Why the default Claude login's entry is greyed; undefined when it is not, and for every other entry. */
+function loginWords(a: AccountView): string | undefined {
+  return isClaudeSystem(a) ? LOGIN_WORDS.get(a.state) : undefined
+}
+
 /** The state words of an account. */
 export function stateWords(a: AccountView, all: readonly AccountView[]): string {
   const at = (s: string | null | undefined) => hhmm(msOf(s))
@@ -252,7 +274,7 @@ export function stateWords(a: AccountView, all: readonly AccountView[]): string 
       break
     }
     case 'signedOut':
-      words = 'signed out'
+      words = loginWords(a) ?? 'signed out'
       break
     case 'needsSignIn':
       words = 'needs sign-in'
@@ -262,14 +284,15 @@ export function stateWords(a: AccountView, all: readonly AccountView[]): string 
       break
     case 'duplicate': {
       const of = all.find((x) => x.label === a.duplicateOf)
-      words = of === undefined ? 'a duplicate of another account' : `a duplicate of the account at position ${of.position}`
+      if (of?.system === true) words = 'a duplicate of your System default account'
+      else words = of === undefined ? 'a duplicate of another account' : `a duplicate of the account at position ${of.position}`
       break
     }
     case 'off':
       words = 'off'
       break
     default:
-      words = 'state not known'
+      words = loginWords(a) ?? 'state not known'
   }
   // Off with a stored record: both facts (P2's handoff, fix 1).
   if (!a.enabled && a.state !== 'off') words = `${words}; off`
@@ -279,7 +302,8 @@ export function stateWords(a: AccountView, all: readonly AccountView[]): string 
 /**
  * The mark and the short state of an account in the list (owner item 338's approved words): `ok`
  * for ready and in use, `attention` for a state that waits or needs the person, none for a state
- * not known or an entry that is off (off with a record: the short words, then " · off").
+ * not known, a greyed default Claude login (A3b) or an entry that is off (off with a record: the
+ * short words, then " · off").
  */
 export function shortState(a: AccountView, all: readonly AccountView[], nowMs?: number): { mark: keyof typeof MARK | undefined; words: string } {
   let mark: keyof typeof MARK | undefined = 'attention'
@@ -300,7 +324,8 @@ export function shortState(a: AccountView, all: readonly AccountView[], nowMs?: 
       break
     }
     case 'signedOut':
-      words = 'signed out'
+      if (loginWords(a) !== undefined) mark = undefined
+      words = loginWords(a) ?? 'signed out'
       break
     case 'needsSignIn':
       words = 'needs sign-in'
@@ -310,7 +335,8 @@ export function shortState(a: AccountView, all: readonly AccountView[], nowMs?: 
       break
     case 'duplicate': {
       const of = all.find((x) => x.label === a.duplicateOf)
-      words = of === undefined ? 'duplicate' : `duplicate of account ${of.position}`
+      if (of?.system === true) words = 'duplicate of System default'
+      else words = of === undefined ? 'duplicate' : `duplicate of account ${of.position}`
       break
     }
     case 'off':
@@ -319,7 +345,7 @@ export function shortState(a: AccountView, all: readonly AccountView[], nowMs?: 
       break
     default:
       mark = undefined
-      words = 'state not known'
+      words = loginWords(a) ?? 'state not known'
   }
   if (!a.enabled) mark = undefined
   if (!a.enabled && a.state !== 'off') words = joinFields([words, 'off'])
@@ -461,8 +487,14 @@ export function accountId(a: Pick<AccountView, 'vendor' | 'label'>): string {
 /** The words that answer Remove on an account that is on: nothing is sent. */
 export const TURN_OFF_FIRST = 'Turn it off first.'
 
-/** The warning of a Remove that takes the last extra Claude account while a Codex entry stays (owner item 288 (1)). */
-export const LAST_CLAUDE = "This is your last extra Claude account. After this, Claude subagents run on your main session's account."
+/** The line under the default Claude login's entry while it is on (A3b, the owner's words, W1). */
+export const SYSTEM_CLAUDE_LINE = 'This is your default login. A limit reached here also stops a session that runs on it.'
+
+/** The warning of a Remove that takes the last extra Claude account while the default login's entry can take its subagents (A3b, D12). */
+export const LAST_CLAUDE = 'This is your last extra Claude account. After this, Claude subagents run on your System default account.'
+
+/** The same, while that entry is off, cannot be used, or is not in the list (A3b, D12). */
+export const LAST_CLAUDE_OFF = 'This is your last Claude account. After this, Claude subagents cannot run until you add an account.'
 
 /** The presses of an open account: the one list (S8). */
 export const PRESSES = ['up', 'down', 'switch', 'remove', 'confirm', 'cancel', 'clear'] as const
@@ -501,11 +533,18 @@ function canMove(list: readonly AccountView[], at: number, up: boolean): boolean
   return at >= 0 && to >= 0 && to < list.length && !list[at]!.system && !list[to]!.system
 }
 
-/** Whether Remove of `a` takes the last extra Claude account while a Codex entry stays. */
+/** Whether Remove of `a` takes the last extra Claude account: the default login's entry is no extra account (A3b, D12). */
 export function isLastClaude(view: AccountsView, a: AccountView): boolean {
-  if (a.vendor !== 'claude') return false
-  const others = view.accounts.some((x) => x.vendor === 'claude' && x.label !== a.label)
-  return !others && view.accounts.some((x) => x.vendor === 'codex')
+  if (a.vendor !== 'claude' || a.system) return false
+  return !view.accounts.some((x) => x.vendor === 'claude' && !x.system && x.label !== a.label)
+}
+
+/** The states of the default Claude login's entry in which it takes the subagents of a removed last account (D12, design 6.9). */
+const TAKES_OVER: ReadonlySet<string> = new Set(['notRead', 'ready', 'inUse', 'limit'])
+
+/** The warning of the last extra Claude account's Remove, by the state of the default login's entry in `view` (A3b, D12). */
+export function lastClaudeWords(view: AccountsView): string {
+  return view.accounts.some((x) => isClaudeSystem(x) && x.enabled && TAKES_OVER.has(x.state)) ? LAST_CLAUDE : LAST_CLAUDE_OFF
 }
 
 /** Compare the words the surface draws, including any suffix already needed by a twin.
@@ -573,7 +612,7 @@ function removeQuestion(name: string): string {
 /** The words of the Remove confirm for `a`: its whole name (fix round 1, V2), and its vendor and position when another entry has the same (A2). */
 export function confirmWords(view: AccountsView, a: AccountView, terminal = true): string[] {
   const words = [removeQuestion(distinctName(view, a, terminal, 'remove'))]
-  if (isLastClaude(view, a)) words.push(LAST_CLAUDE)
+  if (isLastClaude(view, a)) words.push(lastClaudeWords(view))
   return words
 }
 
@@ -731,6 +770,7 @@ function readyOf(list: readonly AccountView[]): string {
  * One vendor's list: one group (`st.group`), the heading and its lines, an
  * account each (`st.account`: two lines on the terminal, its row, the press, and its state; one
  * two lines on Desktop, the name over its caption at the left and the state at the right; part B2) or "No account.".
+ * Under the default Claude login's row, while it is on, its one line (A3b, W1).
  */
 function vendorRows(st: PaneStyle, view: AccountsView, vendor: 'claude' | 'codex', toggle: (key: string) => void, back: () => void) {
   const list = vendorList(view, vendor)
@@ -746,7 +786,8 @@ function vendorRows(st: PaneStyle, view: AccountsView, vendor: 'claude' | 'codex
           // Desktop's two lines (part B2): the name alone on the Button; the system entry's address and the plan, as the one line drew them, under it.
           const title = nameOf(a, MAX_NAME, st.isTerminal)
           const caption = `${systemAddress(a, false, st.isTerminal) ?? ''}${plan}`.trimStart()
-          return st.accountRow({ key: openKey(a), stateKey: `state-${a.vendor}-${a.position}`, lead: `${a.position}.`, name: `${name}${plan}`, bare: name, title, caption, limits: limitsShort(a, st.isTerminal ? LINE_MAX - (4 + width + 2) : undefined), number: a.position, numberWidth: width, isOn: a.enabled, mark: short.mark, words: short.words, onPress: () => toggle(accountId(a)) })
+          const row = st.accountRow({ key: openKey(a), stateKey: `state-${a.vendor}-${a.position}`, lead: `${a.position}.`, name: `${name}${plan}`, bare: name, title, caption, limits: limitsShort(a, st.isTerminal ? LINE_MAX - (4 + width + 2) : undefined), number: a.position, numberWidth: width, isOn: a.enabled && loginWords(a) === undefined, mark: short.mark, words: short.words, onPress: () => toggle(accountId(a)) })
+          return isClaudeSystem(a) && a.enabled ? [...row, st.wrap('system-claude-line', SYSTEM_CLAUDE_LINE, 'grey')] : row
         })
   const out = [st.group(`vendor-${vendor}`, lines, st.heading(vendorWord(vendor), readyOf(list)))]
   // "+ Add account…" under the list, also an empty one (point 5), outside its group.

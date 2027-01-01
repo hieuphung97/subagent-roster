@@ -1,8 +1,8 @@
 // The option boundary (A7, spec D1): what the mod reads of the options Claude Code passes.
 //
-// - A release shows two options, `codexModel` and `codexEffort` (`KEPT_KEYS`). The seven others are
-//   retired from it (`RETIRED_KEYS`): the event log, the four probe switches, the broker path and the
-//   pool switch. A 0.1.0 install may still have saved one, so a release reads only the kept keys
+// - A release shows two options, `codexModel` and `codexEffort` (`KEPT_KEYS`). The four others are
+//   retired from it (`RETIRED_KEYS`): the event log, the two probe switches and the broker path. A
+//   0.1.0 install may still have saved one, so a release reads only the kept keys
 //   (`releaseOptions`). A development checkout reads every option as before.
 // - Whether this build is a release is the constant `IS_RELEASE`. It is false in the source tree.
 //   `scripts/release.sh` rewrites its line to `true` in the packaged copy alone, and refuses the
@@ -24,7 +24,7 @@ export type Options = Parameters<Register>[1]
 export const IS_RELEASE = true
 
 /** The options a release no longer shows, and whose saved values a release ignores. */
-export const RETIRED_KEYS: readonly string[] = ['eventLog', 'renderProbe', 'm2cProbe', 'approveStepProbe', 'approveStepDecline', 'brokerPath', 'claudePool']
+export const RETIRED_KEYS: readonly string[] = ['eventLog', 'renderProbe', 'm2cProbe', 'brokerPath']
 
 /** The options a release shows. */
 export const KEPT_KEYS: readonly string[] = ['codexModel', 'codexEffort']

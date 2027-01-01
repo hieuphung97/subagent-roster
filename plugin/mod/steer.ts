@@ -23,6 +23,8 @@
 //     (claude-pool step 4, T4). While its current task may still take it (`takesHeld`), the answer
 //     says so (`QUEUED`), and `roster.ts` starts one more worker turn with it when the worker turn
 //     ends completed, before the final.
+//   - A fork whose start is open (F1) takes no message: it may still go on natively, and a held one would be
+//     lost then. The sender is told so (`FORK_STARTING`).
 // - Interrupt. A `turn.complete` hook that hears a Roster agent's turn end with `reason: 'aborted'`
 //   (the person's abort) posts `POST /agents/{id}/interrupt` in its own dispatch, unless a stop
 //   (`markStopInFlight`, Task 4) or the agent's end is in flight (`onTurnComplete`, Task 5h.B, in a
@@ -40,7 +42,8 @@
 
 import type { EngineInterface } from 'claude-code'
 
-import { agents, eventLog, logCall, resolveAgent, taskStopStops, wordsOf, type Creation, type RosterAgent } from './agent'
+import { agents, eventLog, isGone, logCall, resolveAgent, taskStopStops, wordsOf, type Creation, type RosterAgent } from './agent'
+import { decideFork } from './fork'
 import { callAgent, describe } from './broker'
 import type { Steer } from './contract.gen'
 import { writeLine } from './eventlog'
@@ -64,6 +67,9 @@ export const QUEUED = "queued for the agent's current task; the agent reads it b
 export const STEERED = 'Message queued for delivery to the agent at its next tool round.'
 
 const PREFIX = 'Subagent Roster'
+
+/** The answer to a message to a fork whose start is open (F1): it is not held. */
+export const FORK_STARTING = `${PREFIX}: the message did not reach the fork: it is still starting. Send it again in a moment.`
 
 /** A result an aborted wait resolves to instead of its value. */
 export const ABORTED: unique symbol = Symbol('aborted')
@@ -120,9 +126,15 @@ export function takeHeld(a: RosterAgent, prompt: string, isResume = true): { pro
 
 export type Target = { kind: 'roster'; a: RosterAgent } | { kind: 'other' } | { kind: 'ambiguous'; ids: string[] }
 
-/** Whether a Roster agent's end is recorded: it is addressed by its agentId only (review T3-4). */
+/** Whether a Roster agent's end is recorded: it is addressed by its agentId only (review T3-4). A fork whose start is open keeps its name, also once its create has failed (F1). */
+function hasLostName(a: RosterAgent): boolean {
+  return isGone(a) && a.fork?.decision !== 'undecided'
+}
+
+/** `hasLostName` by the agent's id. */
 function isEndedRoster(id: string): boolean {
-  return agents.get(id)?.isEnded === true
+  const a = agents.get(id)
+  return a !== undefined && hasLostName(a)
 }
 
 /**
@@ -140,7 +152,7 @@ export async function resolveTarget($: Pick<EngineInterface, 'agent'>, to: strin
   } catch {
     // Unreadable: the recorded names still resolve.
   }
-  for (const a of agents.values()) if (a.name === to && !a.isEnded) ids.add(a.agentId)
+  for (const a of agents.values()) if (a.name === to && !hasLostName(a)) ids.add(a.agentId)
   const rosters = [...ids].filter((id) => agents.has(id))
   if (rosters.length === 0) return { kind: 'other' }
   if (ids.size > 1) return { kind: 'ambiguous', ids: [...ids] }
@@ -204,6 +216,13 @@ export async function serveSendMessage<R>($: EngineInterface, e: SendEvent, next
     const isIdle = r.kind === 'http' && ((r.status === 409 && r.code === 'no-active-turn') || r.status === 404 || r.status === 403)
     if (!isIdle) return { result: { success: false, message: `${PREFIX}: the message did not reach the ${w.agent} (${describe(r)}).` } }
     if (r.kind === 'http' && (r.code === 'codex-feature-off' || r.code === 'codex-incompatible')) offWhy = ` (${describe(r)})`
+  }
+  // F1: read here, after the last wait and in the step that holds or answers. A fork that went native meanwhile is
+  // Claude Code's, and so is its message.
+  if (a.fork?.decision === 'native') return next(e)
+  if (a.fork?.decision === 'undecided') {
+    await writeLine($, eventLog, { t: 'sendMessage', agentId: a.agentId, outcome: 'forkStarting' })
+    return { result: { success: false, message: FORK_STARTING } }
   }
   if (!a.finalEmitted) {
     // The Codex turn is over but this agent's Claude turn has not ended: Claude Code would defer
@@ -308,13 +327,16 @@ function stopWhy(a: RosterAgent, status: string): string {
   return 'killed'
 }
 
-/** A create the step settled `lost` and nothing has found since (create-cut-broker/R1). */
+/**
+ * A create the step settled `lost` and nothing has found since (create-cut-broker/R1). The key alone
+ * says it: a create clears it at its start and when it is found (A3c).
+ */
 function isLostUnread(a: RosterAgent): boolean {
-  return a.lostCreate !== undefined && a.brokerId === undefined && a.creating === undefined
+  return a.lostCreate !== undefined && a.creating === undefined
 }
 
 /** A creation already settled `lost`, for `afterLostCreate` from a hook that came after the step. */
-const LOST_SETTLED: Creation = { settled: Promise.resolve(), outcome: 'lost', isRecreate: false }
+const LOST_SETTLED: Creation = { settled: Promise.resolve(), outcome: 'lost' }
 
 /**
  * A create in flight at an abort whose reply the abort cut (`lost`; M2c Task 7e, A1): once it
@@ -529,6 +551,8 @@ export async function parkAtContinuation($: EngineInterface, a: RosterAgent, cre
 export async function onTurnComplete($: EngineInterface, e: CompleteEvent, stopKilled?: (a: RosterAgent, how: 'park' | 'stop') => void): Promise<void> {
   const a = e.agentId === undefined ? undefined : agents.get(e.agentId)
   if (a === undefined) return
+  // F1 (design 8.1): a fork's start that is still open ends with the turn, before anything is awaited.
+  if (a.fork !== undefined) decideFork(a.fork, 'ended')
   a.finalEmitted = true
   // The turn is over: a switch to auto mode it recorded is never continued (Task 5j.B review, I2).
   // A switch step still waiting reads this and starts no turn.
@@ -564,15 +588,14 @@ export async function onTurnComplete($: EngineInterface, e: CompleteEvent, stopK
   }
   const creating = a.creating
   if (creating !== undefined && !isTaskStopActive(a)) {
-    // A create (or a recreate) in flight: no Codex agent of this turn to interrupt yet. On `killed`
+    // A create in flight: no Codex agent of this turn to interrupt yet. On `killed`
     // its landing is stopped by the create's own path, as a TaskStop's hand-over is.
     await flush()
     const status = await listStatus($, a.agentId)
     await statusCanary($, a, status)
     const why = killWhy(a, status)
     if (why === 'killed') {
-      // A recreate whose create is not sent yet reads the mark and never sends it (review finding
-      // 2); one already sent keeps the hand-over: its landing is stopped.
+      // The create keeps the hand-over: its landing is stopped (review finding 2).
       a.isKilled = true
       creating.isStopHandedOver = true
       creating.isKilled = true

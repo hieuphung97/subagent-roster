@@ -39,6 +39,7 @@ import { SHAPES, type AgentState, type SessionEnded } from './contract.gen'
 import { mismatch } from './ensure'
 import { writeLine } from './eventlog'
 import { currentLink, isSupersededSaid, isUnreached, reEnsure, retryUnreachedTold } from './link'
+import { decideFork, endForkCall } from './fork'
 import { keepPulse } from './loaded'
 import { fateOf, goneAs, noteDrawn } from './succession'
 import { recordStateEnd } from './stop'
@@ -260,13 +261,19 @@ export type Ending = { readonly session: Session; readonly isCurrent: boolean; r
 /**
  * `session.end`'s entry, before it awaits anything (E2, T3-04): the session named `id` is over, its
  * heartbeat stops, and the next session's calls wait for `hold`. The late end of a session
- * this instance left already touches nothing of the current one.
+ * this instance left already touches nothing of the current one. A fork's start of that session that is
+ * still open ends with it (F1, design 8.1); one whose step 0 has not come is the current session's.
  */
 export function beginSessionEnd($: EngineInterface, id?: string): Ending {
   const { session, isCurrent } = leaveSession(id)
   if (isCurrent) {
     isSessionEnded = true
     stopHeartbeat()
+  }
+  for (const a of agents.values()) {
+    if (a.from === undefined ? !isCurrent : a.from.session !== session) continue
+    endForkCall(a)
+    if (a.fork !== undefined && decideFork(a.fork, 'ended')) a.fork.isSessionOver = true
   }
   return { session, isCurrent, hold: holdNext($, session) }
 }

@@ -27,7 +27,7 @@
 import type { RenderChildren } from 'claude-code'
 
 import type { AccountsView, SessionAgentsView } from './contract.gen'
-import type { RosterAgent } from './agent'
+import { isGone, type RosterAgent } from './agent'
 import { lineState } from './agentline'
 import { firstLine, rowTokens } from './agentrow'
 import { shownEffort, shownModel, tokenCount } from './facts'
@@ -96,7 +96,7 @@ export function agentName(a: RosterAgent, description?: string): string {
  * message but is no longer running. A line that runs again (a woken turn) puts it back under "Running".
  */
 export function isDoneRow(a: RosterAgent): boolean {
-  if (a.isEnded) return true
+  if (isGone(a)) return true
   const s = lineState(a)
   return s === 'done' || s === 'failed' || s === 'stopped'
 }
@@ -134,7 +134,7 @@ export function moveLines(m: Move, view: AccountsView | undefined, nameOf: (id: 
   const to = nameOfKey(view, m.to) ?? ANOTHER_ACCOUNT
   // Release 1.1, P9a-4: a reset on another day than the accounts read's reads its day too.
   const reset = m.resetAtMs === undefined ? [] : [`resets ${resetAt(m.resetAtMs, view === undefined ? undefined : msOf(view.readAtMs)) ?? ''}`]
-  const reason = m.reason === 'ineligible' ? 'the model was not offered' : m.reason === 'limit' ? 'usage limit' : shown(m.reason, 40)
+  const reason = m.reason === 'ineligible' ? 'the model was not offered' : m.reason === 'limit' ? 'usage limit' : m.reason === 'sign-in' ? 'needs sign-in' : shown(m.reason, 40)
   return [`${at} ${nameOf(m.agentId)}: ${from} to ${to}`, joinFields([reason, ...reset])]
 }
 

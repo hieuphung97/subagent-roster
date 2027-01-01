@@ -17,11 +17,15 @@
 //   and kept `NAMES_KEEP_MS` (Control, O16), or `another account` when it cannot be read: `account
 //   <name of A> at its limit, resets 5pm; continuing on account <name of B>`. It never holds a
 //   key, and never the broker's `error`.
+// A move because the vendor refused the login of a Codex agent's account (`reason` `sign-in`, package
+// S1b) has its own words in both forms: `changed account: the account needs sign-in`, and `account
+// <name of A> needs sign-in; continuing on account <name of B>`.
 // The event log (off by default) gets the named line; a toast, `Subagent Roster: ` + the named line
 // + `.`, comes for a move, for a skip at a move (`exited`, `refused`, `move-failed`,
 // `codex-feature-off`), and for a create's pass-over (`limit`, `unusable`) only once per key and
 // reset in this mod instance (`toastedPassOvers`, in memory: a reload starts it empty); `recorded-refused` once per key,
-// `signed-out` and `duplicate` once per key and reason, `ineligible` once per key and mark time.
+// `signed-out` and `duplicate` once per key and reason, a `duplicate` of the System default Claude
+// account (`duplicateOfSystem`, A3c) once per key apart from it, `ineligible` once per key and mark time.
 // A reset is written in Claude Code's own form, in local time (`resetWords`): `5pm`, `5:30pm`,
 // `Nov 26 5pm`.
 //
@@ -40,9 +44,13 @@
 // found by its key, and on `account/moved`). The first mark in a session raises one toast,
 // `SYSTEM_NOTICE` (`noteSystemAccount`). A mark counts for the session of the agent's current turn
 // (`a.from`): only when that is the instance's current session generation. The flag
-// (`systemNoticeGeneration`, beside `toastedPassOvers`, in memory) holds the generation it was raised
-// in, so it is clear for each later generation, and a reload starts it empty. It is set before the
-// toast. The words reach no step, final, tool result or transcript line.
+// (`systemNoticeGenerations`, one for each vendor, beside `toastedPassOvers`, in memory) holds the
+// generation it was raised in, so it is clear for each later generation, and a reload starts it
+// empty. It is set before the toast. The words reach no step, final, tool result or transcript line.
+//
+// A3b (design 6.8; words W2): the same for a Claude agent that starts on the person's default Claude
+// login, or moves onto it, while the pool lists another Claude account. Its words are
+// `SYSTEM_NOTICE_CLAUDE`, and it has a flag of its own: one notice for each vendor in a session.
 //
 // A5a Task 10: a block of Auto mode (`worker/blocked`) is drawn on the carrier row as one of T20's two
 // fixed lines (`noteBlocksOf`), never with anything of the event.
@@ -74,15 +82,21 @@ const MAX_DATE_MS = 8_640_000_000_000_000
 /** The pass-over keys this mod instance has toasted (owner item 132): `label|reset`, or `label|reason` with no reset. */
 const toastedPassOvers = new Set<string>()
 
+/** A vendor whose pool ends with the person's own default login. */
+type SystemVendor = 'claude' | 'codex'
+
 /**
- * A3a (design 5.5): the session generation in which this mod instance raised the notice of the system
- * ChatGPT account; undefined before it raised any. The flag is set for the current generation alone:
- * when the generation goes up, it reads as clear.
+ * A3a (design 5.5), A3b (design 6.8): for each vendor, the session generation in which this mod
+ * instance raised the notice of that vendor's system account; absent before it raised any. A flag is
+ * set for the current generation alone: when the generation goes up, it reads as clear.
  */
-let systemNoticeGeneration: number | undefined
+const systemNoticeGenerations = new Map<SystemVendor, number>()
 
 /** A3a, W2: the notice of the system ChatGPT account, word for word. */
 export const SYSTEM_NOTICE = 'Subagent Roster: an agent now runs on your System default ChatGPT account.'
+
+/** A3b, W2: the notice of the person's default Claude login, word for word. */
+export const SYSTEM_NOTICE_CLAUDE = 'Subagent Roster: an agent now runs on your System default Claude account.'
 
 const MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec']
 
@@ -124,6 +138,11 @@ function featureOffWords(n: { feature?: string; why?: string }): string {
   return `${safeClip(n.feature, 40)} is off: ${safeClip(n.why, 400)}`
 }
 
+/** What a `duplicate` duplicates: the System default account (A3c), or an earlier one of the pool. */
+function duplicated(n: { duplicateOfSystem?: true }): string {
+  return n.duplicateOfSystem === true ? 'System default' : 'an earlier one'
+}
+
 /**
  * The line of one notice: the one builder of every account line (pane plan, Task P3; decision 0009,
  * "Names and keys").
@@ -138,7 +157,11 @@ export function accountLine(n: AccountNotice, nowMs: number, offsetOf: (ms: numb
   // A reset no date holds (above 8,640,000,000,000,000 ms) is left out, as no reset is.
   const resets = n.resetsAtMs === undefined || n.resetsAtMs > MAX_DATE_MS ? '' : `, resets ${resetWords(n.resetsAtMs, nowMs, offsetOf(n.resetsAtMs))}`
   if (nameOf === undefined) {
-    if (n.kind === 'moved') return n.reason === 'ineligible' ? 'changed account: the account did not offer this model' : `changed account: the account was at its limit${resets}`
+    if (n.kind === 'moved') {
+      if (n.reason === 'ineligible') return 'changed account: the account did not offer this model'
+      if (n.reason === 'sign-in') return 'changed account: the account needs sign-in'
+      return `changed account: the account was at its limit${resets}`
+    }
     switch (n.reason) {
       case 'exited':
         return 'an account was skipped: it did not start'
@@ -150,7 +173,7 @@ export function accountLine(n: AccountNotice, nowMs: number, offsetOf: (ms: numb
       case 'ineligible':
         return 'an account was skipped: it does not offer this model'
       case 'duplicate':
-        return 'an account was skipped: it is signed in to the same account as an earlier one'
+        return `an account was skipped: it is signed in to the same account as ${duplicated(n)}`
       case 'limit':
         return `an account was skipped: at its limit${resets}`
       case 'unusable':
@@ -169,6 +192,7 @@ export function accountLine(n: AccountNotice, nowMs: number, offsetOf: (ms: numb
   }
   if (n.kind === 'moved') {
     if (n.reason === 'ineligible') return `${who(n.from)} does not offer this model; continuing on ${who(n.to)}`
+    if (n.reason === 'sign-in') return `${who(n.from)} needs sign-in; continuing on ${who(n.to)}`
     return `${who(n.from)} at its limit${resets}; continuing on ${who(n.to)}`
   }
   const label = who(n.label)
@@ -183,7 +207,7 @@ export function accountLine(n: AccountNotice, nowMs: number, offsetOf: (ms: numb
     case 'ineligible':
       return `${label} does not offer this model; skipped`
     case 'duplicate':
-      return `${label} is signed in to the same account as an earlier one; skipped`
+      return `${label} is signed in to the same account as ${duplicated(n)}; skipped`
     case 'limit':
       return `${label} at its limit${resets}; skipped`
     case 'unusable':
@@ -275,6 +299,7 @@ function toastKey(n: AccountNotice): string | boolean {
   if (n.reason === 'exited' || n.reason === 'refused' || n.reason === 'move-failed' || n.reason === 'codex-feature-off') return true
   let key: string
   if (n.reason === 'limit' || n.reason === 'unusable') key = n.resetsAtMs === undefined ? `${n.label}|${n.reason}` : `${n.label}|${n.resetsAtMs}`
+  else if (n.reason === 'duplicate' && n.duplicateOfSystem === true) key = `${n.label}|duplicate|system`
   else if (n.reason === 'recorded-refused' || n.reason === 'signed-out' || n.reason === 'duplicate') key = `${n.label}|${n.reason}`
   else if (n.reason === 'ineligible') key = `${n.label}|ineligible|${n.resetsAtMs}`
   else return false
@@ -327,7 +352,7 @@ export async function noteAccountsOf($: EngineInterface, a: RosterAgent): Promis
         rows.push([callId, rowLine])
         if (rows.length > MAX_ACCOUNT_ROWS) rows.splice(0, rows.length - MAX_ACCOUNT_ROWS)
       }
-      // A3a: a move onto the system ChatGPT account, after the move's own toast.
+      // A3a, A3b: a move onto its vendor's system account, after the move's own toast.
       if (n.kind === 'moved' && n.systemAccount === true) await noteSystemMark($, a, n.seq)
     }
   } catch {
@@ -336,13 +361,14 @@ export async function noteAccountsOf($: EngineInterface, a: RosterAgent): Promis
 }
 
 /**
- * A3a (design 5.5): whether a mark of a turn of session generation `turnGeneration` raises the notice
- * now, the instance's current generation being `nowGeneration`. When it does, the flag is set here,
- * before any toast. A mark of an earlier (or another) generation raises none and sets nothing.
+ * A3a (design 5.5), A3b (design 6.8): whether a mark of a turn of session generation `turnGeneration`
+ * raises `vendor`'s notice now, the instance's current generation being `nowGeneration`. When it does,
+ * that vendor's flag is set here, before any toast. A mark of an earlier (or another) generation
+ * raises none and sets nothing.
  */
-export function takeSystemNotice(turnGeneration: number, nowGeneration: number): boolean {
-  if (turnGeneration !== nowGeneration || systemNoticeGeneration === nowGeneration) return false
-  systemNoticeGeneration = nowGeneration
+export function takeSystemNotice(vendor: SystemVendor, turnGeneration: number, nowGeneration: number): boolean {
+  if (turnGeneration !== nowGeneration || systemNoticeGenerations.get(vendor) === nowGeneration) return false
+  systemNoticeGenerations.set(vendor, nowGeneration)
   return true
 }
 
@@ -380,8 +406,9 @@ export async function noteSystemMarks($: EngineInterface, a: RosterAgent, events
 }
 
 /**
- * A3a (design 5.5; W2): the broker's mark that the agent `a` starts on, or moved onto, the system
- * ChatGPT account. Raises one toast in a session, at its first mark: the mark counts for the session
+ * A3a (design 5.5; W2), A3b (design 6.8; W2): the broker's mark that the agent `a` starts on, or moved
+ * onto, its vendor's system account: the system ChatGPT account, or the person's default Claude login.
+ * Raises one toast for each vendor in a session, at its first mark: the mark counts for the session
  * of the agent's current turn (`a.from`; a call made with none goes as the current session). The
  * surfaces are read first; then the flag's test, its set and the toast, with no await between. The
  * words go to the toast alone. Never throws.
@@ -390,8 +417,9 @@ export async function noteSystemAccount($: EngineInterface, a: RosterAgent): Pro
   try {
     const surfaces = await toastSurfaces($)
     const turnGeneration = a.from?.session.generation ?? currentGeneration()
-    if (!takeSystemNotice(turnGeneration, currentGeneration())) return
-    $.ui.toast(toastText(SYSTEM_NOTICE, surfaces), { timeoutMs: ACCOUNT_TOAST_MS })
+    const vendor = a.engine === 'claude' ? 'claude' : 'codex'
+    if (!takeSystemNotice(vendor, turnGeneration, currentGeneration())) return
+    $.ui.toast(toastText(vendor === 'claude' ? SYSTEM_NOTICE_CLAUDE : SYSTEM_NOTICE, surfaces), { timeoutMs: ACCOUNT_TOAST_MS })
   } catch {
     // A notice that fails never fails its caller.
   }

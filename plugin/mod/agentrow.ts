@@ -153,8 +153,9 @@ export function codexModelText(model: string | undefined): string {
  * Dogfood D4: the last line of a Codex agent's final, answered or failed. It names the model the
  * broker said the thread ran on, and the effort that ran: the caller passes the effort sent, else
  * the one the broker named (fix 1); with no model from the broker, the account's default. Both
- * names are made safe (`codexModelText`). Text only: no Codex name ever goes into a call's or a
- * usage's `model`.
+ * names are made safe (`codexModelText`). Text only: the mod puts no Codex name into the `model` of an
+ * Agent call, of a step or of a usage. It puts one into the `model` of a Codex agent's spawn alone, which
+ * the header of that agent's own view reads (`roster.ts`, the `agent.spawn` hook).
  */
 export function ranOnLine(runModel: string | undefined, effort: string | undefined): string {
   const m = codexModelText(runModel)

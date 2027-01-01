@@ -1,24 +1,35 @@
 // Roster's settings as the mod uses them (pane plan, Task P5; decision 0009, "Mode and model").
 //
-// The broker keeps the settings in its store (`settings.rs`); the mod reads them at every spawn and
-// resume (`refreshSettings`, called by `roster.ts`), so a change applies to the next agent. While
-// the store holds no value (`stored: false`), the plugin's options are read (`claudePool`,
-// `codexModel`, `codexEffort`); once the pane writes, the store wins. An unusable file
-// (`readable: false`) is never written by the broker: the options are used, and the pane says so.
+// The broker keeps the settings in its store (`settings.rs`); the mod reads them at every spawn
+// (`readForSpawn`) and resume (`refreshSettings`), called by `roster.ts`, so a change applies to the
+// next agent. While
+// the store holds no value (`stored: false`), the plugin's options are read (`codexModel`,
+// `codexEffort`); once the pane writes, the store wins. No option names the Mode: with no stored
+// Mode it is "Pool" (A6, design D1). An unusable file (`readable: false`) is never written by the
+// broker: the options are used, and the pane says so.
 //
 // - `effective(stored, options)`: what applies, and its source: `store`, `options` or `unreadable`.
-// - `refreshSettings($, options)`: a spawn's one `GET /settings` through C2's `retryUnreached`
-//   (`paneclient.ts` `readSettings`), raced against `SETTINGS_READ_MS` on `$.clock`. It is in no
-//   lane and never waits on a pane request (the lane design, rule 5). Its own successful answer is
-//   what that spawn routes by (S1); it is also offered to `noteSettings`. With no answer in the
-//   bound, or a failed one, the kept settings apply; with none, the options (S3). A late answer is
-//   dropped. It never waits longer, and never throws. Its answer says whether the routing choice was
-//   read (`isModeRead`; D1, design 5.3, issue #134): only the spawn's own answer, when the store
-//   holds no value, holds a readable file with no mode (the option's mode applies: D1 fix round 1,
-//   D2-7), or holds a readable mode, reads it. A read that failed, timed out, found the store's file
-//   unreadable or found a mode it does not know does not, whatever is kept: the spawn hook then
-//   refuses a call it would hand to native (`roster.ts` `nativeVerdict`). Only a call positively
-//   known to be native runs natively ("Không chắc thì chặn").
+// - `readForSpawn($, options, signal)`: a new spawn's read (A6, "Mechanism" 2). It sends `GET /settings` over
+//   the link the mod holds, raced against `SETTINGS_READ_MS` on `$.clock`. With no link, or when no
+//   broker ran the request, it tries one start of the broker (`link.ts` `reEnsureTold`), which that
+//   bound does not hold, and sends once more. `read` is its outcome (`SpawnRead`): the choice its own
+//   answer names (`spawnReadOf`), `noBroker` when its own start showed that no broker runs, or
+//   `unknown`, also when the hook's `signal` was aborted by the start's end. No kept answer is ever an
+//   outcome (S13).
+// - `refreshSettings($, options)`: a resume's one `GET /settings` through C2's `retryUnreached`
+//   (`paneclient.ts` `readSettings`), raced against `SETTINGS_READ_MS` on `$.clock`. With no link it
+//   starts no broker, and its `read` is never `noBroker`.
+// - Both are in no lane and never wait on a pane request (the lane design, rule 5). The read's own
+//   successful answer is what that spawn routes by (S1); it is also offered to `noteSettings`. With
+//   no answer in the bound, or a failed one, the kept settings apply; with none, the options (S3).
+//   A late answer is dropped. No send is waited for longer, and neither read throws. Its answer
+//   says whether the routing choice was read (`isModeRead`; D1, design 5.3, issue #134): only the
+//   spawn's own answer, when the store holds no value, holds a readable file with no mode ("Pool"
+//   applies: D1 fix round 1, D2-7; A6, D1), or holds a readable mode, reads it. A read that
+//   failed, timed out, found the store's file unreadable or found a mode it does not know does not,
+//   whatever is kept: the spawn hook then refuses a call it would hand to native (`roster.ts`
+//   `nativeVerdict`). Only a call positively known to be native runs natively ("Không chắc thì
+//   chặn").
 // - `currentSettings(options)`: the effective settings kept (`last`), with no request.
 // - Which answer is kept (owner item 345, S2, S4): every settings request, the pane's reads and
 //   writes and a spawn's read, takes a ticket when it is sent (`settingsSent`), numbered in send
@@ -32,9 +43,9 @@
 //   are in no lane, so a pane read sent before a spawn's can answer after it: the ticket's number
 //   keeps that older sample from replacing the newer one (S5).
 // - `firstPatch`: the pane's first write stores the whole effective set (the broker knows no
-//   option), so later option changes no longer apply; `differences` names the options that differ
-//   from the stored values (the pane's difference note); the mode only when `claudePool` is among
-//   the options given, so a release, whose filter drops it, never names it.
+//   option), so later option changes no longer apply; the Mode only at a press on the Mode, so the
+//   mod never writes a Mode that the person did not press (A6, S10). `differences` names the options
+//   that differ from the stored values (the pane's difference note).
 // - The kinds (measurement 5, `.dely/local/spikes/pane-points-20261129/RUN.md`, section 5):
 //   every name `agent.offer` raised in this instance (`noteKind`), and every kind with a stored
 //   default.
@@ -51,9 +62,11 @@
 
 import type { EngineInterface } from 'claude-code'
 
+import type { BrokerLink } from './broker'
 import type { KindDefaultPatch, ModelDefaultPatch, RosterSettings, SettingsPatch } from './contract.gen'
 import { configuredModel } from './models'
-import { readSettings } from './paneclient'
+import { currentLink, reEnsureTold } from './link'
+import { readSettings, sendSettingsRead, type SettingsSend } from './paneclient'
 
 /** The bound of one settings read at a spawn, in ms. */
 export const SETTINGS_READ_MS = 2_000
@@ -110,15 +123,15 @@ function pair(m: { model?: string | null; effort?: string | null } | undefined):
 }
 
 /**
- * What the plugin's options set: the mode (`claudePool`) and the Codex default (`codexModel`,
- * `codexEffort`). The `codexModel` option passes the same check as at the create (`models.ts`
+ * What applies with no store: the Mode "Pool" (A6, design D1; no option names it) and the Codex
+ * default the plugin's options set (`codexModel`, `codexEffort`). The `codexModel` option passes the same check as at the create (`models.ts`
  * `configuredModel`: the floor on its raw value); one that fails is left out here, so it is never
  * shown, put in a patch or named as a difference, and the Codex default reads as unset.
  */
 export function fromOptions(options: Options): Omit<EffectiveSettings, 'source'> {
   const model = configuredModel(options.codexModel)
   return {
-    mode: options.claudePool === true ? 'pool' : 'native',
+    mode: 'pool',
     claude: {},
     codex: pair({ model: model.kind === 'ok' ? model.name : undefined, effort: text(options.codexEffort) }),
     kinds: new Map(),
@@ -188,12 +201,22 @@ export function currentSettings(options: Options): EffectiveSettings {
   return effective(last, options)
 }
 
-/** A spawn's settings, and whether its own read read the routing choice (D1, design 5.3; see the header). */
-export type SpawnSettings = EffectiveSettings & { readonly isModeRead: boolean }
+/** What the Claude pool's file lists: no Claude entry, one or more, or it cannot be used (A6, D2's R1 and R3). */
+export type ClaudeEntries = 'none' | 'some' | 'unusable'
+
+/** What a spawn's own read came to (A6, D2): the choice it read, certain that no broker answers, or not known. */
+export type SpawnRead =
+  | { readonly kind: 'native' }
+  | { readonly kind: 'pool'; readonly claude: ClaudeEntries }
+  | { readonly kind: 'noBroker' }
+  | { readonly kind: 'unknown' }
+
+/** A spawn's settings, whether its own read read the routing choice (D1, design 5.3; see the header), and its outcome. */
+export type SpawnSettings = EffectiveSettings & { readonly isModeRead: boolean; readonly read: SpawnRead }
 
 /**
  * Whether a store's answer names the routing choice: it holds no value, or a readable file with no
- * mode (the option's mode applies either way), or a readable mode. Saving only a model, or resetting
+ * mode ("Pool" applies either way), or a readable mode. Saving only a model, or resetting
  * the mode, keeps the choice read (D1 fix round 1, D2-7). An unreadable file, or a mode it does not
  * know, does not.
  */
@@ -202,7 +225,63 @@ export function isModeReadIn(s: RosterSettings): boolean {
   return s.readable && (s.mode === undefined || s.mode === null || s.mode === 'pool' || s.mode === 'native')
 }
 
-/** A spawn's read of the settings, once, bounded (see the header): its own answer, else the kept settings. Never throws. */
+/**
+ * The outcome an answer names. A reply that says nothing of the Claude pool, or a word this mod does
+ * not know, counts as one with an entry listed (S4): the side that never spends the session's account
+ * by mistake.
+ */
+export function spawnReadOf(body: RosterSettings, options: Options): SpawnRead {
+  if (!isModeReadIn(body)) return { kind: 'unknown' }
+  if (effective(body, options).mode === 'native') return { kind: 'native' }
+  const listed = body.claudeEntries
+  return { kind: 'pool', claude: listed === 'none' || listed === 'unusable' ? listed : 'some' }
+}
+
+/** One send of a spawn's read over `link`, inside the bound, with its ticket. A later reply is dropped. */
+async function sendInBound($: EngineInterface, link: BrokerLink): Promise<{ sent: SettingsSend; ticket: Ticket }> {
+  const ticket = settingsSent('spawn')
+  const late: SettingsSend = { kind: 'failed' }
+  const sent = await Promise.race([
+    sendSettingsRead($, link),
+    $.clock.sleep(SETTINGS_READ_MS).then(
+      () => late,
+      () => late,
+    ),
+  ])
+  return { sent, ticket }
+}
+
+/**
+ * A new spawn's read of the settings (see the header): its own answer's outcome, else the kept settings
+ * with `noBroker` or `unknown`. `signal`: the hook's own. Aborted once the start ended, the engine left
+ * the hook and may have cut the start with it, so the start's failure shows nothing, whatever name its
+ * rejection carries (T5-5). Never throws.
+ */
+export async function readForSpawn($: EngineInterface, options: Options, signal?: AbortSignal): Promise<SpawnSettings> {
+  let kind: 'noBroker' | 'unknown' = 'unknown'
+  try {
+    const link = currentLink()
+    let r = link === undefined ? undefined : await sendInBound($, link)
+    if (r === undefined || r.sent.kind === 'unreached') {
+      // The start keeps its own bounds: it is not raced.
+      const again = await reEnsureTold($, options.brokerPath)
+      if (again.noBroker && signal?.aborted !== true) kind = 'noBroker'
+      r = again.link === undefined ? undefined : await sendInBound($, again.link)
+    }
+    if (r?.sent.kind === 'ok') {
+      const { body } = r.sent
+      const settings = effective(body, options)
+      noteSettings(body, r.ticket)
+      const read = spawnReadOf(body, options)
+      if (read.kind !== 'unknown') return { ...settings, isModeRead: true, read }
+    }
+  } catch {
+    // Not known: the kept settings apply to everything but the route.
+  }
+  return { ...currentSettings(options), isModeRead: false, read: { kind } }
+}
+
+/** A resume's read of the settings, once, bounded (see the header): its own answer, else the kept settings. Never throws. */
 export async function refreshSettings($: EngineInterface, options: Options): Promise<SpawnSettings> {
   try {
     const t = settingsSent('spawn')
@@ -216,13 +295,13 @@ export async function refreshSettings($: EngineInterface, options: Options): Pro
     if (r !== undefined && r.ok) {
       noteSettings(r.body, t)
       // The spawn routes by its own answer (S1), kept or not.
-      return { ...effective(r.body, options), isModeRead: isModeReadIn(r.body) }
+      return { ...effective(r.body, options), isModeRead: isModeReadIn(r.body), read: spawnReadOf(r.body, options) }
     }
   } catch {
     // The kept settings apply.
   }
   // The routing choice was not read: the kept settings apply to everything else (D1, #134).
-  return { ...currentSettings(options), isModeRead: false }
+  return { ...currentSettings(options), isModeRead: false, read: { kind: 'unknown' } }
 }
 
 /** Notes a kind `agent.offer` raised. */
@@ -270,12 +349,12 @@ export function emptyPatch(revision: string): SettingsPatch {
   return { revision, reset: [] }
 }
 
-/** The first write's patch: the whole effective set, against revision 0. */
-export function firstPatch(s: EffectiveSettings): SettingsPatch {
+/** The first write's patch, against revision 0: the whole effective set, its Mode only when `withMode` (A6, S10). */
+export function firstPatch(s: EffectiveSettings, withMode: boolean): SettingsPatch {
   const kinds: KindDefaultPatch[] = [...s.kinds].map(([kind, p]) => ({ kind, ...patchPair(p) }))
   return {
     revision: '0',
-    mode: s.mode,
+    ...(withMode ? { mode: s.mode } : {}),
     ...(s.claude.model === undefined && s.claude.effort === undefined ? {} : { claude: patchPair(s.claude) }),
     ...(s.codex.model === undefined && s.codex.effort === undefined ? {} : { codex: patchPair(s.codex) }),
     ...(kinds.length === 0 ? {} : { kinds }),
@@ -283,16 +362,11 @@ export function firstPatch(s: EffectiveSettings): SettingsPatch {
   }
 }
 
-/**
- * The options whose value differs from the stored one, by name: the pane's difference note. The
- * mode is compared only when `claudePool` is among the options given (after the release filter,
- * which drops it in a release), so the note never names an option the plugin does not show.
- */
+/** The options whose value differs from the stored one, by name: the pane's difference note. No option names the Mode. */
 export function differences(s: EffectiveSettings, options: Options): string[] {
   if (s.source !== 'store') return []
   const o = fromOptions(options)
   const out: string[] = []
-  if (Object.hasOwn(options, 'claudePool') && o.mode !== s.mode) out.push('claudePool')
   if (o.codex.model !== undefined && o.codex.model !== s.codex.model) out.push('codexModel')
   if (o.codex.effort !== undefined && o.codex.effort !== s.codex.effort) out.push('codexEffort')
   return out

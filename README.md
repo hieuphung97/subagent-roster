@@ -31,11 +31,10 @@ In the Claude desktop app: click the + beside the prompt, then Plugins. Choose A
 ## Use
 
 1. **Add your accounts.** In Claude Code, type `/roster` and open **Accounts**. Under Claude or ChatGPT, choose **+ Add account…**. A browser tab opens. Sign in there to the account you want to add. Do this once for each account. The account your Codex CLI is signed in to is already in the list, as **System default**.
-2. **Choose which subagents use them.** Open **Settings** and set **Mode**:
-   - **Native subagents** (the default): Claude Code's subagents run as before. Only a subagent you ask for uses your accounts. Ask Claude for "a pooled agent" or for "a Codex agent".
-   - **Pool**: every subagent that Claude Code starts runs on your extra Claude accounts.
-3. **Work in Bypass permissions or Auto mode.** A subagent on your extra Claude accounts starts only there.
-4. **See what runs.** `/roster` shows your accounts, the subagents that run, and each move from one account to the next.
+2. **Work as usual, in Bypass permissions or Auto mode.** Every subagent that Claude Code starts runs on your extra Claude accounts. Ask Claude for "a Codex agent" to run one on Codex.
+3. **See what runs.** `/roster` shows your accounts, the subagents that run, and each move from one account to the next.
+
+In `/roster`, open **Settings** and set **Mode** to **Native subagents** to use your accounts only for a subagent you ask for: "a pooled agent" or "a Codex agent".
 
 Accounts are used in the order of the list. **Move up** and **Move down** change the order. **Turn off** keeps an account in the list and out of use.
 
@@ -73,15 +72,17 @@ The uninstall leaves these files and folders of Subagent Roster. You can delete 
 ## Limits
 
 - macOS only.
-- Bypass permissions and Auto are the supported modes. Manual, accept edits, plan mode and Claude Code's sandbox are not supported yet.
-- Outside Bypass permissions, a Codex subagent that reaches a usage limit is not moved to your next account. Its turn fails with Codex's message. A new Codex subagent is placed as usual: Roster passes over an account while it is marked as at its limit for that subagent's model.
+- Bypass permissions and Auto are the supported modes. In Manual, accept edits and plan mode, and with Claude Code's sandbox on, the subagents that Claude Code starts by itself run on this session's account.
 - In Auto mode a subagent on your extra accounts does not ask you anything. When Auto blocks an action, the subagent's view says so, and it goes on without that action.
 - Your own subscription accounts only. An API key is refused.
+- When a Claude subagent goes on on another of your accounts, or resumes after you signed Claude Code itself in to another account, Subagent Roster asks Claude Code to continue without asking you at that moment. If the receiving account is a seat of an organisation, that organisation's admins may be able to read the earlier conversation.
+- Subagent Roster does not read your sign-in tokens: it opens no file and no keychain item in which Claude Code and Codex keep them. It makes no request to Anthropic or OpenAI itself. Claude Code and Codex make the requests. When you sign in to an account, your browser loads the vendor's own sign-in page. Claude Code and Codex tell Subagent Roster your account's e-mail address, organisation, plan and limits.
+- Anthropic and OpenAI can restrict an account under their own terms, and those terms have rules about usage limits and rate limits. So using several of your own accounts to go on at a usage limit is your choice and your risk.
 - A Claude Code installed with npm or Homebrew is not found. Use Claude Code's own installer.
 - The pane shows how much of each account's limit is used and when it resets, as last read. A number can be a minute or two old. An account that is switched off is not read.
 - The header of a Codex subagent's own view, Claude Code's `/tasks` list and its cost label can show a Claude model's name for a Codex subagent. The work still runs on Codex.
 - The default model and effort in Settings are shown and not applied yet.
-- In Pool mode, a Workflow's subagents do not run.
+- A Workflow's subagents, teammates and custom subagents run on this session's account, not on your extra accounts. So does a fork that a subagent starts. In Bypass permissions or Auto mode, with Claude Code's sandbox off and **Mode** not set to **Native subagents**, a fork of the main conversation runs on an extra account when Subagent Roster can start it there. That account's folder then keeps a copy of the conversation. If that extra account is a seat of an organisation, its admins may be able to read that copy. When no extra account can take the fork, it runs on this session's account. When a fork's start on an extra account fails, that folder can keep a copy too. If Subagent Roster confirmed that the start ended before the fork got its task, nothing of the conversation was sent under that account, and the fork can then run on this session's account. If it is not known how far the start came, the fork ends, and that account may already have received the conversation.
 - Codex can spend the credits you turned on for a ChatGPT account past its plan's limit. Subagent Roster shows that credits are on and does not stop the spending.
 - If you reopen a session, its subagents that still run on your accounts are cut off.
 - In the Claude desktop app, type `/roster` in full. It is not in the list of suggestions.
@@ -92,4 +93,4 @@ Apache-2.0. See `LICENSE`. Third-party licences are in `THIRD-PARTY-NOTICES`.
 
 Subagent Roster is not affiliated with Anthropic or OpenAI.
 
-Version 0.12.0, from source commit `4e31d594c7ed5b6002f99fc73661c17313ad42fa`. See `SOURCE`.
+Version 0.19.0, from source commit `f4ae9d84de871994ef549550d59c6860db44c78a`. See `SOURCE`.

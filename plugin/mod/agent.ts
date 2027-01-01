@@ -15,6 +15,7 @@ import type { Origin, Reply } from './broker'
 import type { AgentEventsPage, AgentParked, ApprovalRequested, TurnStarted, Usage } from './contract.gen'
 import { newLog, writeLine } from './eventlog'
 import type { TokenFacts } from './facts'
+import { endForkCall, type ForkStart } from './fork'
 import { CLAUDE_EFFORTS } from './codexname'
 import type { HandbackState } from './handback'
 import type { Binding } from './relay'
@@ -55,11 +56,12 @@ export type QueuedApproval = { req: ApprovalRequested; deadline: number }
  * `agent/ended`, its end read from `GET /agents/{id}`, a stop or a kill that ended it, or a cleanup
  * the broker has under way), and names none; `unknown`, the answer could not learn whether it ended
  * (the broker unavailable, leftovers unknown, a stop that did not complete), and says they may still
- * be running; absent, the agent is not known to have ended, and the paragraph names them. An end
+ * be running; `unsaid`, the answer is of a turn that may be running, and it is the whole final;
+ * absent, the agent is not known to have ended, and the paragraph names them. An end
  * the mod already read decides before either (`isEndRead`, `agent/ended`; Task 5h.C2): no
  * paragraph, whatever the final knows.
  */
-export type FinalEnd = 'ended' | 'unknown'
+export type FinalEnd = 'ended' | 'unknown' | 'unsaid'
 
 /** Who a check named as its approver: `none` when it named nobody, `other` for one the d.ts does not document. */
 export type Approver = 'person' | 'host' | 'none' | 'other'
@@ -89,10 +91,14 @@ export type RosterAgent = {
   threadId?: string
   /** The cwd sent with the latest turn; a resume reuses it while it exists. */
   cwd?: string
-  /** The mode sent with the latest create or turn. */
+  /** The mode sent with the latest create or turn. Never Bypass permissions for a turn whose mode this mod does not know. */
   mode: string
-  /** The Codex model name and effort its spawn's own prompt named on its first lines (A5a, design D8; `readFirstLines`). */
+  /** The Codex model name and effort its spawn's own prompt named on its first lines (A5a, design D8; `readFirstLines`). For a Workflow's agent the model can be the one its script named in `model` (C1). */
   codexAsk?: { model?: string; effort?: string }
+  /** A4b: its spawn gave Claude Code the name in `codexAsk` as the agent's model, so its steps name that one (`roster.ts` `stepOfAgent`). False: its spawn's reply came, and the spawn gave none. Absent: not known yet. */
+  gotName?: boolean
+  /** C1: the mod gave that name, to a spawn that came in with no `model`, so an end in an error sets the note "names are not taken" (`roster.ts` `noteErrorEnd`). Absent for a name that a script gave. */
+  mayNote?: true
   /** The first turn's model and effort as sent (absent: not sent). */
   model?: string
   effort?: string
@@ -102,13 +108,9 @@ export type RosterAgent = {
   runEffort?: string
   /** Dogfood D4, fix 1: the Codex turn whose end a final already named the model of; a later final with no turn of its own (a resume, a stop) names none. */
   ranOnTurn?: string
-  /** The first turn's tier, from what the mod sent: full access only for bypass with no sandbox. */
-  firstTier?: 'sandboxed' | 'full'
-  /** The first turn's network allowlist as the broker keys its profiles (`allowlistKey`; `''`: none). */
-  firstAllowlist?: string
   /** Whether the latest turn's network is limited (Claude's sandbox on, or plan): approvals carry the network note. */
   isNetworkLimited?: boolean
-  /** Set when this turn's allowlist differs from the first turn's: its end quotes the profile (Task 4). */
+  /** The broker says that this turn runs without the network allowlist it named (`networkListNotHeld`): its end quotes the profile. */
   isAllowlistChanged?: boolean
   /** Whether the once-per-agent governance lines were written. */
   isGoverned?: boolean
@@ -122,6 +124,12 @@ export type RosterAgent = {
   capsLine?: string
   /** The carrier call the current step emitted and the carrier has not served yet. */
   carrierCallId?: string
+  /**
+   * F1: the carrier call of a fork that one `tool.check` may still allow. The leave for its one run is
+   * `carrierCallId`, apart, since Claude Code runs a call that the mod answers without a check. An agent that is
+   * no fork has none: its check goes by `carrierCallId`.
+   */
+  carrierCheckId?: string
   /** The `approve` call the current step emitted and the relay has not served yet. */
   approveCallId?: string
   /**
@@ -149,7 +157,9 @@ export type RosterAgent = {
    * answer knows of the Codex agent's end (Task 5h.C, `FinalEnd`).
    */
   /** `isTurnRun`: a Codex turn was started and its poll then failed, so the final names the model that ran (dogfood D4, fix 1). */
-  final?: { text: string; usage: TurnUsage | null; end?: FinalEnd; isTurnRun?: true }
+  /** `isFollowFailure`: a failed step's text (issue #95), whose last words may say how to go on: they are checked again as it is sent (A6, T8-2). */
+  /** `isAlone`: the text of a continue whose turn did not run, which is the whole final (`ALONE` in `roster.ts`). */
+  final?: { text: string; usage: TurnUsage | null; end?: FinalEnd; isTurnRun?: true; isFollowFailure?: true; isAlone?: true }
   /** Whether the current Claude turn's final stop was emitted. */
   finalEmitted: boolean
   /**
@@ -160,6 +170,8 @@ export type RosterAgent = {
   handback?: HandbackState
   /** The current turn's report, once its final was emitted: what a later hand-back sends. */
   lastReport?: string
+  /** Where the words on how to go on end in `lastReport`, when it holds them (`withGoOn`, `roster.ts`): a later hand-back checks them again. */
+  goOnEnd?: number
   /**
    * The reason the mod recorded for its latest final (desktop plan, Task K4; `report.ts`): P3's
    * `describe` of a reply that is not `down`, where the mod builds that failure. Set by every
@@ -181,15 +193,14 @@ export type RosterAgent = {
   restart?: { deadline: number; isAnnounced: boolean }
   /** Set by a heartbeat that saw the broker restart (Task 4): the next turn reads the end. */
   brokerRestarted: boolean
-  /** Set once `agent/ended` or a recorded end was read: the Codex agent is gone. */
+  /** Set once `agent/ended` or a recorded end was read: the Codex agent is gone. Cleared as `isEndRead` is; `isGone` leaves out a create in flight. */
   isEnded: boolean
   /**
    * Set once the mod read its Codex agent's end from `GET /agents/{id}` (`recordStateEnd`: a
    * resume's, a stop's or the heartbeat's read; Task 5h.C2). `isEnded` alone does not say so: a 404,
    * a 403 or a failed create set it too. With the transcript's `agent/ended` it decides that no
    * later final names a command as running or as may still be running. It belongs to the Codex
-   * agent it was read of, so only a create that lands a new one clears it (`landCreate`): a
-   * recreate whose create fails keeps the old agent's, whose transcript it still holds.
+   * agent it was read of, so only a create that lands a new one clears it (`recordCreated`).
    */
   isEndRead?: boolean
   /** Set when `agent/ended` was held and the evicting poll has not run yet. */
@@ -243,7 +254,7 @@ export type RosterAgent = {
    * core's TaskStop was denied (or threw), `true` when the Codex agent is to be stopped. A create not
    * yet sent waits for it and is never sent on `true`; one that landed meanwhile follows no turn.
    * A turn's start clears a resolved one (`resetStaleStop`, Task 5f.3b), so it never reaches a later
-   * turn's recreate.
+   * turn.
    */
   stopDecision?: Promise<boolean>
   /**
@@ -326,19 +337,10 @@ export type RosterAgent = {
    * abort (`turn.complete`) or its next step sends them.
    */
   unsentAnswers?: Binding[]
-  /**
-   * Set while a create is in flight: a first create from `POST /agents` to its reply, and a
-   * profile-mismatch recreate from its stop of the old agent on (Task 5f.3b). A TaskStop waits on it.
-   */
+  /** Set while a create is in flight, from `POST /agents` to its reply (Task 5f.3b). A TaskStop waits on it. */
   creating?: Creation
-  /** An end `GetAgent` read (Task 5f.3), in words: a later TaskStop names it. Cleared by a recreate. */
+  /** An end `GetAgent` read (Task 5f.3), in words: a later TaskStop names it. Cleared when a create lands a new agent. */
   recordedEnd?: string
-  /**
-   * Set when a TaskStop abandoned a recreate before its new create was sent (Task 5f.3b remediation,
-   * finding 2): what a later TaskStop names, with the recreate's own stop of the old Codex agent
-   * quoted as it came out. A later read of the agent's end (`recordStateEnd`) replaces it.
-   */
-  abandonedRecreate?: string
   /**
    * Set for an agent this process has no record of, met at its resume (Task 5f.3; decision 0002
    * §13): another process of the conversation started it (a continuation, row 111; `/exit`, row
@@ -348,7 +350,7 @@ export type RosterAgent = {
   isForeign?: boolean
   /** What the current Claude turn sent with its create or StartTurn: a continuation sends it again. */
   turnSettings?: TurnSettings
-  /** The current Claude turn's parent mode before any translation (`PendingTurn.parentMode`, else its `mode`): the approve step probe reads it (Task 2d). */
+  /** The current Claude turn's parent mode before any translation (`PendingTurn.parentMode`, else its `mode`): the auto-session card reads it (`usesModelStep`). */
   turnParentMode?: string
   /**
    * Set by the relay when auto mode was switched on during this turn and the request got no verdict
@@ -382,8 +384,19 @@ export type RosterAgent = {
    * While the continue waits for a reset (claude-pool step 2, Task 7), and only then, the mark also
    * holds the reset the broker named (`untilMs`) and the time the wait ends (`wakeAtMs`): the mark
    * stays set for the whole wait.
+   * For a Codex agent (`continueReading`): `readings` holds the settings of each reading by its key,
+   * from before the first post that carries the key, with the parent mode they stand for. `sawNotBypass`
+   * says that a reading for this refused turn was Not Bypass. The agent's own `sawNotBypass` is a Claude
+   * worker's, and is another thing.
    */
-  continuing?: { isCut: boolean; refusal: { turnId: string; text: string; usage: unknown; mode?: true }; untilMs?: number; wakeAtMs?: number }
+  continuing?: {
+    isCut: boolean
+    refusal: { turnId: string; text: string; usage: unknown; mode?: true }
+    untilMs?: number
+    wakeAtMs?: number
+    readings: Map<string, TurnSettings & { parentMode?: string }>
+    sawNotBypass?: true
+  }
   /** Waits for a reset begun in this Claude turn (claude-pool step 2, Task 7): at most `MAX_WAITS`. Reset at step 0. */
   waits?: number
   /**
@@ -427,8 +440,10 @@ export type RosterAgent = {
   engine?: AgentEngine
   /** A Claude agent's steps in its current turn, from the step index (logged at the turn's end). */
   steps?: number
-  /** The run a Workflow's `agent()` spawned this agent in (claude-pool step 5): a Claude agent only. */
+  /** The run a Workflow's `agent()` spawned this agent in (claude-pool step 5), for both types. Unset for an agent of an Agent call. */
   workflow?: WorkflowRef
+  /** C1: for a Workflow's agent, the state of its type's registered number when its spawn came in (`roster.ts` `effortMarkOf`). Absent when the type may have had no number then: its first step's effort is never read. */
+  effortMark?: number
   /** Step 4, T6, B-c: the steers a Codex agent's running turn took and its events have not shown yet, oldest first; its row counts them. */
   queued?: string[]
   /** The mod's clock at the spawn (desktop plan, Task K1): the line's time starts here. */
@@ -444,15 +459,16 @@ export type RosterAgent = {
    * one; a record with none draws no count.
    */
   tokenFacts?: TokenFacts
-  /** Mode 2 (step 4): the built-in kind a spawn asked for (`Explore`), rewritten to the Claude type; a resume reads it here, never from its own type. */
+  /** Mode 2 (step 4): the built-in kind a spawn asked for (`Explore`), rewritten to the Claude type, or `fork` (F1); a resume of an agent recorded here reads it here, never from its own event. A claim records `fork` when the resume's event is a fork's, and no other kind. */
   kind?: string
   /** Mode 2 (step 4, part C): its Agent call asked `isolation: "worktree"`, so its worker runs only in the worktree `$.agent.list()` names. */
   isolated?: true
-  /** Pane P5, D3 fix A: the pool mode read once at its spawn (true: Pool). Its create, worktree, cwd and resume read this, never the current mode. Unset for an agent with no spawn here (claimed): those read the current mode. */
+  /** Pane P5, D3 fix A: the pool mode read once at its spawn (true: Pool). Its create, worktree, cwd and resume read this, never the current mode. Unset for an agent with no spawn here (claimed): those read the current mode, but for a claimed fork's resume, which is the pool's whatever the mode (F1). */
   spawnedInPool?: boolean
   /**
-   * A Workflow agent's answer (step 5): the worker's own answer of a turn that ended `completed` with
-   * no events dropped, before lines and the still-running note; unset for any other final.
+   * A Workflow agent's answer (step 5), of either type: the agent's own answer of a turn that ended
+   * `completed` with no events dropped, before the lines, the still-running note and a Codex agent's
+   * "Ran on" line; unset for any other final.
    */
   lastAnswer?: string
   /** Whether this turn's structured-result relay, or its end with no JSON, was sent (step 5). */
@@ -545,6 +561,8 @@ export type RosterAgent = {
    * post) and ends the turn with T9's fourth line (`roster.ts` `uncleanParkEnd`). Per Claude turn.
    */
   uncleanPark?: { parked: AgentParked | undefined }
+  /** F1: the start of a fork of the main conversation that the pool takes (`fork.ts`). Unset for every other agent. */
+  fork?: ForkStart
 }
 
 /** A Workflow agent's run and its index in it, from the spawn's `workflow` (2.1.328 d.ts). */
@@ -553,13 +571,18 @@ export type WorkflowRef = { runId: string; agentIndex: number }
 /** The engine that does an agent's work. */
 export type AgentEngine = 'codex' | 'claude'
 
+/** The one question "is this a pooled Claude agent" (F1), read from the record's engine: a type's name, `fork` too, never answers it. */
+export function isPooledClaude(a: RosterAgent | undefined): boolean {
+  return a?.engine === 'claude'
+}
+
 /** The words an agent's finals use: a Claude agent's name no engine (decision 0008 §5 (a)). */
 export function wordsOf(a: Pick<RosterAgent, 'engine'>): Words {
   return a.engine === 'claude' ? CLAUDE_WORDS : CODEX_WORDS
 }
 
-/** How a create in flight settled: its reply recorded, a failure recorded, or never sent (a stop came first). */
-export type CreationOutcome = 'landed' | 'failed' | 'abandoned' | 'lost'
+/** How a create in flight settled: its reply recorded, a failure recorded, or its reply lost. */
+export type CreationOutcome = 'landed' | 'failed' | 'lost'
 
 /** A create in flight (Task 5f.3b), as a TaskStop waiting on it sees it. */
 export type Creation = {
@@ -567,11 +590,10 @@ export type Creation = {
   settled: Promise<void>
   /** How it settled; absent while in flight. */
   outcome?: CreationOutcome
-  /** Whether it is a profile-mismatch recreate, whose old Codex agent the recreate itself stops. */
-  isRecreate: boolean
   /**
    * Set by a TaskStop whose wait on the create ran out (`STOP_WAIT_MS`): the create's own path then
-   * stops the Codex agent if the create lands. A TaskStop that saw the create land stops it itself.
+   * stops the Codex agent if the create lands, and sends a refused create no second time. A TaskStop
+   * that saw the create land stops it itself.
    * It lives on the creation, not in the agent's stop decision, so a resume's reset
    * (`resetStaleStop`) or a later TaskStop's deny never drops it (Task 5f.3b remediation, finding 1).
    */
@@ -581,17 +603,15 @@ export type Creation = {
    * (Task 5h.B), not from a TaskStop: the landing's stop and a resume say so.
    */
   isKilled?: boolean
-  /** A recreate's stop of its old Codex agent, in words, once that stop returned (finding 2). */
-  oldEnd?: string
 }
 
 /**
  * Starts a create in flight on the agent and returns how to settle it. Settling records the
  * outcome, clears `a.creating` and resolves `settled`, in that order and in one tick.
  */
-export function beginCreation(a: RosterAgent, isRecreate: boolean): { creation: Creation; settle: (outcome: CreationOutcome) => void } {
+export function beginCreation(a: RosterAgent): { creation: Creation; settle: (outcome: CreationOutcome) => void } {
   let resolve!: () => void
-  const creation: Creation = { settled: new Promise<void>((r) => (resolve = r)), isRecreate }
+  const creation: Creation = { settled: new Promise<void>((r) => (resolve = r)) }
   a.creating = creation
   const settle = (outcome: CreationOutcome) => {
     if (creation.outcome !== undefined) return
@@ -605,9 +625,8 @@ export function beginCreation(a: RosterAgent, isRecreate: boolean): { creation: 
 /**
  * A turn's start (Task 5f.3b, re-review R3): a resume's record resets what an earlier TaskStop
  * left behind, a resolved stop decision and the in-flight mark (a broker stop that failed or timed
- * out leaves both), so a later abort interrupts again and a recreate is not abandoned by an old
- * stop. A TaskStop still in progress keeps both. A stop handed over to a create in flight is kept
- * on the creation (`Creation.isStopHandedOver`), which this never clears.
+ * out leaves both), so a later abort interrupts again. A TaskStop still in progress keeps both. A
+ * stop handed over to a create in flight is kept on the creation (`Creation.isStopHandedOver`), which this never clears.
  */
 export function resetStaleStop(a: RosterAgent): void {
   if ((a.stopsActive ?? 0) > 0) return
@@ -661,13 +680,21 @@ export function voidNobodyReadings(): number {
 }
 
 /**
+ * Whether the agent is gone: its end is recorded, and no create of it is in flight. An agent whose
+ * create runs is still found by its name (A6, T8-1).
+ */
+export function isGone(a: RosterAgent): boolean {
+  return a.isEnded && a.creating === undefined
+}
+
+/**
  * The Roster agent a spawn `name` or an agentId addresses (Tasks 3 and 4). An agent whose end is
  * recorded is addressed by its agentId only: its name may now be another agent's (review T3-4).
  */
 export function resolveAgent(to: string): RosterAgent | undefined {
   const byId = agents.get(to)
   if (byId !== undefined) return byId
-  for (const a of agents.values()) if (a.name === to && !a.isEnded) return a
+  for (const a of agents.values()) if (a.name === to && !isGone(a)) return a
   return undefined
 }
 
@@ -694,6 +721,8 @@ export function markClaudeRestarted(): void {
  */
 export function markStopInFlight(a: RosterAgent): void {
   a.stopInFlight = true
+  // F1: a stop, a kill or a park takes a fork's leaves back.
+  endForkCall(a)
 }
 
 /** This mod instance's event log (its own `<stem>.<id>.jsonl`, Task 5f.2): off unless the `eventLog` option names a path. */

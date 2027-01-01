@@ -1,7 +1,8 @@
-// Way H (decision 0009 section 5; pane plan, Task P6), as A5a changed it (design D8): a Codex model
-// and a Codex-only effort are named on the first lines of a Codex call's own prompt. A `model` field
-// and a Codex-only `effort` field are moved there in Bypass, before core sees the call; outside
-// Bypass the mod refuses the call (`roster.ts`, the Agent `tool.call` hook).
+// Way H (decision 0009 section 5; pane plan, Task P6), as A5a and A4b changed it: a Codex model and a
+// Codex-only effort are named on the first lines of a Codex call's own prompt. A `model` field and a
+// Codex-only `effort` field are moved there in every permission mode, before core sees the call. Once a
+// changed call ended, was not cut off, and the mod saw no spawn for it, such a call is refused outside
+// Bypass (`roster.ts`, the Agent `tool.call` hook). A spawn that was seen and denied does not lead to that.
 //
 // - A name or effort that fails its check gives `deny`, a fixed line that never quotes it.
 // - `isCodexName` is the one check of a Codex name the mod places in text: Codex's rule, the name
@@ -20,7 +21,7 @@
 // - A5a (design D8): the first-line form. `readFirstLines` reads `[codex-model: NAME]` and
 //   `[codex-effort: LEVEL]` from the first lines of a Codex call's prompt; a bad form line is refused
 //   (`FIRST_LINE_DENY`, T10), never read as prompt text (S12). `withFirstLines` writes the form.
-//   `moveCodexName` moves a `model` field and a Codex-only `effort` into the form (in Bypass);
+//   `moveCodexName` moves a `model` field and a Codex-only `effort` into the form, in every mode;
 //   `hasCodexField` says whether a call has one. An effort is Codex-only when it is not low, medium,
 //   high or xhigh (`max` is Codex-only: the lane's ruling). The refusals T10, T11 and the
 //   owner's words of 2026-12-09 are fixed texts that quote nothing; `DESCRIBE_LINE` is T13.
@@ -33,8 +34,8 @@ const CODEX_TYPE = 'subagent-roster:codex'
 /** Claude's five effort levels, as the Agent tool's schema lists them. */
 export const CLAUDE_EFFORTS: readonly string[] = ['low', 'medium', 'high', 'xhigh', 'max']
 
-/** T13 (A5a design D8): the fixed sentence that teaches the first-line form; the whole line when no list can be read. */
-export const DESCRIBE_LINE = 'For subagent_type subagent-roster:codex, name a Codex model on the first line of the prompt, as [codex-model: NAME]; leave the line out for the default. Do not put a Codex model in `model`.'
+/** T13 (A4b's design): the fixed sentence that teaches `model` and the first-line form; the whole line when no list can be read. */
+export const DESCRIBE_LINE = 'For subagent_type subagent-roster:codex, name a Codex model in `model`, also when `model` lists only Claude models, or on the first line of the prompt, as [codex-model: NAME]. Leave both out for the default.'
 
 /** At most this many names are listed in the description's line and the pane's: a Codex account lists about ten today. Never a refusal's cap. */
 export const MAX_LISTED = 32
@@ -77,7 +78,7 @@ export const FIRST_LINE_DENY = 'Subagent Roster: the first line of the prompt lo
 export const TWO_NAMES_DENY = "Subagent Roster: this call names two different Codex models, in `model` and on the prompt's first line, so no Codex agent was created. Name one."
 /** The owner's words of 2026-12-09: a Codex-only `effort` field and a first-line effort that differ. */
 export const TWO_EFFORTS_DENY = "Subagent Roster: this call names two different Codex efforts, in `effort` and on the prompt's first line, so no Codex agent was created. Name one."
-/** T11, first: a Codex call that names its model in `model` outside Bypass. */
+/** T11, first: a Codex call that names its model in `model` outside Bypass, after a changed call that ended, was not cut off, and for which the mod saw no spawn. */
 export const MODEL_FIELD_DENY = 'Subagent Roster: this Codex call names its model in `model`, which cannot be used here, so no Codex agent was created. Name the Codex model on the first line of the prompt, as [codex-model: NAME], and leave `model` out.'
 /**
  * T11, for an effort: the same sentence for a Codex-only effort in `effort`.
@@ -87,8 +88,15 @@ export const MODEL_FIELD_DENY = 'Subagent Roster: this Codex call names its mode
  * The lane's ledger holds this ruling.
  */
 export const EFFORT_FIELD_DENY = 'Subagent Roster: this Codex call names its effort in `effort`, which cannot be used here, so no Codex agent was created. Name the Codex effort on the first line of the prompt, as [codex-effort: LEVEL], and leave `effort` out.'
-/** T11, last sentence: the `tool.call` hook failed, so the call could not be checked. */
+/** The order of the two lines: it stands behind both of T11's sentences, for a call that has `model` and a Codex-only `effort`. */
+export const BOTH_LINES_ORDER = "Put the model's line first and the effort's line under it."
+/** T11, last sentence: the `tool.call` hook failed before it passed the call on, so the call could not be checked. */
 export const UNCHECKED_DENY = 'Subagent Roster: this Codex call could not be checked, so no Codex agent was created. Name the Codex model on the first line of the prompt, as [codex-model: NAME], and leave `model` out.'
+/**
+ * The call was passed on and `next` was rejected, so there is no result to give back. An agent may run,
+ * or may have done its work: the text says nothing of whether one was created.
+ */
+export const OUTCOME_UNKNOWN = "Subagent Roster could not return the result of this Codex call. Check for running and finished work: look at this session's agents, and at the work that the call asked for. Do not send the call again unless you can confirm that the work never started."
 
 /** Claude's levels that stay in an Agent call's `effort` field (design D8). Every other value is Codex-only, `max` included. */
 const FIELD_EFFORTS: readonly string[] = ['low', 'medium', 'high', 'xhigh']
@@ -167,7 +175,7 @@ export function withFirstLines(prompt: string, ask: { model?: string; effort?: s
 }
 
 /**
- * The `model` field way, in Bypass (A5a design D8): for the Codex type, a `model` and a Codex-only
+ * The `model` field way, in every permission mode (A5a design D8; A4b design D1): for the Codex type, a `model` and a Codex-only
  * `effort` are taken out of the fields and put in the prompt's first lines; `model` and `effort`
  * of the result name what was moved. A call with neither field, or of another type, is returned as
  * the same object. A bad `model` gives `NAME_DENY` and a bad effort `EFFORT_DENY`; a bad first
@@ -198,17 +206,6 @@ export function moveCodexName<T extends object>(given: T): TakenName<T> {
   const ask = { ...(model === undefined ? {} : { model }), ...(effort === undefined ? {} : { effort }) }
   const call = { ...(scrubbed as Record<string, unknown>), prompt: withFirstLines(prompt, ask) } as T
   return { call, ...ask }
-}
-
-/**
- * The refusal of a call whose fields and its own first lines name two different Codex models
- * (`TWO_NAMES_DENY`) or two different Codex efforts (`TWO_EFFORTS_DENY`), as `moveCodexName` finds
- * it; undefined for every other call. Design D8: these two are refused in every mode, so the hook
- * gives them before the refusal of a `model` field outside Bypass.
- */
-export function fieldConflict<T extends object>(given: T): string | undefined {
-  const deny = moveCodexName(given).deny
-  return deny === TWO_NAMES_DENY || deny === TWO_EFFORTS_DENY ? deny : undefined
 }
 
 /** Whether an Agent call is of the Codex type and has `model`, or an `effort` only Codex has (every value but low, medium, high and xhigh). */

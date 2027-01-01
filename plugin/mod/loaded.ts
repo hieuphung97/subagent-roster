@@ -106,6 +106,9 @@ async function second($: Runs): Promise<boolean> {
 /** No beat came in a whole proof: a reload replaced this instance, for good. */
 let isReplaced = false
 
+/** Whether a proof has found that. It asks nothing. */
+export const isFoundReplaced = (): boolean => isReplaced
+
 /**
  * Whether a new beat comes: `no` after `PROOF_S` seconds with none, and from then on. `unknown`: no pulse was set, or the
  * seconds could not be counted (a person's stop cut this dispatch). Never throws.

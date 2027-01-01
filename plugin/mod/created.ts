@@ -18,8 +18,8 @@ import { mismatch } from './ensure'
 import { followQueue } from './facts'
 import { beginTurn, newTranscript } from './transcript'
 
-/** What a find read: the created ids, a create that ran nothing (or ended at once), or no answer. */
-export type Found = { kind: 'created'; body: AgentCreated } | { kind: 'abandoned'; why: string } | { kind: 'unread'; why: string }
+/** What a find read: the created ids, a create that ran nothing (or ended at once), or no answer. `notPrompted`: the broker says that no worker got the prompt (F1). */
+export type Found = { kind: 'created'; body: AgentCreated } | { kind: 'abandoned'; why: string; notPrompted?: true } | { kind: 'unread'; why: string }
 
 /**
  * How long a find waits for a create still in flight at the broker (its `wait`): the create's own
@@ -38,7 +38,7 @@ export async function findCreated($: EngineInterface, link: BrokerLink, a: Roste
     return wrong === undefined ? { kind: 'created', body: r.body } : { kind: 'unread', why: `the broker's answer is outside the contract (${wrong})` }
   }
   const code = r.kind === 'http' ? r.code : undefined
-  if (code === 'create-abandoned') return { kind: 'abandoned', why: 'the broker ran nothing for it, or ended it at once' }
+  if (code === 'create-abandoned') return { kind: 'abandoned', why: 'the broker ran nothing for it, or ended it at once', ...(r.kind === 'http' && r.notPrompted === true ? { notPrompted: true as const } : {}) }
   // A key the broker no longer holds tells nothing of the create (its cap dropped it, or it
   // restarted): never read as "ran nothing" (M2c Task 7g; the combined review's create-cut-broker/R3).
   if (code === 'create-unknown') return { kind: 'unread', why: 'the broker no longer holds that create' }
@@ -77,9 +77,11 @@ export function recordCreated(a: RosterAgent, body: AgentCreated): void {
   a.threadId = body.threadId
   a.runModel = body.model ?? undefined
   a.runEffort = body.effort ?? undefined
+  // A new agent: the marks of the end of the one before go with its id, in this one step (Task 5h.C2;
+  // A6, T8-1). Until here they stand, so a create that throws leaves an ended agent marked ended.
   a.isEnded = false
-  // A new Codex agent: the end read of the one before is not its end (Task 5h.C2).
   a.isEndRead = undefined
+  a.recordedEnd = undefined
   const kept = a.transcript.lines
   a.transcript = newTranscript(body.threadId, 0)
   followQueue(a, 0)

@@ -43,7 +43,6 @@
 import type { EngineInterface } from 'claude-code'
 
 import { eventLog, type RosterAgent } from './agent'
-import { probeStatusWords } from './approvestep'
 import { call } from './broker'
 import { writeLine } from './eventlog'
 import { describeVerdict, evaluate, isEnabled, isPin, parseVersion, statusLine, TESTED, type VersionCheck } from './gate'
@@ -270,8 +269,7 @@ async function announce($: EngineInterface, id: CapabilityId, from: CapabilitySt
 
 /**
  * The status line: the gate's words, then every capability that is not `measured` or `checked`
- * (decision 0003 §3), then the approve step probe's words while it is on. Before the gate is read,
- * or with core swap off, the gate's words alone.
+ * (decision 0003 §3). Before the gate is read, or with core swap off, the gate's words alone.
  */
 export function fullStatusLine(g: RosterGate | null): string {
   const line = statusLine(g)
@@ -283,10 +281,8 @@ export function fullStatusLine(g: RosterGate | null): string {
   const failed = coreSwapFailedNow()
   if (failed !== undefined) return `Subagent Roster: ${failed}`
   const segment = capabilitySegment(g.version)
-  // The approve step probe, a measurement option that denies every relayed approval while on, is
-  // named whenever it is on (the Task 2g review's M4). "Codex X not yet tested" sits beside the
-  // gate's words (M2c Task 3; decision 0003 §3).
-  const parts = [line, codexStatusWords(), segment, parityWords, probeStatusWords()].filter((x): x is string => x !== undefined)
+  // "Codex X not yet tested" sits beside the gate's words (M2c Task 3; decision 0003 §3).
+  const parts = [line, codexStatusWords(), segment, parityWords].filter((x): x is string => x !== undefined)
   return parts.join('; ')
 }
 
@@ -296,14 +292,13 @@ export function fullStatusLine(g: RosterGate | null): string {
  * "Subagent Roster: " of ours: Claude Code names the plugin before the line itself. What needs the
  * person: the gate turning core swap off (or not read yet); with core swap on, a capability that
  * failed in this process, and a Codex whose version does not read or whose class failed (its
- * whole words); the approve step probe while it is on (`plugin.json` promises the status line says
- * so); the broker's latest start or check that failed (`link.ts`); and a session blocked until a
- * restart (`pair.ts`). What does not: core swap on, the tested range, a newer build, a capability
+ * whole words); the broker's latest start or check that failed (`link.ts`); and a session blocked
+ * until a restart (`pair.ts`). What does not: core swap on, the tested range, a newer build, a capability
  * not measured or not yet tested on this version, a Codex not yet tested, the parity words. Those
  * stay in Overview, Details (and the parity reason on each card). The toasts keep `fullStatusLine`.
  * `notice`, a one-shot line `pair.ts` says once per session (the update notice, a block's line), is
- * drawn after the active needs at the point it is said (UI round 2, fix round 1, V7): so a need, the
- * probe's warning above all, never leaves the line for it; a block already drawn is said once.
+ * drawn after the active needs at the point it is said (UI round 2, fix round 1, V7): so a need
+ * never leaves the line for it; a block already drawn is said once.
  */
 export function needsLine(g: RosterGate | null, notice?: string): string | undefined {
   const parts: (string | undefined)[] = g === null ? ['version not read yet; every capability is off'] : g.verdicts.filter((v) => !v.isEnabled).map((v) => describeVerdict(g, v))
@@ -317,7 +312,7 @@ export function needsLine(g: RosterGate | null, notice?: string): string | undef
     const isCodexNeed = codex !== undefined && ((codex.version === undefined && codex.answered) || codexRowStates().includes('failed'))
     if (isCodexNeed) parts.push(codexStatusWords())
   }
-  parts.push(probeStatusWords(), brokerDownLine(), sessionBlock(), notice)
+  parts.push(brokerDownLine(), sessionBlock(), notice)
   const shown = [...new Set(parts.filter((x): x is string => x !== undefined))]
   return shown.length === 0 ? undefined : shown.join('; ')
 }

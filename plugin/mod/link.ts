@@ -9,7 +9,7 @@ import type { RosterBroker } from '../types/index.d.ts'
 import { giveUp, holdNext, originOf, sessionOf, type BrokerLink, type Origin, type Reply } from './broker'
 import { PROTOCOL_VERSION } from './contract.gen'
 import { redrawStatus } from './capability'
-import { brokerPath, ensure, isConfigured, newSession } from './ensure'
+import { brokerPath, ensure, isConfigured, newSession, type NoBroker } from './ensure'
 import { proveLoaded } from './loaded'
 import { fateOf, goneAs } from './succession'
 import { blockSession, checkShipped, currentPair, ensureExecutable, FILES_LINE, isGone, isShipped, MARKER_UNREADABLE, readMarkerState, sessionBlock, setPair } from './pair'
@@ -298,8 +298,9 @@ function noteBrokerDown($: EngineInterface, isDown: boolean): void {
 /**
  * Runs `ensure` against the session's pair, or the configured, shipped or development broker, and stores
  * what it found. `mayStart` is asked right before the program starts: false starts nothing and changes nothing.
+ * The answer alone says whether this start showed that no broker runs (`ensure.ts` `NoBroker`): it is never stored.
  */
-export async function runEnsure($: EngineInterface, configured: unknown, mayStart?: () => Promise<boolean>): Promise<RosterBroker> {
+export async function runEnsure($: EngineInterface, configured: unknown, mayStart?: () => Promise<boolean>): Promise<RosterBroker & { noBroker?: NoBroker }> {
   // Install, C3 (`pair.ts`): a session whose pair an update broke starts nothing and runs nothing.
   const blocked = sessionBlock()
   if (blocked !== undefined) {
@@ -354,7 +355,7 @@ export async function runEnsure($: EngineInterface, configured: unknown, mayStar
     if (before !== undefined) await update($, broker, () => before!)
     return { state: 'failed', path, reason: CUT_REASON }
   }
-  const { cut: _cut, ...ensuredResult } = ensured
+  const { cut: _cut, noBroker, ...ensuredResult } = ensured
   // A marker that is there but could not be read was taken as none (spec 5.2): a failed start says so.
   const result: RosterBroker =
     ensuredResult.state === 'failed' && isMarkerUnreadable ? { ...ensuredResult, reason: `${ensuredResult.reason}; ${MARKER_UNREADABLE}` } : ensuredResult
@@ -370,7 +371,7 @@ export async function runEnsure($: EngineInterface, configured: unknown, mayStar
   if (isFilesGone) await blockSession($, FILES_LINE)
   await update($, broker, () => result)
   noteBrokerDown($, result.state === 'failed' && !isFilesGone)
-  return result
+  return noBroker === undefined ? result : { ...result, noBroker }
 }
 
 /** What a `runEnsure` through a cut dispatch answers: the link and the broker state are left as they were. */
@@ -440,17 +441,31 @@ async function isStillCurrent($: EngineInterface, link: BrokerLink, from: Origin
  * `ensure` itself has then marked every live Claude agent for a claim (Install, C2).
  */
 export async function reEnsure($: EngineInterface, configured: unknown): Promise<(BrokerLink & { isStarted?: true }) | undefined> {
+  return (await reEnsureTold($, configured)).link
+}
+
+/**
+ * `reEnsure`, answering also whether its own start showed that no broker runs (A6, S15;
+ * `rostersettings.ts` `readForSpawn`). `noBroker` comes from this start's own failure alone: never from
+ * a start that was not tried, nor from a link that is missing after a start that ended well (another
+ * start's failure cleared it). `isUnproved`: it gave no link because this instance is not proved to be the
+ * current one: a reload replaced it, its conversation went on elsewhere, or a proof could not tell (F1).
+ */
+export async function reEnsureTold($: EngineInterface, configured: unknown): Promise<{ link: (BrokerLink & { isStarted?: true }) | undefined; noBroker: boolean; isUnproved?: true }> {
   // E2 (#135): a superseded instance starts no broker and registers its old session with none,
   // whatever call led here (a late 401 above all). Read here, after the answer and before `ensure`,
   // and once more after it.
   const from = originOf($)
-  if (await isSupersededSaid($, from)) return undefined
+  if (await isSupersededSaid($, from)) return { link: undefined, noBroker: false, isUnproved: true }
   // A reload may have come while the conversation's sign was read: one more beat, right before the program.
-  const result = await runEnsure($, configured, async () => (await proveLoaded($)) === 'yes')
+  let isProved = true
+  const result = await runEnsure($, configured, async () => (isProved = (await proveLoaded($)) === 'yes'))
+  if (!isProved) return { link: undefined, noBroker: false, isUnproved: true }
+  if (result.noBroker !== undefined) return { link: undefined, noBroker: true }
   const link = ready
-  if (result.state !== 'ready' || link === undefined || !(await isStillCurrent($, link, from))) return undefined
-  if (result.registered !== 'started') return link
-  return { ...link, isStarted: true }
+  if (result.state !== 'ready' || link === undefined) return { link: undefined, noBroker: false }
+  if (!(await isStillCurrent($, link, from))) return { link: undefined, noBroker: false, isUnproved: true }
+  return { link: result.registered === 'started' ? { ...link, isStarted: true } : link, noBroker: false }
 }
 
 /** A `down` whose connection was never made: no broker read the request (`ENOENT`, `ECONNREFUSED`). */

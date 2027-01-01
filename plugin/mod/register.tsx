@@ -6,7 +6,8 @@
 // line is drawn only when something needs the person (`needsLine`; design round 2, P1), and not at
 // all while all is well; each state change raises one toast and redraws the status line; `/roster` opens the pane (`pane.tsx`, pane plan
 // Task P3) and answers one line, the mode, the accounts ready when the pane has read them, and how
-// many capabilities are off (the gate, the matrix and the broker are under the pane's Details);
+// many capabilities are off (the gate, the matrix and the broker are under the pane's Details), and
+// that the pane is not shown when `$.ui.open` answers that it is not placed (Y1);
 // `/roster doctor` answers the registry checked against this process's Claude Code version and the
 // count of unfinished sign-in folders. Both answers are for the person alone (`isTextDisplayOnly`)
 // and hold no key, name, folder or identity. Desktop does not list `/roster` (0001 Deferred), so there the status line and the
@@ -18,7 +19,7 @@
 // surface asks.
 
 import { atom, read, update } from 'claude-code'
-import type { EngineInterface, Register } from 'claude-code'
+import type { EngineInterface, HookFor, Register } from 'claude-code'
 
 import type { RosterGate } from '../types/index.d.ts'
 import { evaluate, isEnabled, readVersionReply, toastLine } from './gate'
@@ -34,18 +35,19 @@ import { noteDrawn, withoutMark } from './succession'
 import { toolLines, toolRowsOf, viewNow, type ToolLine } from './toolrows'
 import { writeLine } from './eventlog'
 import { beginStart, runEnsure, setCoreSwap } from './link'
-import { markPaneOpened, PANE, registerPane, rosterLine } from './pane'
+import { isPaneShown, markPaneOpened, PANE, registerPane, rosterLine } from './pane'
 import { readAccounts } from './paneclient'
 import { checkOrphaned } from './pair'
 import { PASS_SIGNAL_VERSIONS } from './relay'
 import { noteLoaded } from './loaded'
-import { CLAUDE_CARRIER_NAME, registerRoster, startRoster } from './roster'
+import { CLAUDE_CARRIER_NAME, registerRoster, registerRosterTypes, startRoster } from './roster'
 import { readHoldAtStart } from './settings'
 import { noteSessionStart } from './session'
 import { clearRelease2 } from './release2'
 import { isM2cProbeOn, probeFirst, probeSessionStart } from './m2cprobe'
 import { isProbeOn, logRender, REMOTE_SURFACES, REMOTE_TOOL } from './render'
 import { isRelease, releaseOptions } from './options'
+import { isRosterWorker, resetWorkerMark, workerMark } from './worker'
 
 
 // The carrier's rows (Task 5f.4, report F5a; row 119). Each carrier call is an ordinary MCP tool
@@ -200,12 +202,21 @@ async function unfinishedLine($: EngineInterface, options: Parameters<Register>[
   return `${n} sign-in ${n === 1 ? 'folder' : 'folders'} that did not finish ${n === 1 ? 'is' : 'are'} kept in Roster's store.`
 }
 
+/** `session.start` inside a Roster worker (A3b; `worker.ts`): the two Roster agent types alone, which the spawn hook refuses. */
+const startInWorker: HookFor<'session.start'> = async ($, e, next) => {
+  const started = await next(e)
+  await registerRosterTypes($)
+  return started
+}
+
 export const register: Register = (on, given) => {
   // A7 (`options.ts`): first, before any hook is registered or any option read. In a release every
   // reader below, and every registration a probe switch decides, sees `codexModel` and `codexEffort`
   // alone.
   const options = releaseOptions(given, isRelease())
+  resetWorkerMark()
   on('session.start', async ($, e, next) => {
+    if (workerMark() ?? (await isRosterWorker($, next))) return startInWorker($, e, next)
     // This start's promise that it finished: set once its own `ensure` is done and `startRoster` has
     // registered the agent types and carrier tools (V2-T2-19), and in its `finally` when it throws
     // (6R-22).
@@ -286,10 +297,12 @@ export const register: Register = (on, given) => {
   const isProbe = isProbeOn(options)
   if (isProbe) {
     on('ui.render', { component: 'ToolUse' }, async ($, e, next) => {
+      if (workerMark() ?? (await isRosterWorker($, next))) return next(e)
       await logRender($, true, 'probe', e, { action: 'next', props: e.props })
       return next(e)
     })
     on('ui.render', { component: 'ToolGroup' }, async ($, e, next) => {
+      if (workerMark() ?? (await isRosterWorker($, next))) return next(e)
       await logRender($, true, 'probe', e, { action: 'next', props: e.props })
       return next(e)
     })
@@ -298,6 +311,7 @@ export const register: Register = (on, given) => {
   // The carrier's rows (Task 5f.4): registered whatever the gate says, so a row drawn after the
   // gate turned core swap off is still compact.
   on('ui.render', { component: 'ToolUse', props: { tool: 'mcp__subagent-roster__Codex' } }, async ($, e, next) => {
+    if (workerMark() ?? (await isRosterWorker($, next))) return next(e)
     if (e.component !== 'ToolUse') return next(e)
     const p = e.props
     if (e.surface !== 'terminal') {
@@ -332,6 +346,7 @@ export const register: Register = (on, given) => {
   // Claude-pool step 4, T2, F2c: a row whose call read tools draws them also expanded (ctrl+o, in
   // full) and interrupted (the last open one marked); one with none passes both on, as before.
   on('ui.render', { component: 'ToolUse', surface: 'terminal', props: { tool: 'mcp__subagent-roster__Claude' } }, async ($, e, next) => {
+    if (workerMark() ?? (await isRosterWorker($, next))) return next(e)
     if (e.component !== 'ToolUse') return next(e)
     const p = e.props
     const rows = toolRowsOf(String(p.tool_use_id))
@@ -354,6 +369,7 @@ export const register: Register = (on, given) => {
   })
 
   on('ui.render', { component: 'ToolResult', surface: 'terminal', props: { tool: 'mcp__subagent-roster__Claude' } }, async ($, e, next) => {
+    if (workerMark() ?? (await isRosterWorker($, next))) return next(e)
     if (e.component !== 'ToolResult') return next(e)
     const p = e.props
     if (p.isErrored || (p.isExpanded === true && toolRowsOf(String(p.tool_use_id)).length === 0)) {
@@ -367,6 +383,7 @@ export const register: Register = (on, given) => {
 
   // The terminal's alone: off the terminal the result block is not hooked (Task 5h.D).
   on('ui.render', { component: 'ToolResult', surface: 'terminal', props: { tool: 'mcp__subagent-roster__Codex' } }, async ($, e, next) => {
+    if (workerMark() ?? (await isRosterWorker($, next))) return next(e)
     if (e.component !== 'ToolResult') return next(e)
     const p = e.props
     if (p.isErrored || (p.isExpanded === true && toolRowsOf(String(p.tool_use_id)).length === 0)) {
@@ -381,6 +398,7 @@ export const register: Register = (on, given) => {
   })
 
   on('session.attach', async ($, e, next) => {
+    if (workerMark() ?? (await isRosterWorker($, next))) return next(e)
     // A person may be here now: a carrier check's "nobody to ask" reading from before it is void
     // (the Task 2h review's R3; `voidNobodyReadings`).
     const voided = voidNobodyReadings()
@@ -393,7 +411,8 @@ export const register: Register = (on, given) => {
   // `/roster` opens the pane; it and `/roster doctor` answer for the person alone (`isTextDisplayOnly`),
   // with no key, name, folder or identity (pane plan, Task P3; decision 0009, "The pane"). No command
   // argument reaches a broker call: `doctor` is matched and dropped, and the one read takes none.
-  on('command.run', { command: 'roster' }, async ($, e) => {
+  on('command.run', { command: 'roster' }, async ($, e, next) => {
+    if (workerMark() ?? (await isRosterWorker($, next))) return next(e)
     const g = await read($, gate)
     // `/roster doctor`: the registry checked against this process's version (decision 0003 §3), and the
     // count of sign-in folders that did not finish, a count only (Control's call 13).
@@ -405,11 +424,12 @@ export const register: Register = (on, given) => {
       return { text: [...lines.slice(0, 1), unfinished, ...lines.slice(1)].join('\n'), isTextDisplayOnly: true }
     }
     markPaneOpened()
-    await $.ui.open({ id: PANE, title: 'Subagent Roster' })
-    // One line (the UI round, design section 4): the mode, the accounts ready when this mod instance
-    // already read them, and how many capabilities are off. The gate's lines, the capability list
+    const opened: unknown = await $.ui.open({ id: PANE, title: 'Subagent Roster' })
+    // One line (the UI round, design section 4): the mode and the accounts ready, each when this mod
+    // instance already read it, how many capabilities are off, and that the pane is not shown where the
+    // answer above says so (Y1). The gate's lines, the capability list
     // and the broker's state are in the pane's Overview, under Details. No broker call here.
-    return { text: rosterLine(g, options), isTextDisplayOnly: true }
+    return { text: rosterLine(g, options, isPaneShown(opened)), isTextDisplayOnly: true }
   })
 
 
@@ -428,6 +448,7 @@ export const register: Register = (on, given) => {
   // made safe, trimmed; the kind word when that is empty) in the kind's place. The right part reads
   // the record (`facts.ts`): the model the engine named, the effort, the count. Not `e.props.tokenCount`.
   on('ui.render', { component: 'AgentRow' }, async ($, e, next) => {
+    if (workerMark() ?? (await isRosterWorker($, next))) return next(e)
     if (e.component !== 'AgentRow') return next(e)
     const a = agents.get(e.props.id)
     if (a === undefined) return next(e)

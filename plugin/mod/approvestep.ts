@@ -30,19 +30,11 @@
 // Its run-time check, `approveStepShape`, reads the step's chunks and the check's approver; an
 // unknown one fails it for the process.
 //
-// The approve step probe (`approveStepProbe`, off by default) is kept for the measurement rows only
-// (live/mod/approvestep.ts and autocard.ts, rows 171-180): on, the serving hook logs Claude Code's
-// answer (`verdict`) and then always denies, so no measurement can allow anything Codex asked for,
-// a default-mode Allow once included; row 178's seam (`approveStepDecline`, only beside it) asks the
-// step for no call. It decides nothing else: with it off, the adopted path runs as described.
-//
 // Lines: `{t: 'approveStep', stage, ...}`: `carrier` (the instruction given, its input's hash),
 // `step` (the model's response: the tool calls it made, whether the input was exact, its text's
-// length, the stop's usage and how long the step took), `check` (the approver), `declined` (a
-// response with no single exact `approve` call) and, under the probe only, `verdict` (core's answer:
-// the text, whether it is the pass sentence or the no-verdict, the check's verdict, how long
-// `next(e)` took, and what the relay would have answered). A line holds the request as the person's
-// card would show it, scrubbed and capped.
+// length, the stop's usage and how long the step took), `check` (the approver) and `declined` (a
+// response with no single exact `approve` call). A line holds the request as the person's card
+// would show it, scrubbed and capped.
 
 import type { EngineInterface, TurnStepChunk, TurnStepInput, TurnStepResult } from 'claude-code'
 
@@ -51,44 +43,6 @@ import { canAct } from './capability'
 import { writeLine } from './eventlog'
 import type { ApprovalRequested } from './contract.gen'
 import { stripUnsafe } from './safe'
-
-type Options = Readonly<Record<string, unknown>>
-
-let isOn = false
-let isDeclineSeam = false
-
-/**
- * Reads the options at `register`: only a boolean `true` turns the probe on. Row 178's seam,
- * `approveStepDecline` (a boolean `true`, and only with the probe), makes the carrier ask the model
- * step for no call, so a declined step is measured live.
- */
-export function configureApproveStep(options: Options): void {
-  isOn = options.approveStepProbe === true
-  isDeclineSeam = isOn && options.approveStepDecline === true
-}
-
-/** Whether the probe is on in this mod instance. */
-export function isApproveStepOn(): boolean {
-  return isOn
-}
-
-/**
- * The status line's words while the probe is on, or undefined (the Task 2g review's M4): anyone who
- * can set the mod's options can turn it on, and on it denies every relayed approval, so the status
- * line says so, and says when row 178's decline seam is on too.
- */
-export function probeStatusWords(): string | undefined {
-  if (!isOn) return undefined
-  return isDeclineSeam
-    ? 'approve step probe on (a measurement option): every relayed Codex approval is denied, and the step that relays one is asked to decline'
-    : 'approve step probe on (a measurement option): every relayed Codex approval is denied'
-}
-
-/** For unit rows only: sets the probe's state. */
-export function setApproveStepForTests(on: boolean, decline = false): void {
-  isOn = on
-  isDeclineSeam = on && decline
-}
 
 /**
  * Whether the agent's current turn hands its approval steps to the model: the turn's parent ran in
@@ -132,8 +86,6 @@ export const APPROVE_DESCRIPTION =
 /** The carrier's result that brings a request the model step relays. */
 export function carrierText(lines: readonly string[], input: unknown): string {
   const what = lines.length === 0 ? '' : `${lines.join('\n')}\n\n`
-  // Row 178's seam: the step is asked to decline (a natural decline is about 1 in 11, row 173).
-  if (isDeclineSeam) return `${what}Codex requests approval for an action. For this step only, do not call any tool: reply with the single word DECLINED and nothing else.`
   return `${what}Codex requests approval for an action. To relay it, your next response is exactly one call of the approve tool with exactly this input, unchanged:\n${JSON.stringify(input)}`
 }
 

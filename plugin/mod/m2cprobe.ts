@@ -72,6 +72,7 @@ import { eventLog } from './agent'
 import { writeLine } from './eventlog'
 import { APPROVE, callArgs, canonical } from './relay'
 import { stripUnsafe } from './safe'
+import { isRosterWorker, workerMark } from './worker'
 
 type Options = Readonly<Record<string, unknown>>
 
@@ -711,22 +712,27 @@ export async function probeSessionEnd($: EngineInterface, e: unknown): Promise<v
  */
 export function registerClassicObservers(on: On): void {
   on('classic.PreToolUse', async ($, e, next) => {
+    if (workerMark() ?? (await isRosterWorker($, next))) return next(e)
     if (e.tool === APPROVE) await observe($, 'PreToolUse', e)
     return next(e)
   })
   on('classic.PostToolUse', async ($, e, next) => {
+    if (workerMark() ?? (await isRosterWorker($, next))) return next(e)
     if (e.tool_name === APPROVE) await observe($, 'PostToolUse', e)
     return next(e)
   })
   on('classic.PostToolUseFailure', async ($, e, next) => {
+    if (workerMark() ?? (await isRosterWorker($, next))) return next(e)
     if (e.tool_name === APPROVE) await observe($, 'PostToolUseFailure', e)
     return next(e)
   })
   on('classic.PermissionDenied', async ($, e, next) => {
+    if (workerMark() ?? (await isRosterWorker($, next))) return next(e)
     if (e.tool_name === APPROVE) await observe($, 'PermissionDenied', e)
     return next(e)
   })
   on('classic.PermissionRequest', async ($, e, next) => {
+    if (workerMark() ?? (await isRosterWorker($, next))) return next(e)
     if (e.tool_name === APPROVE) await observe($, 'PermissionRequest', e)
     return next(e)
   })

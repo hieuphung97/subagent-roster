@@ -15,13 +15,17 @@
 // with its event queue started again; so `ensure` marks every live Claude agent for a claim before
 // its next turn (`agent.ts` `markClaudeRestarted`), whoever called it: `link.ts` `runEnsure` (and so
 // `reEnsure`, the panel's Check broker button and `session.start`).
+//
+// A failed start also says whether it showed that no broker runs (`NoBroker`; A6, "Mechanism" 2): the
+// spawn's read alone uses it (`rostersettings.ts` `readForSpawn`). It is positive evidence: a failure
+// that is none of the three says nothing, and the spawn is then refused.
 
 import type { EngineInterface } from 'claude-code'
 import type { RosterBroker } from '../types/index.d.ts'
 import { markClaudeRestarted } from './agent'
 import { isAbortError } from './broker'
 import { PROTOCOL_VERSION, SHAPES } from './contract.gen'
-import { bundledPath, type Marker } from './pair'
+import { bundledPath, isGone, type Marker } from './pair'
 
 /** `start` returns within 2 s (gate G1); the rest is margin for a slow machine. */
 export const START_TIMEOUT_MS = 10_000
@@ -32,7 +36,7 @@ const MAX_SOCKET_PATH = 100
 /** The broker built in this repository, relative to the repository root. */
 const DEV_BROKER = 'broker/target/release/roster-broker'
 
-type Host = Pick<EngineInterface, 'process' | 'http'>
+type Host = Pick<EngineInterface, 'process' | 'http' | 'fs'>
 
 /** The `codex` of the last `/health` a ready `ensure` read (M2c Task 3). */
 let healthCodex: unknown
@@ -107,25 +111,48 @@ function message(x: unknown): string {
   return (x instanceof Error ? x.message : String(x)).slice(0, 300)
 }
 
-/** What `ensure` answers; `cut` when a call failed only because its own dispatch's abort cut it (`broker.ts` `isAbortError`). */
-export type Ensured = RosterBroker & { cut?: true }
+/**
+ * How a failed start showed that no broker runs (A6, S15): `absent`, the program is not at its path;
+ * `silent`, it ended with a failure and printed nothing; `marked`, its last line says so.
+ */
+export type NoBroker = 'absent' | 'silent' | 'marked'
+
+/**
+ * What `ensure` answers; `cut` when a call failed only because its own dispatch's abort cut it
+ * (`broker.ts` `isAbortError`); `noBroker` when the start showed that no broker runs.
+ */
+export type Ensured = RosterBroker & { cut?: true; noBroker?: NoBroker }
+
+/**
+ * Whether a start that ran to its own end showed that no broker runs: a failure exit, and either no
+ * output or a last line that carries the start program's mark (`"broker":"none"`). Any other output,
+ * one the engine cut included, shows nothing.
+ */
+function noBrokerIn(run: { exitCode: number; stdout: string; isStdoutTruncated?: boolean }, reply: Record<string, unknown> | null): NoBroker | undefined {
+  if (run.exitCode === 0 || run.isStdoutTruncated === true) return undefined
+  if (run.stdout.trim() === '') return 'silent'
+  return reply?.status === 'error' && reply.broker === 'none' ? 'marked' : undefined
+}
 
 /** Starts or joins the broker at `path` for the session whose nonce hashes to `nonceHash`. */
 export async function ensure($: Host, path: string, nonceHash: string): Promise<Ensured> {
-  const failed = (reason: string): RosterBroker => ({ state: 'failed', path, reason })
+  const failed = (reason: string, noBroker?: NoBroker): Ensured => ({ state: 'failed', path, reason, ...(noBroker === undefined ? {} : { noBroker }) })
   if (!path.startsWith('/')) return failed(`the broker path must be absolute: ${path}`)
 
   let run
   try {
     run = await $.process.run([path, 'start', '--nonce-hash', nonceHash], { timeoutMs: START_TIMEOUT_MS })
   } catch (x) {
-    return { ...failed(`cannot run ${path}: ${message(x)}`), ...(isAbortError(x) ? { cut: true as const } : {}) }
+    const why = `cannot run ${path}: ${message(x)}`
+    if (isAbortError(x)) return { ...failed(why), cut: true }
+    // A program that is there may still run, past its deadline: that shows nothing.
+    return failed(why, (await isGone($, path)) ? 'absent' : undefined)
   }
   const reply = lastJsonLine(run.stdout)
   const status = reply?.status
   if (run.exitCode !== 0 || (status !== 'started' && status !== 'running')) {
     const why = typeof reply?.error === 'string' ? reply.error : run.stderr.trim().slice(0, 300) || `exit ${run.exitCode}`
-    return failed(`roster-broker start failed: ${why}`)
+    return failed(`roster-broker start failed: ${why}`, noBrokerIn(run, reply))
   }
   // A new broker was forked: every live Claude agent is marked for a claim, whatever follows.
   if (status === 'started') markClaudeRestarted()

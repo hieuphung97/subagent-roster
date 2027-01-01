@@ -16,6 +16,7 @@ import type { On } from 'claude-code'
 import { wordsOf, type RosterAgent } from './agent'
 import { describe, olderBrokerSentence, type Reply } from './broker'
 import { endAs } from './agentline'
+import { isRosterWorker, workerMark } from './worker'
 
 /** The first line of a failed or stopped report (decision 0010, design 3.3). The trailing `.` is not doubled. */
 export function reportFirstLine(kind: 'Codex' | 'Claude', status: 'failed' | 'stopped', reason: string | undefined): string {
@@ -43,6 +44,7 @@ export function replyReason(r: Exclude<Reply, { kind: 'ok' }>): string | undefin
  */
 export function registerReport(on: On, agents: ReadonlyMap<string, RosterAgent>, onEnd?: (a: RosterAgent, status: 'completed' | 'failed' | 'stopped') => void): void {
   on('agent.report', async ($, e, next) => {
+    if (workerMark() ?? (await isRosterWorker($, next))) return next(e)
     if (e.agentId === undefined || !agents.has(e.agentId)) return next(e)
     const a = agents.get(e.agentId)!
     // Taken by this report, whatever its status: a later run that builds no final (a held step)

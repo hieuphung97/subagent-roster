@@ -38,7 +38,11 @@ export const restoreMoved = (isRunning: boolean): string =>
 /** This session's own agent, which a restore with no message names. */
 export const RESTORE_KNOWN = `${TASK} is a Codex agent of this session, so Claude Code did not resume it. Send it a message to go on.`
 
-/** The mark of an agent's recreate: a mark names one agent for good, and an agent is recreated once at most (`roster.ts` `recreateStep`). */
+/**
+ * The second mark of an agent. A release before this one ended an agent of full access that got a
+ * sandbox, and made a new one with this mark. Nothing writes it now. It is still asked for, because a
+ * conversation of such a release can name one.
+ */
 export const recreatedMark = (mark: string): string => `${mark}-r`
 
 /** What a move came to: the moved agent, or the line that says why not. */
@@ -66,7 +70,7 @@ async function post<T>($: EngineInterface, options: Options, path: string, body:
 
 /**
  * Asks the broker to move the marked agent of the task `claudeAgentId` to this session. Never
- * throws. `from`: the resume it answers, else the call's own moment. An agent that was recreated has another mark (`recreatedMark`), asked when the first ended.
+ * throws. `from`: the resume it answers, else the call's own moment. An agent that an earlier release made again has another mark (`recreatedMark`), asked when the first ended.
  */
 export async function moveMarked($: EngineInterface, options: Options, claudeAgentId: string, mark: string, from: Origin = originOf($)): Promise<MoveOutcome> {
   const refused = (line: string): MoveOutcome => ({ kind: 'refused', line })

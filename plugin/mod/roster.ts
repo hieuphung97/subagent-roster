@@ -63,10 +63,13 @@
 //   source at each spawn and resume: the policy source's deny or ask rules, or hooks, refuse the
 //   spawn; otherwise the turn sends the parent's mode (`default` for `bypassPermissions` under
 //   `disableBypassPermissionsMode`), Claude's sandbox with its network allowlist, the merged deny
-//   rules and, on a create with an allowlist, the developer instructions. A 409
-//   `profile-mismatch` out of full access recreates the agent (stop, wait, create with the first
-//   model and effort); any other fails the turn. A resume whose allowlist changed says the turn ran
-//   with the network off, quoting the profile `turn/ended` names.
+//   rules and, on a create with an allowlist, the developer instructions. A refused
+//   turn never stops the agent and never makes a new one. An agent that ran at full access and gets a
+//   sandbox keeps its thread: the broker reloads it, and the turn's answer says so (`reloaded`), and
+//   what became of its sub-agents (`subAgents`). A resume whose allowlist changed says the turn ran
+//   with the network off, quoting the profile `turn/ended` names. A continue at a usage limit has no
+//   spawn, so the mod asks the session's mode and reads the settings itself right before it
+//   (`continueReading`), and the turn goes on with those.
 // - Stop, heartbeat and session end (Task 4, `stop.ts`, `session.ts`). TaskStop of a Roster agent
 //   lets Claude Code stop its own task first, then stops it through the broker, waits a bounded
 //   time for its end and appends the outcome (Task 5f.3); a heartbeat keeps the session's lease
@@ -82,23 +85,23 @@
 //   model, a lookup that throws fails closed, and any other agent goes on.
 //
 // The per-agent record (`agents`, in `agent.ts`) keeps what Tasks 2-4 need: the spawn `name`, the
-// cwd, the mode sent with the latest turn, the first turn's model, effort, tier and allowlist,
+// cwd, the mode sent with the latest turn, the first turn's model, effort and allowlist,
 // whether the final stop was emitted, the events cursor and the approvals waiting for a step; and
 // the current turn's hand-back state, report and last stop (Task 5h.A).
 
-import type { EngineInterface, On, TurnStepChunk, TurnStepInput, TurnStepResult, TurnUsage } from 'claude-code'
+import type { AgentSpawnInput, EngineInterface, On, TurnStepChunk, TurnStepInput, TurnStepResult, TurnUsage } from 'claude-code'
 
 import { noteDirectoryAdded, notePluginRegister, pluginHookMayMatch } from './pluginhooks'
 import { dropPending, isM2cProbeOn, probeApproveCall, probeApproveCheck, probeFirst, probeSessionEnd, probeSpawn, probeSpawnStart, probeStep0, probeTurnComplete, probeTurnStart, probePluginRegister, registerClassicObservers, resetM2cProbe, writeProbeMark } from './m2cprobe'
-import { absorb, agents, approverOf, beginCreation, eventLog, logAgentRecords, logCall, logCheck, markStopInFlight, oneLine, resetStaleStop, resolveAgent, settle, taskStopStops, wordsOf, type Creation, type CreationOutcome, type FinalEnd, type PendingTurn, type RosterAgent, type WorkflowRef } from './agent'
-import { call, callAgent, describe, originOf, sessionOf, type BrokerLink, type Origin, type Reply } from './broker'
-import { MAX_WAIT_SECS, SHAPES, type AgentContinued, type ClaudeAgentKnown, type AgentCreated, type AgentEvent, type CodexModelsView, type AgentEventsPage, type AgentParked, type AgentState, type AutoRules, type ClaudeSandbox, type ContinueAgent, type CreateAgent, type ModeSet, type ModelEntry, type ModelList, type StartTurn, type TurnEnded, type TurnStarted, type Usage } from './contract.gen'
+import { absorb, agents, approverOf, beginCreation, eventLog, isPooledClaude, logAgentRecords, logCall, logCheck, markStopInFlight, oneLine, resetStaleStop, resolveAgent, settle, taskStopStops, wordsOf, type FinalEnd, type PendingTurn, type RosterAgent, type WorkflowRef } from './agent'
+import { call, callAgent, currentGeneration, describe, isUnsent, originOf, sessionOf, type BrokerLink, type Origin, type Reply } from './broker'
+import { MAX_WAIT_SECS, SHAPES, type AgentContinued, type ClaudeAgentKnown, type AgentCreated, type AgentEvent, type CodexModelsView, type AgentEventsPage, type AgentParked, type AgentState, type AutoRules, type ContinueAgent, type CreateAgent, type ModeSet, type ModelEntry, type ModelList, type StartTurn, type TurnEnded, type TurnStarted, type Usage } from './contract.gen'
 import { beginSessionEnd, endSession, hasSessionEnded, isInteractiveSession, moveHeartbeatOffCut, noteSessionEndBegun, sawSessionStart, sessionEndCount, sessionStartCwd, startHeartbeat } from './session'
-import { allowlistKey, askLine, escapeMode, isAllowlistChanged, noteSandboxHold, policyRefusal, preToolUseHookMayMatch, probeDecision, readLayers, settingsCanary, settingsRecord, turnSettings, webFetchPresence, type DenyWriteRoots, type Layers, type ProbeRecord, type TurnSettings } from './settings'
+import { askLine, escapeMode, noteSandboxHold, policyRefusal, preToolUseHookMayMatch, probeDecision, readLayers, settingsCanary, settingsRecord, turnSettings, webFetchPresence, type DenyWriteRoots, type Layers, type ProbeRecord, type TurnSettings } from './settings'
 import { localOffset, noteAccountsOf, noteBlocksOf, noteFoldedOf, noteRow, noteSystemAccount, noteSystemMarks, noteWaitOf, resetWords, takePendingRows, waitLine } from './accountline'
 import { noteTools, redrawTools, toolsEnd, viewNow, viewTurn } from './toolrows'
-import { announceCoreSwapFailed, canAct, markChecked, markFailed, noteCodexOf, noteCoreSwapCheck, noteParity, tellDegraded, type CoreSwapCheck } from './capability'
-import { abandonedRecreateText, awaitEnd, parkAgent, recordNoRecord, recordStateEnd, serveTaskStop, STOP_POLLS, stopAgent, stopCaught, type StopOutcome } from './stop'
+import { announceCoreSwapFailed, canAct, CHANGE_TOAST_MS, markChecked, markFailed, noteCodexOf, noteCoreSwapCheck, noteParity, tellDegraded, toastSurfaces, toastText, type CoreSwapCheck } from './capability'
+import { awaitEnd, parkAgent, recordNoRecord, recordStateEnd, serveTaskStop, STOP_POLLS, stopAgent, stopCaught, type StopOutcome } from './stop'
 import { mismatch } from './ensure'
 import { bufferLine, configureLog, openInstance, readInstanceHeader, writeLine } from './eventlog'
 import {
@@ -113,21 +116,69 @@ import {
   type HandbackSource,
   type HandbackState,
 } from './handback'
-import { awaitStartInFlight, coreSwapFailed, currentEngineVersion, currentLink, failCoreSwap, isCoreSwapOn, isGateKnown, isUnreached, mustWaitAtEntry, openFirstWindow, reEnsure, retryUnreached, retryUnreachedTold, START_WAIT_MS, type Retried } from './link'
+import { awaitStartInFlight, coreSwapFailed, currentEngineVersion, currentLink, failCoreSwap, isCoreSwapOn, isGateKnown, isUnreached, mustWaitAtEntry, openFirstWindow, reEnsure, reEnsureTold, retryUnreached, retryUnreachedTold, START_WAIT_MS, type Retried } from './link'
 
 export { isUnreached, retryUnreached } from './link'
 import { isPin } from './gate'
 import { checkOrphaned, checkPairFiles, sessionBlock } from './pair'
-import { claimClaude, hasRefusedPooled, isPooled, knownClaude, markPooled, NO_BROKER_RESUME, parkPooledOnce, RERUN_DENY, RERUN_REFUSED } from './pooled'
+import { claimClaude, hasRefusedPooled, knownClaude, markPooled, markPooledOnce, NO_BROKER_RESUME, parkPooledOnce, readPooledMark, RERUN_DENY, RERUN_REFUSED, type PooledMark } from './pooled'
 import { chooseModel, configuredModel, floorEntries, needsRefresh, type ModelListRead } from './models'
-import { CLAUDE_EFFORTS, CODEX_UNSURE, describeLine, DESCRIBE_LINE, EFFORT_DENY, EFFORT_FIELD_DENY, EFFORT_FIXED, effortLine, fieldConflict, hasCodexField, MODEL_FIELD_DENY, moveCodexName, NAME_DENY, readFirstLines, UNCHECKED_DENY, unlistedFixed, unlistedLine } from './codexname'
+import { BOTH_LINES_ORDER, CLAUDE_EFFORTS, CODEX_UNSURE, describeLine, DESCRIBE_LINE, EFFORT_DENY, EFFORT_FIELD_DENY, EFFORT_FIXED, effortLine, hasCodexField, MODEL_FIELD_DENY, moveCodexName, NAME_DENY, OUTCOME_UNKNOWN, readFirstLines, TWO_EFFORTS_DENY, UNCHECKED_DENY, unlistedFixed, unlistedLine } from './codexname'
 import { askMode, type ModeReading } from './modequery'
-import { isPoolMode, kindName, poolCaught, poolCodexResumeRefusal, poolResumeRefusal, poolTake } from './poolmode'
+import { isForkSpawn, isMainFork, isPoolMode, kindName, poolCaught, poolCodexResumeRefusal, poolTake, type SpawnClass } from './poolmode'
+import {
+  answerCaught,
+  awaitForkReply,
+  claimNext,
+  clearCarrier,
+  decideFork,
+  dropForkSpawn,
+  dropStep,
+  endForkCall,
+  endForkTurn,
+  endNext,
+  forkEnds,
+  isForkAgent,
+  isForkCall,
+  isForkServed,
+  isLastStep,
+  isNativeFork,
+  isRepliedFork,
+  isStepOpen,
+  joinStep,
+  keepNative,
+  lastForkTurn,
+  noteForkSpawn,
+  noteNativeFork,
+  outstandingForks,
+  publishStep,
+  readParentTranscript,
+  refusedForkIds,
+  reserveStep,
+  takeCheck,
+  wakePlaceWaits,
+  FORK_CREATE_WAIT_MS,
+  FORK_DENY,
+  FORK_NOT_PROVED,
+  FORK_STEP_ENDED,
+  FORK_STEPS_END,
+  FORK_TIMED_OUT,
+  forkEffort,
+  forkPrompt,
+  isForkOpen,
+  type ForkCreate,
+  type ForkAnswer,
+  type ForkSpawn,
+  type ForkStart,
+  type StepSlot,
+} from './fork'
+import { tellNative, type NativeReason } from './nativenotice'
 import { AUTO_RULES_DENY, AUTO_RULES_LONG_DENY, AUTO_RULES_LONG_STOPPED, AUTO_RULES_SOURCES, AUTO_RULES_STOPPED, joinAutoRules } from './autorules'
-import { currentSettings, noteKind, noteWorkerConditions, refreshSettings, startWorkerCheck } from './rostersettings'
+import { currentSettings, noteKind, noteWorkerConditions, readForSpawn, refreshSettings, startWorkerCheck, type SpawnRead } from './rostersettings'
 import { ranOnLine, rowEnds, rowRuns } from './agentrow'
 import { registerReport, replyReason } from './report'
-import { endAs, lineStarts, lineWakes } from './agentline'
+import { stripUnsafe } from './safe'
+import { endAs, lineStarts, lineWakes, spawnClock } from './agentline'
 import {
   answerApproval,
   denyUnattended,
@@ -157,16 +208,17 @@ import {
   switchLine,
   unbindAgent,
 } from './relay'
-import { AGENT_PROMPT, APPROVE_DESCRIPTION, carrierText, configureApproveStep, logApproveStep, logCarrier, readResponse, runModelStep, shown, stepShapeError, usesModelStep } from './approvestep'
+import { AGENT_PROMPT, APPROVE_DESCRIPTION, carrierText, logApproveStep, logCarrier, readResponse, runModelStep, shown, stepShapeError, usesModelStep } from './approvestep'
 import { ABORTED, awaitCreateHold, onTurnComplete, sendCaught, serveSendMessage, takeHeld, takesHeld, untilAborted } from './steer'
-import { beginTurn, CLAUDE_WORDS, CODEX_WORDS, describeLeftovers, FAILED_LEAD, finalOfState, foldedCount, ingest, isModeEnded, isStepText, MODE_STOPPED_LINE, newTranscript, notDoneNote, ownThread, releaseHeld, runningNote, takeLines, type Words } from './transcript'
+import { beginTurn, changeLines, CLAUDE_WORDS, CODEX_WORDS, describeLeftovers, FAILED_LEAD, finalOfState, foldedCount, ingest, isModeEnded, isStepText, MODE_STOPPED_LINE, newTranscript, notDoneNote, ownThread, releaseHeld, runningNote, takeLines, type Words } from './transcript'
 import { findCreated, recordCreated } from './created'
-import { moveMarked, recreatedMark, RESTORE_ENDED, RESTORE_KNOWN, RESTORE_LATE, restoreHeld, restoreMoved, type MoveOutcome } from './move'
-import { noteLoaded } from './loaded'
-import { markOf, newMark, noteTranscript, withMark, withoutMark } from './succession'
+import { moveMarked, RESTORE_ENDED, RESTORE_KNOWN, RESTORE_LATE, restoreHeld, restoreMoved, type MoveOutcome } from './move'
+import { isFoundReplaced, noteLoaded, proveLoaded } from './loaded'
+import { goneAs, markOf, newMark, noteTranscript, withMark, withoutMark } from './succession'
 import { emptyFacts, followQueue, noteFacts, workerSent, workerStarted } from './facts'
 import { addUsage, clampUsage, mapUsage, requestOf, type RequestUsage } from './usage'
 import { clearRelease2AtEnd } from './release2'
+import { isRosterWorker, workerMark, WORKER_REFUSAL } from './worker'
 
 export { agents, eventLog, markBrokerRestarted, markStopInFlight, resolveAgent, type PendingTurn, type RosterAgent } from './agent'
 export { APPROVE } from './relay'
@@ -211,6 +263,14 @@ export const CLAUDE_CARRIER_RESULT = { followed: 'followed the turn', aborted: '
  * 4.8 s a step. 8 h is 28,800 s, and 28,800 / 4.8 = 6,000.
  */
 export const CLAUDE_MAX_TURNS = 6_000
+// A served fork runs under Claude Code's own bound of 200 steps, which no field of the mod raises (F1, design
+// 8.7). Its steps go on across a move: these three read the step's index, never the worker's.
+/** From this step on a served fork's carrier call returns at the turn's end, a stop or `WAIT_CALL_S`. */
+export const FORK_LONG_STEP = 100
+/** At this step a served fork whose worker still works is ended. */
+export const FORK_LAST_STEP = 195
+/** The steps that a wait for a reset leaves for the work after it. */
+export const FORK_STEP_RESERVE = 20
 export const CLAUDE_DESCRIPTION =
   "Runs the task as a Claude Code agent on one of your extra Claude accounts (the Subagent Roster pool) instead of this session's account, with Claude Code's own tools. Starts only from a session in bypassPermissions or auto mode. Use when the person or the plan asks for a pooled agent."
 export const CLAUDE_AGENT_PROMPT =
@@ -241,12 +301,76 @@ export function workerEffort(callEffort: string | number | undefined, definition
 /**
  * The definition's effort the mod can read at the Agent call (A4 Task 4, Step 1, on 2.1.332): none,
  * for every kind. The mod's own `subagent-roster:claude` definition (`$.agent.register` below)
- * names no effort. For any other kind, no hook at the Agent call carries its definition: `tool.call`
+ * holds a number that names no effort (`NO_EFFORT_MARK`), or nothing where Claude Code refused that
+ * number. For any other kind, no hook at the Agent call carries its definition: `tool.call`
  * holds the call's own keys, `agent.spawn` has no effort key, and `agent.offer` names the kind only.
  * `AgentInfo.effort` describes an agent already spawned, and may hold the session's level, which is
  * not a source. A rewritten kind's create therefore sends the call's effort only.
  */
 const DEFINITION_EFFORT: string | undefined = undefined
+
+// The effort that a Workflow's script names (C1), for both types. The script makes no Agent call, and its
+// spawn holds no effort. The agent's first step holds one, also when the script named none: then it is the
+// effort of the type's definition. So both types are registered with a number that is no level. A step that
+// holds a level holds what the script named, and a step at the number says that it named nothing.
+// That is true only of an agent whose own definition had the number. A later start can register the type
+// again, so what was known at the agent's spawn decides too (`effortMarkOf`), not what holds at the step alone.
+
+/** The effort of both types' definitions: a number that names no level. It is never sent to the broker. */
+const NO_EFFORT_MARK = 31999
+/**
+ * What the mod knows of a type's registered number. Claude Code can refuse the number, and the type is then
+ * registered with none: a fallback. Two starts can overlap, and the mod sees a registration's call and its
+ * reply, never the moment between them at which Claude Code takes the definition. So a definition that may
+ * have no number is never taken for one that has it. A level that a script named can be lost for that.
+ * - `rev`: goes up at each call of a fallback, and again at the reply that says it was taken. Never down.
+ * - `open`: the fallbacks under way.
+ * - `noMark`: the definition that stands may have no number.
+ * There is no wait and no timer: a start that hangs holds up no later one.
+ */
+type NumberState = { rev: number; open: number; noMark: boolean }
+const numberStates = new Map<string, NumberState>()
+function numberStateOf(type: string): NumberState {
+  let n = numberStates.get(type)
+  if (n === undefined) numberStates.set(type, (n = { rev: 0, open: 0, noMark: false }))
+  return n
+}
+
+/**
+ * The mark that a Workflow's spawn takes from its type: the type's `rev`. None while the definition may have
+ * no number, or while a fallback is under way, since that one can be taken before the agent's first step.
+ */
+function effortMarkOf(type: string): number | undefined {
+  const n = numberStateOf(type)
+  return n.noMark || n.open > 0 ? undefined : n.rev
+}
+
+/** For the tests: forgets what is known of each type's number, as a new copy of the mod starts. */
+export function resetNoMarkForTests(): void {
+  numberStates.clear()
+}
+
+type Level = 'low' | 'medium' | 'high' | 'xhigh' | 'max'
+
+/**
+ * The effort that a Workflow's script named for the agent `a`, read from its first step `e`; undefined
+ * when it named none, or when the step cannot say. A plain Agent call's effort is on the call, so its
+ * agent's step is never read. Neither is the step of an agent with no mark (`effortMarkOf`), nor of one whose
+ * mark is no longer its type's `rev`: a fallback was called or taken since its spawn, so its definition may
+ * have no number. While `CLAUDE_CODE_EFFORT_LEVEL` holds a value, Claude Code puts its own level in each
+ * step, so what the script named is lost. A variable that cannot be read counts as set. Its value is never
+ * logged.
+ */
+export async function scriptEffort($: { env: Pick<EngineInterface['env'], 'get'> }, e: Pick<TurnStepInput, 'effort'>, a: Pick<RosterAgent, 'workflow' | 'engine' | 'effortMark'>): Promise<Level | undefined> {
+  if (a.workflow === undefined || a.effortMark === undefined || a.effortMark !== numberStateOf(a.engine === 'claude' ? CLAUDE_TYPE : ROSTER_TYPE).rev) return undefined
+  if (typeof e.effort !== 'string' || !CLAUDE_EFFORTS.includes(e.effort)) return undefined
+  try {
+    if (await $.env.get('CLAUDE_CODE_EFFORT_LEVEL')) return undefined
+  } catch {
+    return undefined
+  }
+  return e.effort
+}
 
 /** What T2 adds on Desktop: how to switch to one of the two modes (decision 0010 §3.4; A5a, T2). */
 const DESKTOP_SWITCH = ' To use it on Desktop, open the mode list under the prompt box and choose "Auto" or "Bypass permissions". Codex agents run in every mode.'
@@ -281,8 +405,7 @@ const MAX_DATE_MS = 8_640_000_000_000_000
  * T12 (A5a, D9) from a `codex-system-limit` refusal's own fields, never from its `safe` or its
  * message: the reset when `untilMs` is a decimal count of milliseconds a `Date` can hold, else the
  * owner's form with no time. A5b (B3, B7): T12 is one sentence. It shows only when there is no
- * Codex pool, so there is no other ChatGPT account to name; an older broker's `otherAccounts` is
- * not read.
+ * Codex pool, so there is no other ChatGPT account to name.
  */
 export function systemLimitText(untilMs: string | undefined, nowMs: number, offsetOf: (ms: number) => number = localOffset): string {
   const until = untilMs !== undefined && /^[0-9]{1,16}$/.test(untilMs) ? Number(untilMs) : undefined
@@ -339,6 +462,15 @@ export function claudeRefusal(parentMode: string, s: Pick<TurnSettings, 'mode' |
   if (s.mode !== parentMode) return `Subagent Roster: ${an} runs only in its parent's mode, and Claude Code's settings turn this spawn's ${parentMode} mode into ${s.mode}.`
   if (isUnchecked) return `Subagent Roster: ${an} runs only with Claude Code's sandbox off, and Subagent Roster could not check this spawn's settings on this Claude Code version.`
   if (s.sandbox.enabled) return `Subagent Roster: ${an} runs only with Claude Code's sandbox off, and the sandbox is on for this spawn.`
+  return undefined
+}
+
+/** The line of a native run for each refusal of `claudeRefusal` (A6, design D2, R11 to R13): its four tests, in its order. */
+export function claudeRefusalLine(parentMode: string, s: Pick<TurnSettings, 'mode' | 'sandbox'>, isUnchecked: boolean): 'R11' | 'R12' | 'R13' | undefined {
+  if (!WORKER_MODES.includes(parentMode)) return 'R11'
+  if (s.mode !== parentMode) return 'R11'
+  if (isUnchecked) return 'R12'
+  if (s.sandbox.enabled) return 'R13'
   return undefined
 }
 
@@ -466,7 +598,7 @@ function allowlistChangedLine(profile: string): string {
 /** The plugin's userConfig values. */
 type Options = Readonly<Record<string, unknown>>
 
-type PendingSpawn = PendingTurn & { endsAtSpawn?: number; name?: string; description?: string; mark?: string; background: boolean; agentEffort?: string; callEffort?: string | number; codexAsk?: { model?: string; effort?: string }; codexTask?: string; rivals?: SpawnSlot[]; engine?: 'claude'; cwd?: string; model?: string; workflow?: WorkflowRef; kind?: string; isolated?: true; spawnedInPool: boolean }
+type PendingSpawn = PendingTurn & { endsAtSpawn?: number; name?: string; description?: string; mark?: string; background: boolean; agentEffort?: string; callEffort?: string | number; codexAsk?: { model?: string; effort?: string }; codexTask?: string; gotName?: true; mayNote?: true; rivals?: SpawnSlot[]; engine?: 'claude'; cwd?: string; model?: string; workflow?: WorkflowRef; effortMark?: number; kind?: string; isolated?: true; spawnedInPool: boolean }
 
 /** The harness's structured-result tool (2.1.328 d.ts), which a Workflow agent's relay calls (claude-pool step 5). */
 const STRUCTURED_OUTPUT_TOOL = 'StructuredOutput'
@@ -475,6 +607,9 @@ const WITHHELD_PROMPT = '(withheld: this workflow run does not share its script)
 const WORKFLOW_WITHHELD = 'Subagent Roster: this workflow run keeps its script from plugins, so a subagent-roster:claude agent would get a placeholder for its task; none was started.'
 const WORKFLOW_NO_JSON =
   "Subagent Roster: this agent's worker did not end with one JSON object, so no structured result was returned. A subagent-roster:claude agent returns a structured result only when its prompt names the fields and its worker ends with one JSON object."
+/** The same end for the Codex type, in its own words. */
+const WORKFLOW_NO_JSON_CODEX =
+  "Subagent Roster: this Codex agent's answer gave no JSON object to hand over, so no structured result was returned. Name the fields in the prompt of a subagent-roster:codex agent, and ask for an answer that is one JSON object, that ends with one, or that holds one in its only JSON block."
 const WORKFLOW_NO_RESULT = "Subagent Roster: this agent's turn did not complete, so no structured result was returned."
 /** The engine's own limit of structured-result calls in one Claude turn, as read in its binary (step 5, Task 6). */
 const MAX_RELAYS = 5
@@ -657,42 +792,137 @@ const holdsRow = (a: RosterAgent | undefined): a is RosterAgent => a !== undefin
 // so neither call's fields are this spawn's (WB-4).
 type AgentCallFields = { effort?: string; callEffort?: string | number; isIsolated?: true; isShared?: true }
 const agentCalls = new Map<string, AgentCallFields>()
-// Pane D3, fix A: each live spawn hook's one read of the pool mode, by `tool_use_id`, for its
-// `.catch`. No capacity bound drops an entry (fix round 2): the hook's own outcome removes it. A
-// hook that returns removes its own entry; the `.catch` of one that threw reads it, then removes it.
-// D1 (design 5.3, #134): the snapshot also says whether the spawn's own read read the routing choice.
-// The safety fix (S-2): the entry belongs to one live hook. `live` counts the hooks that hold it;
-// `isShared`, a second live hook came with the same `tool_use_id`, so the entry is no one hook's
-// snapshot. A `.catch` that finds no entry, or a shared one, refuses: it never hands a call on by
-// another spawn's read.
-type SpawnSnapshot = { readonly pool: boolean; readonly isModeRead: boolean }
-const spawnPools = new Map<unknown, { snapshot?: SpawnSnapshot; live: number; isShared: boolean }>()
+
+// A changed call: a Codex Agent call that the `tool.call` hook passed on as another object, because it
+// named its model in `model` or a Codex-only effort in `effort`. An older Claude Code can return such a
+// call in Auto at each sending. So a mark is set when a changed call ended, was not cut off, and the mod
+// saw no spawn for it. A spawn that was seen sets none, also when it was then denied. With the mark the
+// next such call is refused outside Bypass, with the words that teach the first-line form.
+//
+// Each changed call under way, by `tool_use_id`, and whether its spawn was seen. An entry goes when its
+// `next` settles, so the map has no bound of `MAX_REMEMBERED`.
+const changedCalls = new Map<string, boolean>()
+/** A call that would be changed, while its hook still reads. `isLeft`: the hook's `.catch` has refused it. */
+type ReadingCall = { isLeft: boolean }
+/**
+ * Each such call, by `tool_use_id`. A `next` with no signal, an older Claude Code's, does not tell a hook that
+ * the engine left it, so the `.catch` does (`agentCallCaught`), and takes the record out: a read of a hook that
+ * was left may never settle. The hook makes the record before its first read, the worker's mark, keeps its own
+ * reference, and takes its own out on every way out of its reads. Two calls with one id share one record, the
+ * later one's.
+ */
+const readingCalls = new Map<string, ReadingCall>()
 
 /**
- * A spawn hook's entry (S-2), taken at its first line, before any await: a second live hook of the
- * same id makes the entry shared, whether or not either has read its snapshot yet.
+ * Makes the record of a call with a Codex field. There is none for any other call, and none for a call whose
+ * fields cannot be read: the hook meets that failure itself.
  */
-function enterSpawnPool(id: unknown): void {
-  const held = spawnPools.get(id)
-  spawnPools.set(id, held === undefined ? { live: 1, isShared: false } : { live: held.live + 1, isShared: true })
+function startReading(given: { readonly tool_use_id: string }): ReadingCall | undefined {
+  try {
+    if (!hasCodexField(given)) return undefined
+    const own: ReadingCall = { isLeft: false }
+    readingCalls.set(given.tool_use_id, own)
+    return own
+  } catch {
+    return undefined
+  }
 }
 
-/** The hook's own read of the routing choice (S-2): kept only while its entry is its alone. */
-function setSpawnSnapshot(id: unknown, snapshot: SpawnSnapshot): void {
-  const held = spawnPools.get(id)
-  if (held !== undefined && !held.isShared) held.snapshot = snapshot
+/** Takes the record `own` out, when the map still holds it. */
+function endReading(given: { readonly tool_use_id: string }, own: ReadingCall | undefined): void {
+  if (own !== undefined && readingCalls.get(given.tool_use_id) === own) readingCalls.delete(given.tool_use_id)
+}
+
+/** For the tests: how many calls have a record. */
+export function readingCallsLeft(): number {
+  return readingCalls.size
+}
+
+/** Whether the engine left the hook: the `.catch` says so on the call's record, and the signal where `next` has one. */
+function wasLeft(own: ReadingCall | undefined, next: { readonly signal?: AbortSignal }): boolean {
+  return own?.isLeft === true || next.signal?.aborted === true
+}
+/** The mark. It is set once and never cleared: it ends with this copy of the mod. */
+let isCallMarked = false
+/** The mark's copy in the session's state, for a copy of the mod that is loaded later. */
+const CALL_MARK = { plugin: 'subagent-roster', key: 'changedCallReturned' } as const
+/** How long the returned call's answer waits for the write of `CALL_MARK`. */
+const CALL_MARK_WAIT_MS = 2_000
+
+/** Whether the mark stands. A "true" that was read is kept; a failed read and an absent key are no mark. */
+async function readCallMark($: EngineInterface): Promise<boolean> {
+  if (isCallMarked) return true
+  try {
+    if ((await $.state.get(CALL_MARK)).value === true) isCallMarked = true
+  } catch {
+    // No mark is known.
+  }
+  return isCallMarked
 }
 
 /**
- * A hook's outcome lets go of its entry (S-2): the entry goes with its last live hook. Returns the
- * hook's own snapshot; undefined when the entry is shared, missing, or holds no read.
+ * Sets the mark at once, then writes it. It waits until the write settles, so a copy loaded after the caller
+ * read the answer finds the key. It waits `CALL_MARK_WAIT_MS` at most: the answer then goes back also when the
+ * write has not landed, and a copy that is loaded later may not find the key. It never throws: a failure of
+ * the write, also a late one, and one of the clock change nothing.
  */
-function dropSpawnSnapshot(id: unknown): SpawnSnapshot | undefined {
-  const held = spawnPools.get(id)
-  if (held === undefined) return undefined
-  if (held.live <= 1) spawnPools.delete(id)
-  else spawnPools.set(id, { ...held, live: held.live - 1 })
-  return held.isShared ? undefined : held.snapshot
+async function setCallMark($: EngineInterface): Promise<void> {
+  isCallMarked = true
+  const quiet = (work: () => Promise<unknown>) => (async () => void (await work()))().catch(() => undefined)
+  await Promise.race([quiet(() => $.state.set(CALL_MARK, true)), quiet(() => $.clock.sleep(CALL_MARK_WAIT_MS))])
+}
+
+/** For the tests: forgets the mark and the calls under way, as a new copy of the mod starts. */
+export function resetCallMarkForTests(): void {
+  isCallMarked = false
+  changedCalls.clear()
+  readingCalls.clear()
+}
+
+// The name in the header of a Codex agent's own view (A4b). A spawn whose own prompt names a Codex model
+// goes to Claude Code with that name as its `model` (`gotName` on its record, then on its agent's). A
+// Claude Code that does not take such a name can deny the spawn, or end the agent's turn in an error. Both
+// set one note, and each later spawn goes on with no name. The note holds nothing of a call. It is in
+// memory alone, so a copy of the mod that is loaded later gives the name once more.
+// A Workflow's spawn whose script names a model in `model` has that name already (C1). It goes on as it
+// came, also while the note is set, and its record says `gotName` too. The mod did not give that name, so
+// no end of such a spawn or of its agent sets the note. Only a name that the mod gave to a spawn that
+// came in with no `model` can set it: `mayNote`, beside `gotName` on the same records.
+
+/** The note "names are not taken". It is set once and never cleared: it ends with this copy of the mod. */
+let isNameRefused = false
+/** The spawns whose name can set the note (`mayNote`), passed on and with no answer yet. */
+const namedWaits = new Set<PendingSpawn>()
+/**
+ * The agents whose turn ended in an error before their spawn's reply said whether the mod gave them a name.
+ * The reply can come after that end, and it alone names the agent of a spawn that no step has bound. They are
+ * kept only while a spawn that the mod gave a name waits for its answer (`namedWaits`), and then all are forgotten.
+ * No count drops one: a dropped one would let the next spawn end in the same error.
+ */
+const errorEnds = new Set<string>()
+
+/** A turn of the agent `id` ended in an error: the note is set when the mod gave that agent its name, or once its spawn's reply says so. */
+function noteErrorEnd(id: string): void {
+  const a = agents.get(id)
+  if (a?.mayNote === true) isNameRefused = true
+  if (a?.gotName === undefined && namedWaits.size > 0 && !notRoster.has(id)) errorEnds.add(id)
+}
+
+/** For the tests: forgets the note, the spawns it waits on and the ends it keeps, as a new copy of the mod starts. */
+export function resetNameNoteForTests(): void {
+  isNameRefused = false
+  namedWaits.clear()
+  errorEnds.clear()
+}
+
+/**
+ * The step that the mod works on and may hand on, of the agent with the record `a`. An agent that got a
+ * name has steps that name the Codex model, and no request to Claude and no usage may name that one: its
+ * step goes on as a copy with the type's own model. Any other step is the same object, so a model that a
+ * setting forces on subagents stays.
+ */
+export function stepOfAgent(e: TurnStepInput, a: { readonly gotName?: boolean }): TurnStepInput {
+  return a.gotName === true ? { ...e, model: STAND_IN_MODEL } : e
 }
 
 /**
@@ -724,19 +954,28 @@ function timedOutDeny(e: { subagentType: string; resume?: unknown }): string {
 const turnTexts = new Map<string, { text?: string; endsAtStart: number }>()
 const endedTurns = new Set<string>()
 // Subagents known not to be Roster agents: listed with another type, or handed to native by the
-// spawn hook on a routing choice it read (D1: the reply's agent id).
+// spawn hook on a routing choice it read (D1: the reply's agent id). A fork is one until its turn's end
+// alone (F1; `endForkTurn`).
 const notRoster = new Set<string>()
+// A6 (T6-1): of those, the ones that a new native spawn of this process answered with. Only they need
+// no pooled mark that can be read: a step's list, or a resume's reply, may name a pooled agent that
+// Claude Code restored.
+const spawnedNative = new Set<string>()
 // The whole-branch fix (WB-1, D2-20): agents a native resume's reply named in place of the agent the
 // resume was authorized for. Such evidence conflicts, so `nativeVerdict` refuses each of their steps.
 // Not bounded: a mark is written only on that broken reply, and a dropped mark would hand a step on.
 const replyConflicts = new Set<string>()
 // D1 (design 5.3): the steps refused before any binding, by agent id and turn id, with the refusal's
 // text. A later step of the same turn (a re-entry) gets the same refusal: it is never handed on.
+// Not bounded: a dropped refusal would let that turn's first step, when it comes again, start work.
 const refusedSteps = new Map<string, string>()
+/** The type of a fork in the agent list. */
+const FORK_TYPE = 'fork'
 // D1 fix round 1: the agent types this process knows to be native: a kind `agent.offer` raised, or
 // the type of a spawn the spawn hook handed to native on a routing choice it read as native. No
-// `subagent-roster:` type is ever one (`isKnownNative`).
-const nativeTypes = new Set<string>()
+// `subagent-roster:` type is ever one (`isKnownNative`). `fork` is one from the start (F1), and is never
+// dropped: Claude Code offers it to no hook.
+const nativeTypes = new Set<string>([FORK_TYPE])
 // D1 fix round 1 (D2-9): the turns, by id, whose step the step hook saw; removed at the turn's
 // end. Fix round 2: marked for every turn whose owner is recorded (`turnOwners`). Fix round 3
 // (D2-17): not bounded; it holds only turns that have not completed, as `turnOwners` does. The
@@ -759,7 +998,8 @@ const stepOwnedTurns = new Set<string>()
 // before its hand-off to the engine. Safety fix round 2 (the root cause): it closes on evidence
 // only. Its agent's step 0 seen, or a turn recorded as that agent's that ended aborted with no step
 // 0 (`exposureSeenAt`), closes it; the alarm ends every later claim (`claimExposure` answers `off`).
-// A reply that names no agent, a throw after the hand-off, a turn end and a timer never close it.
+// A reply that names no agent, a throw after the hand-off, a turn end and a timer never close it. F1: a
+// fork's claim goes at such a reply or throw (`dropExposure`).
 // Another off-pin spawn waits for it, at most `EXPOSURE_WAIT_MS`, or is refused.
 type Exposure = { readonly since: number; agentId?: string; spawn?: PendingSpawn }
 let exposure: Exposure | undefined
@@ -827,12 +1067,15 @@ function isDeepEqual(x: unknown, y: unknown): boolean {
 /**
  * THE LIST (P6 fix 3, owner item 373): whether two pending spawns of one engine and one prompt are
  * equal in everything a create sends or decides with, so either record serves either call. In: the
- * Codex name and effort (`codexAsk`), the Agent call's effort (`agentEffort`), the permission
+ * Codex name and effort (`codexAsk`), whether the spawn gave Claude Code the name (`gotName`: how its
+ * agent's steps go on), the Agent call's effort (`agentEffort`), the permission
  * snapshot (`mode`, `parentMode`, `settings`, deep), the entry epoch (`endsAtSpawn`, the session-end
  * count read at the spawn hook's entry; merge task, part 1), and a Claude worker's `model`, its
  * directory evidence (`cwd`, `isolated`, `spawnedInPool`; `directoryIsFixed`), `kind` (`claudeKind`)
  * and `background` (`backgroundJobs`). Out: `name`, `description` and `toolUseId`, which identify a
- * call; `isResume` (false for every spawn); `rivals` (bookkeeping); `engine`, `workflow` and
+ * call; `isResume` (false for every spawn); `rivals` (bookkeeping); `mayNote` (whether an error sets
+ * the note on names: it changes no create and no step); `effortMark` (only a Workflow's spawn has one);
+ * `engine`, `workflow` and
  * `prompt`, equal by the grouping (a Workflow spawn is never compared); and a Codex spawn's
  * `background` and `spawnedInPool`, which its create never reads (`kind`, `cwd`, `model` and
  * `isolated` are a Claude spawn's only). A Codex create takes no folder from its call: it reads the
@@ -843,6 +1086,7 @@ export function isSameByList(x: PendingSpawn, y: PendingSpawn): boolean {
   return (
     x.codexAsk?.model === y.codexAsk?.model &&
     x.codexAsk?.effort === y.codexAsk?.effort &&
+    x.gotName === y.gotName &&
     x.agentEffort === y.agentEffort &&
     x.mode === y.mode &&
     x.parentMode === y.parentMode &&
@@ -875,13 +1119,19 @@ type SpawnCall = { prompt: string; tool_use_id: string; name?: string; descripti
  * A5a (design D8, S11, S14): a Codex spawn's model and effort (`codexAsk`) are read from the first
  * lines of its own prompt, and `codexTask` is that prompt without them: the task the create sends.
  * `prompt` stays whole, since a spawn is bound to its step by the whole prompt's text. A spawn
- * whose first line is refused never gets here (the spawn hook refuses it first).
+ * whose first line is refused never gets here (the spawn hook refuses it first). The model that a
+ * Workflow's script names in `model` is put in `codexAsk` by the spawn hook, which checks it.
+ * F1: `isFork`, a fork that the pool takes. Its record is a Claude agent's of the kind `fork`, whatever
+ * type its call names. It inherits its parent's model, so its call's model and effort are not its own.
  */
 export function spawnRecordOf(
   e: SpawnCall,
   joined: AgentCallFields | undefined,
-  at: { endsAtSpawn: number; mode: string; parentMode: string; settings: TurnSettings; spawnPool: boolean; kind?: string },
+  at: { endsAtSpawn: number; mode: string; parentMode: string; settings: TurnSettings; spawnPool: boolean; kind?: string; isFork?: true },
 ): PendingSpawn {
+  const isFork = at.isFork === true
+  const isClaude = isFork || e.subagentType === CLAUDE_TYPE
+  const kind = isFork ? 'fork' : at.kind
   return {
     endsAtSpawn: at.endsAtSpawn,
     prompt: e.prompt,
@@ -895,11 +1145,11 @@ export function spawnRecordOf(
     background: e.background,
     agentEffort: joined?.effort,
     ...(e.subagentType === ROSTER_TYPE ? codexFieldsOf(e.prompt) : {}),
-    ...(e.subagentType === CLAUDE_TYPE ? { engine: 'claude' as const, cwd: e.cwd, model: workerModel(e.model, undefined, e.parentModel) } : {}),
-    ...(e.subagentType === CLAUDE_TYPE && joined?.callEffort !== undefined ? { callEffort: joined.callEffort } : {}),
-    ...(at.kind === undefined ? {} : { kind: at.kind }),
+    ...(isClaude ? { engine: 'claude' as const, cwd: e.cwd, model: workerModel(isFork ? undefined : e.model, undefined, e.parentModel) } : {}),
+    ...(isClaude && !isFork && joined?.callEffort !== undefined ? { callEffort: joined.callEffort } : {}),
+    ...(kind === undefined ? {} : { kind }),
     // Mode 2 (step 4, part C): the spawn's `cwd` is empty for an isolated call; its create reads the list.
-    ...(at.spawnPool && e.subagentType === CLAUDE_TYPE && joined?.isIsolated === true ? { isolated: true as const } : {}),
+    ...(at.spawnPool && isClaude && joined?.isIsolated === true ? { isolated: true as const } : {}),
     spawnedInPool: at.spawnPool,
   }
 }
@@ -1073,7 +1323,7 @@ function listKeyOf(s: PendingSpawn): string | undefined {
       .sort()
       .map((k) => [k, canon(o[k])])
   }
-  const fields: unknown[] = [s.codexAsk?.model, s.codexAsk?.effort, s.agentEffort, s.mode, s.parentMode, ['settings', canon(s.settings)], s.endsAtSpawn]
+  const fields: unknown[] = [s.codexAsk?.model, s.codexAsk?.effort, s.gotName, s.agentEffort, s.mode, s.parentMode, ['settings', canon(s.settings)], s.endsAtSpawn]
   if (s.engine === 'claude') fields.push(s.model, s.cwd, s.isolated, s.spawnedInPool, s.kind, s.background)
   return keyOf(JSON.stringify(fields.map(canon)))
 }
@@ -1201,6 +1451,71 @@ function errorText(x: unknown): string {
   return (x instanceof Error ? x.message : String(x)).slice(0, 300)
 }
 
+/** Whether `x` is an `Error`, of any realm where the engine can tell (`Error.isError`; A6, T8-4). */
+function isError(x: unknown): x is Error {
+  const native = (Error as { readonly isError?: (x: unknown) => boolean }).isError
+  return typeof native === 'function' ? native(x) : x instanceof Error
+}
+
+/** The `message` of `x`, read once: a text only, and none when the read throws (A6, T8-3). */
+function messageOf(x: { readonly message?: unknown } | undefined): string | undefined {
+  try {
+    return str(x?.message)
+  } catch {
+    return undefined
+  }
+}
+
+/**
+ * The error's words in the failure text of issue #95 (`followFailure`): the message of an `Error`, or
+ * a string as it is, with its control characters removed and cut to 300 characters. Undefined for any
+ * other value, for an empty text and for a message that cannot be read.
+ */
+export function followErrorText(x: unknown): string | undefined {
+  const text = isError(x) ? messageOf(x) : str(x)
+  return text === undefined ? undefined : [...stripUnsafe(text)].slice(0, 300).join('') || undefined
+}
+
+/** Whether the mod holds the broker's id of the agent and no end of it. */
+function isConversationKept(a: RosterAgent): boolean {
+  return a.brokerId !== undefined && !a.isEnded && a.isEndRead !== true && a.recordedEnd === undefined && a.transcript.agentEnded === undefined
+}
+
+/** How to go on after a failed step (issue #95): said only while `isConversationKept`. */
+const GO_ON = " The agent's conversation is kept. Send the agent a message to continue."
+
+/**
+ * `text`, about to be sent, whose `GO_ON` ends at `end` (undefined: it holds none), without it once the
+ * conversation is no longer kept (A6, T8-2): an end may come between the failure and its final.
+ */
+function withGoOn(a: RosterAgent, text: string, end: number | undefined): { text: string; end?: number } {
+  if (end === undefined) return { text }
+  return isConversationKept(a) ? { text, end } : { text: text.slice(0, end - GO_ON.length) + text.slice(end) }
+}
+
+/**
+ * The texts of an agent whose step of the mod itself failed (issue #95): its final, and the carrier
+ * tool's result, which is the final without its prefix. `timeout`: Claude Code ended the hook for its
+ * time. `throw`: the hook threw `error`.
+ */
+export function followFailure(a: RosterAgent, cause: 'timeout' | 'throw', error?: unknown): { final: string; result: string } {
+  let why = "Claude Code ended Subagent Roster's step after its time limit"
+  if (cause === 'throw') {
+    const text = followErrorText(error)
+    why = `of an error in Subagent Roster${text === undefined ? '' : ` (${text})`}`
+  }
+  const result = `Subagent Roster stopped following this agent, because ${why}.${isConversationKept(a) ? GO_ON : ''}`
+  return { final: `${wordsOf(a).failed} ${result}`, result }
+}
+
+/** What a `.catch` handler is given of the failure; a Claude Code version may give none. */
+type HookFailure = { readonly kind: string; readonly message?: string }
+
+/** `followFailure` for a `.catch` handler, which reads its cause from `next.error`; a timeout's message is not read. */
+function caughtFailure(a: RosterAgent, error: HookFailure | undefined): { final: string; result: string } {
+  return error?.kind === 'timeout' ? followFailure(a, 'timeout') : followFailure(a, 'throw', messageOf(error))
+}
+
 function newAgent(agentId: string, spawn: PendingSpawn | undefined): RosterAgent {
   const a: RosterAgent = {
     agentId,
@@ -1210,11 +1525,14 @@ function newAgent(agentId: string, spawn: PendingSpawn | undefined): RosterAgent
     agentEffort: spawn?.agentEffort,
     ...(spawn?.callEffort === undefined ? {} : { callEffort: spawn.callEffort }),
     ...(spawn?.codexAsk === undefined ? {} : { codexAsk: spawn.codexAsk }),
+    ...(spawn?.gotName === true ? { gotName: true as const } : {}),
+    ...(spawn?.mayNote === true ? { mayNote: true as const } : {}),
     mode: spawn?.mode ?? 'default',
     ...(spawn?.engine === undefined ? {} : { engine: spawn.engine }),
     ...(spawn?.cwd === undefined ? {} : { cwd: spawn.cwd }),
     ...(spawn?.model === undefined ? {} : { model: spawn.model }),
     ...(spawn?.workflow === undefined ? {} : { workflow: spawn.workflow }),
+    ...(spawn?.effortMark === undefined ? {} : { effortMark: spawn.effortMark }),
     ...(spawn?.kind === undefined ? {} : { kind: spawn.kind }),
     ...(spawn?.isolated === true ? { isolated: true as const } : {}),
     ...(spawn === undefined ? {} : { spawnedInPool: spawn.spawnedInPool }),
@@ -1314,11 +1632,6 @@ async function* parkedEndedStep($: EngineInterface, e: TurnStepInput, a: RosterA
 /** How long a resume waits before it asks for its turn again while the park still runs (409 `agent-parking`). */
 export const PARKING_RETRY_MS = 1_000
 
-/** The tier the first turn runs in, from what the mod sent (decision 0002 §3). */
-export function tierOf(mode: string, sandbox: ClaudeSandbox): 'sandboxed' | 'full' {
-  return mode === 'bypassPermissions' && !sandbox.enabled ? 'full' : 'sandboxed'
-}
-
 /**
  * How long a continue's cut waits for core's decision on a TaskStop in flight before it parks the
  * agent instead (M2c Task 7i, LC7h-5; moved from `handover.ts` by V2, Task 1): core answers a TaskStop
@@ -1404,7 +1717,8 @@ async function* carrierStep($: EngineInterface, e: TurnStepInput, a: RosterAgent
   chunks.push({ kind: 'tool', index, id, name: tool })
   chunks.push({ kind: 'input', index, json: '{}' })
   chunks.push({ kind: 'stop', stopReason: 'tool_use', usage })
-  a.carrierCallId = id
+  // A fork's step gives the leaves when it gives this answer (`giveCarrier`).
+  if (!isForkAgent(a)) a.carrierCallId = id
   // Step 4, T6, G-c (b): the degraded line is drawn on this carrier's row, not emitted as text.
   if (a.capsLine !== undefined) (a.accountRows ??= []).push([id, a.capsLine])
   a.capsLine = undefined
@@ -1420,6 +1734,14 @@ async function* carrierStep($: EngineInterface, e: TurnStepInput, a: RosterAgent
     stopReason: 'tool_use',
     usage,
   }
+}
+
+/**
+ * A fork's step answers with a carrier call: the leave for one check and the leave for one run of it, both in the
+ * act that gives the answer (F1, design 8.4). A step that comes again gives neither.
+ */
+function giveCarrier(a: RosterAgent, answer: ForkAnswer): void {
+  for (const c of answer.chunks) if (c.kind === 'tool' && c.name === CLAUDE_CARRIER) a.carrierCallId = a.carrierCheckId = c.id
 }
 
 /** A Claude agent's requests this Claude turn, by `requestUsage` item id (one value each), and the outputs already stated (step 4, T3). */
@@ -1813,11 +2135,14 @@ async function* passOn($: EngineInterface, e: TurnStepInput, a: RosterAgent, chu
  *
  * The read end comes before the `unknown` hedge, which a 404 and a 403 also set `isEnded` for, so
  * `isEnded` cannot stand in for it (re-review R2: neither can it for `agent/ended`).
+ *
+ * A Workflow's words (`WORKFLOW_ENDS`) are the Claude type's alone: they say that the turn's end
+ * parks the worker. A Codex agent's turn end parks nothing, so its commands run on.
  */
 function stillRunning(a: RosterAgent, end: FinalEnd | undefined): string | undefined {
   if (end === 'ended' || a.transcript.agentEnded !== undefined || a.isEndRead === true) return undefined
   const w = wordsOf(a)
-  const isWorkflow = a.workflow !== undefined
+  const isWorkflow = a.engine === 'claude' && a.workflow !== undefined
   if (end === 'unknown') return runningNote(a.transcript, true, w, isWorkflow)
   if (a.isEnded) return undefined
   return runningNote(a.transcript, false, w, isWorkflow)
@@ -1832,6 +2157,38 @@ const endAtTurnStart = new WeakMap<RosterAgent, TurnEnded | undefined>()
 
 /** Each agent's current step's abort signal (dogfood D12, fix round 1): a final after an abort is not kept. */
 const stepSignals = new WeakMap<RosterAgent, AbortSignal>()
+
+/** The engine turn whose step 0 each agent took last. */
+const stepZeroTurns = new WeakMap<RosterAgent, string>()
+
+/** The spawns and messages that a step 0 took. A step 0 clears `pending` only after its first waits. */
+const takenTurns = new WeakSet<PendingTurn>()
+
+/**
+ * True for a step 0 that comes again, for a turn whose step 0 this Workflow's agent already took, with no
+ * new spawn or message. That turn's final, its relay and a retry it owes are still in use, and its create
+ * may still run. An agent of an Agent call is no such case: its repeated step 0 can take a wake.
+ */
+function isRepeatedStepZero(e: TurnStepInput, a: RosterAgent): boolean {
+  return a.workflow !== undefined && stepZeroTurns.get(a) === e.turnId && (a.pending === undefined || takenTurns.has(a.pending))
+}
+
+/** The text of a turn with no recorded spawn or message. */
+function noSpawnText(a: RosterAgent): string {
+  const w = wordsOf(a)
+  return `${w.failed} no spawn or message was recorded for this turn, so no ${w.turn} was started.`
+}
+
+/**
+ * The end of a repeated step 0 (`isRepeatedStepZero`): the text and the stop. It records nothing on the
+ * agent, so the next step finds the turn as it was.
+ */
+async function* repeatedStepZero(e: TurnStepInput, a: RosterAgent): Step {
+  const text = noSpawnText(a)
+  yield { kind: 'text', index: 0, text }
+  yield { kind: 'stop', stopReason: 'end_turn', usage: null }
+  return { turnId: e.turnId, index: e.index, answer: text, toolUses: [], stopReason: 'end_turn', usage: null }
+}
 
 /**
  * Dogfood D12: the jobs a final's turn leaves its agent kept with, else 0. As `isKept` at the turn's
@@ -1871,22 +2228,30 @@ function isWorkerAnswer(a: RosterAgent, text: string): boolean {
   return t.agentEnded === undefined && t.turnEnded?.status === 'completed' && !t.gapped && t.answer !== undefined && text === t.answer
 }
 
+/** In the place of a final's lines: its text stands alone (`finalStep`). */
+const ALONE = 'alone'
+
 /**
  * Emits the final answer and the stop chunk, the only one that carries usage.
  *
  * Under the auto-mode hand-back contract (`a.handback === 'armed'`, Task 5h.A) the final is the
  * answer, a `SubagentHandback` call carrying it as the report, and a tool_use stop with the usage:
  * a delivered report ends the run (`endsTurn`) (row 49). Otherwise it is the answer and an end_turn
- * stop with the usage, as before. A Claude agent's final that a step of the same agent can follow
+ * stop with the usage, as before. A final that a step of the same agent can follow
  * (a Workflow agent, or the hand-back not `off`) is clamped as a step is (owner item 214).
  *
  * While the agent is not known to have ended, the answer is followed by a paragraph naming the
  * commands it still runs (Task 5h.C, row 130; decision 0002 §13), read from the transcript when
  * the final is emitted; under the contract the report carries it too. `end` says what the final
  * knows of the agent's end (`FinalEnd`, `stillRunning`).
+ *
+ * With `ALONE` in the place of the lines, `text` is the whole final: no line, earlier answer, note or
+ * model line stands before or after it.
  */
-async function* finalStep($: EngineInterface, e: TurnStepInput, a: RosterAgent, lines: readonly string[], text: string, usage: TurnUsage | null, end?: FinalEnd, reason?: string, isOwn?: () => boolean): Step {
+async function* finalStep($: EngineInterface, e: TurnStepInput, a: RosterAgent, lines: readonly string[] | typeof ALONE, text: string, usage: TurnUsage | null, end?: FinalEnd, reason?: string, isOwn?: () => boolean): Step {
+  const isAlone = lines === ALONE
   a.failedReason = reason // the report's reason (Task K4): only what this final's caller recorded, else none
+  const hasGoOn = a.final?.isFollowFailure === true && text === a.final.text && text.endsWith(GO_ON)
   // A Workflow agent's answer alone, before the note and the lines: what its relay reads (step 5).
   // Only the worker's own answer of a completed turn (the review of Task 1, B1).
   if (a.workflow !== undefined) a.lastAnswer = isWorkerAnswer(a, text) ? text : undefined
@@ -1897,13 +2262,15 @@ async function* finalStep($: EngineInterface, e: TurnStepInput, a: RosterAgent, 
   const isFailed = text.startsWith(FAILED_LEAD)
   if (isFailed) text = text.slice(FAILED_LEAD.length)
   // The answers of this task's earlier worker turns go first (step 4, T4: `heldTurnStep`).
-  const earlier = earlierAnswers.get(a)
-  earlierAnswers.delete(a)
+  const earlier = isAlone ? undefined : earlierAnswers.get(a)
+  if (!isAlone) earlierAnswers.delete(a)
   if (earlier !== undefined) text = text.trim() === '' ? earlier : `${earlier}\n\n${text}`
+  /** The length of `text` where its `GO_ON` ends: only notes come after it, and only lines before it. */
+  const goOnAt = text.length
   // Dogfood D12: a turn that leaves its agent kept with jobs does not read as its end. Its worker is
   // not parked, so the still-running note, which says it is, is left out (fix round 1, safety M6).
-  const kept = keptJobs(a)
-  const note = kept > 0 ? undefined : stillRunning(a, end)
+  const kept = isAlone ? 0 : keptJobs(a)
+  const note = isAlone || kept > 0 ? undefined : stillRunning(a, end)
   // A blank answer gets no blank lead-in (Task 5h.C review, M6).
   if (note !== undefined) text = text.trim() === '' ? note : `${text}\n\n${note}`
   if (kept > 0) {
@@ -1917,7 +2284,7 @@ async function* finalStep($: EngineInterface, e: TurnStepInput, a: RosterAgent, 
   // a stop) carries none; the effort is the one sent, else the one the broker named.
   const turnEnd = a.transcript.turnEnded
   const isFreshEnd = turnEnd !== undefined && a.ranOnTurn !== turnEnd.turnId
-  if (a.engine !== 'claude' && a.brokerId !== undefined && (isFreshEnd || a.final?.isTurnRun === true)) {
+  if (!isAlone && a.engine !== 'claude' && a.brokerId !== undefined && (isFreshEnd || a.final?.isTurnRun === true)) {
     if (isFreshEnd) a.ranOnTurn = turnEnd.turnId
     a.runModel = turnEnd?.model ?? a.runModel
     a.runEffort = turnEnd?.effort ?? a.runEffort
@@ -1926,8 +2293,8 @@ async function* finalStep($: EngineInterface, e: TurnStepInput, a: RosterAgent, 
     const lead = text.trim() !== '' ? text : a.handback === 'armed' ? HANDBACK_FALLBACK : ''
     text = lead === '' ? ran : `${lead}\n\n${ran}`
   }
-  const body = lines.length === 0 ? text : `${lines.join('\n')}\n\n${text}`
-  const answer = isFailed ? `${FAILED_LEAD}${body}` : body
+  const body = isAlone || lines.length === 0 ? text : `${lines.join('\n')}\n\n${text}`
+  const whole = isFailed ? `${FAILED_LEAD}${body}` : body
   // The stand-in id the step ran on, as the parent's `subagent_tokens` reads it (row 49).
   // A step of the same agent can follow this final (a Workflow agent's relay; the hand-back's
   // re-entry, `unknown` too): it is clamped as a step is, and states none with no window read (owner item 214).
@@ -1952,17 +2319,24 @@ async function* finalStep($: EngineInterface, e: TurnStepInput, a: RosterAgent, 
   // for the cut it asks again there (T8-21), and a generator closed early sets none.
   if (isOwn !== undefined && !isOwn()) return yield* notOwnEnd(e)
   a.final = undefined
-  a.carrierCallId = undefined
+  clearCarrier(a)
   a.restart = undefined
   // The turn is over: its pending `approve` calls are no longer answered.
   a.approveCallId = undefined
   a.approvals = []
   unbindAgent(a.agentId)
+  // A6 (T8-2): decided here, and nothing is awaited from here until the first chunk is given out. Every
+  // chunk, the hand-back's and the result are built from this one text.
+  const { text: answer, end: goOnEnd } = withGoOn(a, whole, hasGoOn ? whole.length - (text.length - goOnAt) : undefined)
   a.lastReport = answer
+  a.goOnEnd = goOnEnd
   a.handbackTries = (a.handbackTries ?? 0) + 1
   const out = a.handback === 'armed' ? handbackOf(e, a, answer, answer, usage) : endOf(e, a, answer, usage)
   for (const c of out.chunks) {
-    await writeLine($, eventLog, { t: 'chunk', agentId: a.agentId, turnId: e.turnId, step: e.index, chunk: c })
+    const line = { t: 'chunk', agentId: a.agentId, turnId: e.turnId, step: e.index, chunk: c }
+    // The stop, always the last chunk, writes the lines of those before it.
+    if (c.kind === 'stop') await writeLine($, eventLog, line)
+    else bufferLine(eventLog, line)
     yield c
   }
   // Once its chunks are out. The cut's mark is set only while the step is still its own, read in
@@ -2128,12 +2502,18 @@ async function* postFinalStep($: EngineInterface, e: TurnStepInput, a: RosterAge
   let out: Built
   if (isRetry) {
     a.handbackTries = tries + 1
-    out = handbackOf(e, a, undefined, a.lastReport ?? '', null)
+    // A6 (T8-2): as `finalStep` does, nothing is awaited from here until the first chunk is given out.
+    const { text, end } = withGoOn(a, a.lastReport ?? '', a.goOnEnd)
+    a.lastReport = text
+    a.goOnEnd = end
+    out = handbackOf(e, a, undefined, text, null)
   } else {
     out = endOf(e, a, undefined, null)
   }
   for (const c of out.chunks) {
-    await writeLine($, eventLog, { t: 'chunk', agentId: a.agentId, turnId: e.turnId, step: e.index, chunk: c })
+    const line = { t: 'chunk', agentId: a.agentId, turnId: e.turnId, step: e.index, chunk: c }
+    if (c.kind === 'stop') await writeLine($, eventLog, line)
+    else bufferLine(eventLog, line)
     yield c
   }
   return out.result
@@ -2143,14 +2523,16 @@ async function* postFinalStep($: EngineInterface, e: TurnStepInput, a: RosterAge
  * A step after a Workflow agent's final (claude-pool step 5): the engine re-entered it, at the
  * structured-output enforce. The first re-entry after an end_turn final relays the worker's JSON
  * object as a `StructuredOutput` call, with no usage (no request was made), or ends with
- * `WORKFLOW_NO_JSON` when the answer is not one, or with `WORKFLOW_NO_RESULT` when the final was
- * not the worker's own answer of a completed turn (`a.lastAnswer` unset: the review of Task 1, B1);
- * it is sent once per turn. A re-entry after a relay the engine refused (`a.refusal`, recorded by
+ * `WORKFLOW_NO_JSON` (`WORKFLOW_NO_JSON_CODEX` for a Codex agent) when the answer is not one, or
+ * with `WORKFLOW_NO_RESULT` when the final was not the worker's own answer of a completed turn
+ * (`a.lastAnswer` unset: the review of Task 1, B1); it is sent once per turn. A re-entry after a relay the engine refused (`a.refusal`, recorded by
  * the `StructuredOutput` hook; step 5, Task 6) starts one more turn of the same worker, whose end
  * is relayed again (`retryEndStep`), while this Claude turn has sent fewer than `MAX_RELAYS` relays
  * and the worker is neither parked nor ending. Every other later re-entry ends with an empty
  * end_turn and no usage, so the engine's own cap ends the agent on a refused shape. It reads only
- * `a.lastAnswer`, never the worker. It has no hand-back.
+ * `a.lastAnswer`, never the worker. It has no hand-back. It serves both types. They differ in the
+ * settings of the retry's turn: a Claude agent's are read new (`startTurnSettings`), a Codex
+ * agent's are its own turn's (`ownTurnSettings`).
  */
 async function* workflowReentryStep($: EngineInterface, e: TurnStepInput, a: RosterAgent, options: Options): Step {
   // A5a Task 7 (D11, S19; fix round 1, T7-3): the Auto rules a retry's turn carries are read first,
@@ -2161,10 +2543,11 @@ async function* workflowReentryStep($: EngineInterface, e: TurnStepInput, a: Ros
   // Fix round 2 (rule 4; T8-16): the retry's settings are built whole, as at a spawn and at a held
   // message's turn (`startTurnSettings`): one read of the five layers, the chosen mode as the
   // parent's, and every field the layers decide (the sandbox included) read now, none copied.
+  // That is the Claude type's. A Codex agent's retry goes on with its turn's own settings.
   const isRetryDue = a.isRelayDone === true && a.refusal !== undefined
   // Fix round 2 (rule 3): the step in which the retry's flow begins.
   const flowSignal = stepSignals.get(a)
-  const read = isRetryDue ? await startTurnSettings($, a) : undefined
+  const read = !isRetryDue ? undefined : a.engine === 'claude' ? await startTurnSettings($, a) : ownTurnSettings(a)
   const refusal = a.refusal
   a.refusal = undefined
   if (a.isRelayDone === true && refusal !== undefined) {
@@ -2231,15 +2614,32 @@ async function* workflowReentryStep($: EngineInterface, e: TurnStepInput, a: Ros
 type RelayOutcome = 'relayed' | 'notJson' | 'notCompleted' | 'ended'
 
 /**
+ * Whether a parsed value can be written as JSON with each of its numbers. `1e400` is valid JSON, but it
+ * reads as an infinite number, which would be written as `null`: a value that the answer does not hold.
+ */
+function isWritable(value: unknown): boolean {
+  const left: unknown[] = [value]
+  while (left.length > 0) {
+    const x = left.pop()
+    if (typeof x === 'number' && !Number.isFinite(x)) return false
+    if (typeof x === 'object' && x !== null) for (const inner of Object.values(x)) left.push(inner)
+  }
+  return true
+}
+
+/**
  * The relay of `a.lastAnswer` (step 5): a `StructuredOutput` call with the worker's JSON object, or an
- * end_turn with `WORKFLOW_NO_RESULT` (no answer of a completed turn) or `WORKFLOW_NO_JSON`. Marks
+ * end_turn with `WORKFLOW_NO_RESULT` (no answer of a completed turn), or with the text of the
+ * agent's type for an answer with no object (`WORKFLOW_NO_JSON`, `WORKFLOW_NO_JSON_CODEX`). An object
+ * with a number that cannot be written again (`isWritable`) counts as none. Marks
  * the relay done; a relayed call is recorded with its id and counted (step 5, Task 6).
  */
 function relayOf(e: TurnStepInput, a: RosterAgent): { out: Built; outcome: RelayOutcome; bytes: number | null } {
   let out: Built
   let outcome: RelayOutcome
   let bytes: number | null = null
-  const o = a.lastAnswer === undefined ? undefined : jsonOfAnswer(a.lastAnswer)
+  const found = a.lastAnswer === undefined ? undefined : jsonOfAnswer(a.lastAnswer)
+  const o = isWritable(found) ? found : undefined
   if (a.lastAnswer === undefined) {
     out = endOf(e, a, WORKFLOW_NO_RESULT, null)
     outcome = 'notCompleted'
@@ -2260,7 +2660,7 @@ function relayOf(e: TurnStepInput, a: RosterAgent): { out: Built; outcome: Relay
     a.relays = (a.relays ?? 0) + 1
     outcome = 'relayed'
   } else {
-    out = endOf(e, a, WORKFLOW_NO_JSON, null)
+    out = endOf(e, a, a.engine === 'claude' ? WORKFLOW_NO_JSON : WORKFLOW_NO_JSON_CODEX, null)
     outcome = 'notJson'
   }
   a.isRelayDone = true
@@ -2331,7 +2731,8 @@ type StartTurnRead = { settings: TurnSettings; parentMode?: string; period?: obj
  * does not follow, the one recorded at the spawn (`a.turnParentMode`), returned with the settings
  * on success. `why` on a refusal or a read that failed; `stop`, the
  * owner's text a held turn shows after the worker's answer; `refusal`, `claudeRefusal`'s text. It
- * assigns no turn field: its caller checks again after it (fix round 1, T8-6).
+ * assigns no turn field: its caller checks again after it (fix round 1, T8-6). A Claude agent's
+ * alone: a Codex agent's retry takes `ownTurnSettings`.
  */
 async function startTurnSettings($: EngineInterface, a: RosterAgent): Promise<StartTurnRead> {
   // A5a Task 8: the reading first, with the other reads, before anything is decided. Fix round 4:
@@ -2373,6 +2774,17 @@ async function startTurnSettings($: EngineInterface, a: RosterAgent): Promise<St
   if ('stop' in rules) return { why: 'autoRules', stop: rules.stop }
   // Fix round 1 (T8-6): the turn's fields are assigned by `heldTurnStep`, after the check that follows this read.
   return { settings: withAutoRules(settings, rules.rules), parentMode, period: choice?.period }
+}
+
+/**
+ * The settings of a Codex agent's Workflow retry: those its Claude turn began with
+ * (`a.turnSettings`), in the mode of its last Codex turn (`a.mode`), as `continueInAuto` sends
+ * them. No layer is read, and `claudeRefusal` is not asked: its rules are a Claude worker's. With
+ * no settings recorded there is no turn to post.
+ */
+function ownTurnSettings(a: RosterAgent): StartTurnRead {
+  if (a.turnSettings === undefined) return { why: 'unrecorded' }
+  return { settings: { ...a.turnSettings, mode: a.mode }, parentMode: a.turnParentMode }
 }
 
 /**
@@ -2426,13 +2838,13 @@ async function* heldTurnStep($: EngineInterface, e: TurnStepInput, a: RosterAgen
  * The end of a retry turn (step 5, Task 6): never a final. The worker's own answer of a completed
  * turn is relayed as a `StructuredOutput` call; a turn that failed, was interrupted or ended at a
  * limit the continue did not serve ends with `WORKFLOW_NO_RESULT`, and an answer with no JSON object
- * with `WORKFLOW_NO_JSON`. No earlier answer is relayed: `finalStep` set `a.lastAnswer` from this
- * turn alone. The turn's lines and still-running note stay out of the relay, as at the first one.
+ * with the text of the agent's type (`relayOf`). No earlier answer is relayed: `finalStep` set
+ * `a.lastAnswer` from this turn alone. The turn's lines and still-running note stay out of the relay, as at the first one.
  */
 async function* retryEndStep($: EngineInterface, e: TurnStepInput, a: RosterAgent): Step {
   a.isRetrying = undefined
   a.final = undefined
-  a.carrierCallId = undefined
+  clearCarrier(a)
   a.restart = undefined
   a.approveCallId = undefined
   a.approvals = []
@@ -2465,22 +2877,39 @@ function refusedCarrier(a: RosterAgent): string {
 export const FOREIGN =
   "Codex turn failed: this Claude Code process has no record of this agent's Codex agent; it was started by another process of this conversation (resumed, forked, moved to the background, or the mod reloaded). This process cannot reach it. If it is still running, it ends when that earlier session ends or within a few minutes of its last heartbeat. A new Agent spawn starts a fresh agent."
 /**
+ * The whole final of a turn that the broker refused with 409 `change-open`: an earlier change of the
+ * agent's Codex thread has no answer yet, and nothing of this turn was sent.
+ */
+export const CHANGE_OPEN =
+  "Codex turn failed: Codex has not yet answered an earlier request about this agent, so this turn did not run. Send a message in a moment. If this stays so, start a new agent."
+/**
+ * The whole final of a turn that the broker refused with 409 `reload-failed`: the agent ran at full
+ * access, and the broker has no proof that its thread was reloaded with the turn's sandbox.
+ */
+export const RELOAD_FAILED =
+  'Codex turn failed: this agent started in Bypass permissions, and Roster could not verify that its change to the sandbox is complete, so this turn did not run. A later message can try again.'
+/**
+ * The codes of a refused turn start, or of a refused continue, whose final is one text alone (`ALONE`): the
+ * turn did not run, so no line about how it runs stands beside the text.
+ */
+const FINAL_ALONE: ReadonlyMap<string, string> = new Map([
+  ['change-open', CHANGE_OPEN],
+  ['reload-failed', RELOAD_FAILED],
+])
+/**
  * How a later step of a Roster agent the mod has no record of ends: the mod was reloaded mid-turn
  * (row 118). In the words of the type the agent is listed with (claude-pool step 5, Task 3, B1).
  */
 export const RELOADED = (w: Words): string =>
   `${w.failed} the Subagent Roster mod was reloaded during this turn, so this Claude Code process has no record of this agent's ${w.agent} and cannot follow or reach it. If it is still running, it ends when the session that started it ends or within about 90 s of its last heartbeat. A new Agent spawn starts a fresh agent.`
-// The resume texts below take the agent's words (claude-pool step 5, Task 3). A recreate's is a
-// Codex agent's only: a Claude agent is never recreated (it runs in bypassPermissions only).
+// The resume texts below take the agent's words (claude-pool step 5, Task 3).
 /** How a resume ends while an earlier turn's create is in flight under a TaskStop (remediation, finding 1). */
 function resumeStoppedCreate(w: Words): string {
   return `${w.stopped} TaskStop stopped this agent while its ${w.agent} was being created; once the create lands its ${w.agent} is stopped, so there is no ${w.turn} to resume. A new Agent spawn starts a fresh agent.`
 }
-const RESUME_STOPPED_RECREATE =
-  'Codex turn stopped: TaskStop stopped this agent while its Codex agent was being recreated; once the create lands the new Codex agent is stopped, so there is no Codex turn to resume. A new Agent spawn starts a fresh agent.'
 /** How a resume ends while an earlier turn's create is in flight after Claude Code killed the agent (Task 5h.B). */
-export function resumeKilledCreate(isRecreate: boolean, w: Words): string {
-  return `${w.stopped} Claude Code killed this agent while its ${w.agent} was being ${isRecreate ? 're' : ''}created; once the create lands its ${w.agent} is stopped, so there is no ${w.turn} to resume. A new Agent spawn starts a fresh agent.`
+export function resumeKilledCreate(w: Words): string {
+  return `${w.stopped} Claude Code killed this agent while its ${w.agent} was being created; once the create lands its ${w.agent} is stopped, so there is no ${w.turn} to resume. A new Agent spawn starts a fresh agent.`
 }
 /**
  * How a resume ends once an abort Claude Code reported `killed` stopped the Codex agent (Task 5h.B;
@@ -2499,38 +2928,55 @@ export function resumeKillFailed(w: Words): string {
 export function killFailedAfter(w: Words): string {
   return ` No ${w.turn} was started. The next message to this agent, or a TaskStop, tries the stop again; otherwise the ${w.agent} is stopped when this session ends.`
 }
-/** How a resume ends when Claude Code killed the agent before its (new) Codex agent was created (review finding 2). */
-function resumeKilledNone(isRecreate: boolean, w: Words): string {
-  return `${w.stopped} Claude Code killed this agent before its ${isRecreate ? 'new ' : ''}${w.agent} was created, so none was created and there is no ${w.turn} to resume. A new Agent spawn starts a fresh agent.`
+/** How a resume ends when Claude Code killed the agent before its Codex agent was created (review finding 2). */
+function resumeKilledNone(w: Words): string {
+  return `${w.stopped} Claude Code killed this agent before its ${w.agent} was created, so none was created and there is no ${w.turn} to resume. A new Agent spawn starts a fresh agent.`
 }
 /** How a resume of an agent whose create failed (a record of this process, with no Codex agent) ends. */
 function neverCreated(w: Words): string {
   return `${w.failed} this agent's ${w.agent} was never created (its create failed, or never ran), so there is no ${w.engine}thread to resume. A new Agent spawn starts a fresh agent.`
 }
 
-/** The final answer for an agent the broker no longer serves: from `GET /agents/{id}`. */
+/**
+ * The final of a turn whose post got no answer, though the broker may have read it, and whose agent is
+ * alive: the turn may be running, so nothing is said of the thread or of a message to send again.
+ */
+function unansweredTurn(w: Words, status: string): string {
+  return `${w.failed} the last request for this ${w.turn} got no answer from the broker, which reports this agent ${status}; the ${w.turn} may still be running.`
+}
+
+/**
+ * The final answer for an agent the broker no longer serves: from `GET /agents/{id}`. `refused` is the
+ * answer to a resume's turn post, which sent the caller here; a poll and a wait name none.
+ *
+ * After a resume's post, a final of a Codex agent says that its thread is gone (`goneOf`) only when the
+ * agent ended or the broker has no record of it. A Claude agent's finals all say it.
+ */
 async function endFromState(
   $: EngineInterface,
   options: Options,
   a: RosterAgent,
   link: BrokerLink,
-  context: string,
+  refused?: Reply<unknown>,
 ): Promise<{ text: string; isEnding: boolean; state?: AgentState; end?: FinalEnd }> {
   const w = wordsOf(a)
+  const context = refused === undefined ? '' : goneOf(w)
+  const contextAlive = a.engine === 'claude' ? context : ''
   // A broker that ended idle is started again and the agent read there (Install, C2).
   const r = await retryUnreached($, options.brokerPath, link, (at) => callAgent<AgentState>($, at, 'GET', `/agents/${a.brokerId}`, undefined, a.from))
   await logCall($, a, 'GetAgent', r, r.kind === 'ok' ? { state: r.body.status, endStatus: r.body.endStatus ?? null, endReason: r.body.endReason ?? null } : {})
   if (r.kind === 'ok') {
     const s = r.body
     const wrong = mismatch(SHAPES.AgentState, s)
-    if (wrong !== undefined) return { text: `${w.failed} the broker's agent reply is outside the contract (${wrong}); leftovers unknown.${context}`, isEnding: false, end: 'unknown' }
+    if (wrong !== undefined) return { text: `${w.failed} the broker's agent reply is outside the contract (${wrong}); leftovers unknown.${contextAlive}`, isEnding: false, end: 'unknown' }
     if (s.status === 'ended') {
       // Recorded, so a later TaskStop names this end (review P3).
       recordStateEnd(a, s)
       return { text: finalOfState(s, context, w), isEnding: false, state: s, end: 'ended' }
     }
     if (s.status === 'ending') return { text: '', isEnding: true, state: s }
-    return { text: `${w.failed} the broker reports this agent ${s.status}, but it refused the turn.${context}`, isEnding: false, state: s }
+    if (a.engine !== 'claude' && refused?.kind === 'down' && !isUnreached(refused)) return { text: unansweredTurn(w, s.status), isEnding: false, state: s, end: 'unsaid' }
+    return { text: `${w.failed} the broker reports this agent ${s.status}, but it refused the turn.${contextAlive}`, isEnding: false, state: s }
   }
   if (r.kind === 'http' && r.status === 404) {
     recordNoRecord(a, r)
@@ -2538,14 +2984,14 @@ async function endFromState(
   }
   if (r.kind === 'http' && r.status === 403) {
     a.isEnded = true
-    return { text: `${w.failed} ${describe(r)}; this session does not own the ${w.agent}; leftovers unknown.${context}`, isEnding: false, end: 'unknown' }
+    return { text: `${w.failed} ${describe(r)}; this session does not own the ${w.agent}; leftovers unknown.${contextAlive}`, isEnding: false, end: 'unknown' }
   }
   if (r.kind === 'down' || r.kind === 'unauthorized') {
     const again = await reEnsure($, options.brokerPath)
     if (again === undefined) return { text: `${w.failed} the broker is unavailable (leftovers unknown).`, isEnding: false, end: 'unknown' }
     return { text: '', isEnding: true }
   }
-  return { text: `${w.failed} reading the agent's end failed (${describe(r)}); leftovers unknown.${context}`, isEnding: false, end: 'unknown' }
+  return { text: `${w.failed} reading the agent's end failed (${describe(r)}); leftovers unknown.${contextAlive}`, isEnding: false, end: 'unknown' }
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -2571,6 +3017,13 @@ async function* createStep($: EngineInterface, e: TurnStepInput, a: RosterAgent,
   const unsure = unsureOf.get(a)
   if (unsure !== undefined) return yield* finalStep($, e, a, [], `${wordsOf(a).failed} ${unsure}`, null)
   if (a.engine === 'claude') return yield* claudeCreateStep($, e, a, p, options)
+  // C1: the effort that a Workflow's script named, by the rules of an Agent call. Beside a first line with
+  // another level `max` is refused, and any other level gives way to the line. `max` stands where a first
+  // line's effort does, so it is sent whatever the model list says. The others stand where a call's level does.
+  const named = await scriptEffort($, e, a)
+  const line = a.codexAsk?.effort
+  if (named === 'max' && line !== undefined && line !== 'max') return yield* finalStep($, e, a, [], TWO_EFFORTS_DENY, null)
+  const ask = named === 'max' ? { ...a.codexAsk, effort: named } : a.codexAsk
   // The agent's own cwd: under `isolation: "worktree"` the worktree (unmeasured; plan M2b).
   const cwd = await $.session.cwd()
   // Install, C3 (`pair.ts`): an update read at a create, and a session an update broke starts none
@@ -2582,7 +3035,7 @@ async function* createStep($: EngineInterface, e: TurnStepInput, a: RosterAgent,
   const link = await linkOrEnsure($, options)
   if (link === undefined) return yield* finalStep($, e, a, [], 'Codex turn failed: the broker is unavailable, so no Codex agent was created.', null)
   const read = await readModels($, options, link)
-  const choice = chooseModel(read, options.codexModel, options.codexEffort, a.agentEffort, a.codexAsk)
+  const choice = chooseModel(read, options.codexModel, options.codexEffort, named ?? a.agentEffort, ask)
   const s = p.settings ?? unreadSettings(p.mode)
   const lines = [...settingsLines(a, s), ...choice.lines]
   return yield* postCreate($, e, a, { cwd, prompt: p.prompt, settings: s, model: choice.model, effort: choice.effort }, currentLink() ?? link, options, lines)
@@ -2590,8 +3043,9 @@ async function* createStep($: EngineInterface, e: TurnStepInput, a: RosterAgent,
 
 /**
  * A `subagent-roster:claude` agent's create (decision 0008 §5 (a)): the worker runs in the Agent
- * call's cwd (else the session's), with the call's model (else the parent's) and effort. It reads no
- * Codex model list.
+ * call's cwd (else the session's), with the call's model (else the parent's) and effort. For a
+ * Workflow's agent both are the script's: the model from its spawn, the effort from this step. It
+ * reads no Codex model list.
  */
 async function* claudeCreateStep($: EngineInterface, e: TurnStepInput, a: RosterAgent, p: PendingTurn, options: Options): Step {
   try {
@@ -2602,25 +3056,178 @@ async function* claudeCreateStep($: EngineInterface, e: TurnStepInput, a: Roster
     // this agent with no record of it refuses to rerun it natively.
     await markPooled($, a.agentId)
   } catch (x) {
-    return yield* finalStep($, e, a, [], `Turn failed: Subagent Roster could not record this agent (${errorText(x)}), so no worker was created.`, null)
+    return yield* finalStep($, e, a, [], NOT_RECORDED(errorText(x)), null)
   }
+  const folder = await claudeFolder($, a, options)
+  if ('failed' in folder) return yield* finalStep($, e, a, [], folder.failed, null)
+  const { cwd } = folder
+  const named = await scriptEffort($, e, a)
+  const link = await claudeLink($, options)
+  if ('failed' in link) return yield* finalStep($, e, a, [], link.failed, null)
+  const args = { cwd, prompt: p.prompt, settings: p.settings ?? unreadSettings(p.mode), model: a.model, effort: workerEffort(named ?? a.callEffort ?? a.agentEffort, DEFINITION_EFFORT), isClaude: true as const }
+  return yield* postCreate($, e, a, args, link, options, [])
+}
+
+/** How a Claude agent's step 0 ends when the mod could not write its record. */
+const NOT_RECORDED = (why: string): string => `Turn failed: Subagent Roster could not record this agent (${why}), so no worker was created.`
+
+/** The folder of a Claude create, or why there is none. */
+async function claudeFolder($: EngineInterface, a: RosterAgent, options: Options): Promise<{ readonly cwd: string } | { readonly failed: string }> {
   // Mode 2 (step 4, part C): an isolated call's worker runs in its own worktree, never the session's
   // folder. The list is read for every Claude create, so a missed `tool.call` join still finds the
   // worktree; a joined isolated call with none listed fails (T1's fix round, F1). The mode is the one
   // recorded at the agent's spawn (pane D3, fix A); only an agent with no record reads the current one.
   const listed = (a.spawnedInPool ?? isPoolMode(currentSettings(options))) ? await worktreeOf($, a.agentId) : undefined
   const cwd = listed ?? (a.isolated === true ? undefined : (a.cwd ?? (await $.session.cwd())))
-  if (cwd === undefined) return yield* finalStep($, e, a, [], `${CLAUDE_WORDS.failed} the ${a.kind ?? CLAUDE_TYPE} agent was asked to work in its own worktree, and no worktree folder was found for it, so no worker was started.`, null)
+  return cwd === undefined ? { failed: `${CLAUDE_WORDS.failed} the ${a.kind ?? CLAUDE_TYPE} agent was asked to work in its own worktree, and no worktree folder was found for it, so no worker was started.` } : { cwd }
+}
+
+/** The broker that a Claude create goes to, or why it goes to none. `isOn` is read right before a broker may be started: false, and none is. */
+async function claudeLink($: EngineInterface, options: Options, isOn: () => boolean = () => true): Promise<BrokerLink | { readonly failed: string }> {
   // Install, C3 (`pair.ts`): an update read at a create, and a session an update broke starts none
   // (its pair's broker file removed, even while that broker still runs).
   await checkOrphaned($)
   await checkPairFiles($)
   const blocked = sessionBlock()
-  if (blocked !== undefined) return yield* finalStep($, e, a, [], `${CLAUDE_WORDS.failed} ${blocked} No ${CLAUDE_WORDS.agent} was created.`, null)
-  const link = await linkOrEnsure($, options)
-  if (link === undefined) return yield* finalStep($, e, a, [], `${CLAUDE_WORDS.failed} the broker is unavailable, so no ${CLAUDE_WORDS.agent} was created.`, null)
-  const args = { cwd, prompt: p.prompt, settings: p.settings ?? unreadSettings(p.mode), model: a.model, effort: workerEffort(a.callEffort ?? a.agentEffort, DEFINITION_EFFORT), isClaude: true as const }
-  return yield* postCreate($, e, a, args, link, options, [])
+  if (blocked !== undefined) return { failed: `${CLAUDE_WORDS.failed} ${blocked} No ${CLAUDE_WORDS.agent} was created.` }
+  return (isOn() ? await linkOrEnsure($, options) : undefined) ?? { failed: `${CLAUDE_WORDS.failed} the broker is unavailable, so no ${CLAUDE_WORDS.agent} was created.` }
+}
+
+/**
+ * The start of a fork that the pool takes (F1; design 8.1 and 8.2, steps 9 to 14), in the hook that holds
+ * its step 0. After each wait it reads whether the start is still open (`mayForkGoOn`), and what ended it
+ * comes before what the wait brought. It calls no model: a start that failed `clean` is left to the step hook
+ * (`cleanText`), which hands the fork on or ends it.
+ */
+async function* forkStart($: EngineInterface, e: TurnStepInput, a: RosterAgent, start: ForkStart, p: PendingTurn, options: Options, signal: ForkStart['signal']): Step {
+  start.signal = signal
+  const ready = await forkReady($, e, a, start, p, options)
+  if (!('kind' in ready)) return yield* postCreate($, e, a, ready.args, ready.link, options, [])
+  return yield* (ready.kind === 'clean' ? leaveClean(e, start, ready.text) : endFork($, e, a, start, ready.text))
+}
+
+/** What a fork's create needs, once its mark is set, this instance is proved to be loaded and 300 ms have passed since the spawn; else how the start ended. */
+async function forkReady($: EngineInterface, e: TurnStepInput, a: RosterAgent, start: ForkStart, p: PendingTurn, options: Options): Promise<{ readonly args: CreateArgs; readonly link: BrokerLink } | Exclude<ForkCreate, { kind: 'served' }>> {
+  const isOn = () => mayForkGoOn(a, start)
+  const left = async () => ({ kind: 'ended' as const, text: await forkEndText($, a, start) })
+  // 1. The mark. The spawn hook began its write at the reply. Not known to be set: nothing is posted.
+  const isMarked = await start.marked
+  if (!isOn()) return left()
+  if (isMarked !== true) {
+    start.isUnprompted = true
+    return { kind: isForkClean(a, start) ? 'clean' : 'ended', text: NOT_RECORDED('its mark was not set') }
+  }
+  // 2. The reads of every Claude create, with their texts.
+  let id: unknown
+  try {
+    id = await $.session.id()
+  } catch (x) {
+    return isOn() ? { kind: 'ended', text: NOT_RECORDED(errorText(x)) } : left()
+  }
+  if (!isOn()) return left()
+  if (typeof id !== 'string') return { kind: 'ended', text: NOT_RECORDED(`the session id is ${id === null ? 'null' : typeof id}`) }
+  const folder = await claudeFolder($, a, options)
+  if (!isOn()) return left()
+  if ('failed' in folder) return { kind: 'ended', text: folder.failed }
+  // A variable that cannot be read counts as set. Its value is never logged.
+  const isSetByEnv = await $.env.get('CLAUDE_CODE_EFFORT_LEVEL').then(Boolean, () => true)
+  if (!isOn()) return left()
+  const link = await claudeLink($, options, isOn)
+  if (!isOn()) return left()
+  if ('failed' in link) return { kind: 'ended', text: link.failed }
+  // 3. The proof that this instance is loaded, begun only now that the mark is set, beside the rest of the 300 ms.
+  const waited = $.clock.now().then((now) => {
+    // At most the whole of it, also when the clock was set back.
+    const ms = Math.min(FORK_CREATE_WAIT_MS, start.spawnedAtMs + FORK_CREATE_WAIT_MS - now)
+    return ms > 0 ? $.clock.sleep(ms) : undefined
+  })
+  let proof: Awaited<ReturnType<typeof proveLoaded>>
+  try {
+    ;[proof] = await Promise.all([proveLoaded($), waited])
+  } catch (x) {
+    // The clock's wait was cut. Without it nothing is posted.
+    if (isOn()) throw x
+    return left()
+  }
+  if (!isOn()) return left()
+  if (proof !== 'yes') return { kind: 'ended', text: FORK_NOT_PROVED[proof] }
+  const args: CreateArgs = { cwd: folder.cwd, prompt: forkPrompt(p.prompt), settings: p.settings ?? unreadSettings(p.mode), model: start.parentModel, effort: forkEffort(e.effort, isSetByEnv), isClaude: true, fork: start }
+  return { args, link: currentLink() ?? link }
+}
+
+/** Whether a fork's start may go on (`isForkOpen`). A session that is over ends it too, also one whose end no event told. */
+function mayForkGoOn(a: RosterAgent, start: ForkStart): boolean {
+  if (a.from?.session.left !== undefined) decideFork(start, 'ended')
+  return isForkOpen(start)
+}
+
+/**
+ * Whether a failed start is `clean` (8.1): it is open, no create of it is in flight, no worker got the task, and
+ * this instance was not found to be replaced, by the start's own looks or by any other call of the mod. An answer
+ * from before an `await` decides nothing: the step that hands the fork on asks again (`forkToNative`).
+ */
+function isForkClean(a: RosterAgent, start: ForkStart): boolean {
+  return mayForkGoOn(a, start) && a.creating === undefined && start.isUnprompted === true && start.isUnproved !== true && !isFoundReplaced() && goneAs(a.from?.session.id) === undefined
+}
+
+/**
+ * The result of a fork whose start was ended from outside (design 9.3), by what ended it. `failed`: the text
+ * of its create, once one was posted: the four texts of today say that no worker was created. An abort that
+ * nothing explains yet, and any that is no stop, no kill, no session's end and no continuation, is
+ * `FORK_STEP_ENDED`.
+ */
+async function forkEndText($: EngineInterface, a: RosterAgent, start: ForkStart, failed?: string): Promise<string> {
+  // An abort under way reads what Claude Code says of the agent.
+  await awaitCreateHold($, a)
+  const w = CLAUDE_WORDS
+  if (start.isStopped === true) return failed ?? CREATE_ABANDONED(w)
+  if (a.isContinuedBeforeCreate !== undefined) return failed ?? CONTINUED_BEFORE_CREATE(w)
+  if (a.isKilled === true) return failed ?? KILLED_BEFORE_CREATE(w)
+  if (start.isSessionOver === true || a.from?.session.left !== undefined) return failed ?? SESSION_ENDED_BEFORE_CREATE(w)
+  return FORK_STEP_ENDED
+}
+
+/** Ends a fork's start that left no worker to follow. */
+async function* endFork($: EngineInterface, e: TurnStepInput, a: RosterAgent, start: ForkStart, text: string): Step {
+  decideFork(start, 'ended')
+  a.isEnded = true
+  await writeLine($, eventLog, { t: 'forkEnded', agentId: a.agentId, posted: start.isPosted === true })
+  return yield* finalStep($, e, a, [], text, null, undefined, a.failedReason)
+}
+
+/** Ends a fork's start that failed with `failed` and is not handed on. What ended it from outside meanwhile gives its text. */
+async function* endFailedFork($: EngineInterface, e: TurnStepInput, a: RosterAgent, start: ForkStart, failed: string): Step {
+  const text = mayForkGoOn(a, start) ? failed : await forkEndText($, a, start, start.isPosted === true ? failed : undefined)
+  return yield* endFork($, e, a, start, text)
+}
+
+/** Leaves a start that failed `clean` to the step hook. What this step gives is thrown away there. */
+function leaveClean(e: TurnStepInput, start: ForkStart, text: string): Step {
+  start.cleanText = text
+  return notOwnEnd(e)
+}
+
+/**
+ * Makes a fork whose start failed a native one (F1; design 8.1, "When the fork goes native", and 8.2, step 15), in
+ * one synchronous step that the caller ends with `next`. True: the decision is `native`, the record is gone, the id
+ * is native for this turn, a repeat finds the step in flight, and the person is told. False: a condition does
+ * not hold any more, or the turn is over. Then nothing was changed, and the caller ends the fork.
+ */
+function forkToNative($: EngineInterface, e: TurnStepInput, a: RosterAgent, start: ForkStart, slot: StepSlot, generation: number, surfaces: readonly string[] | undefined): boolean {
+  if (!isForkClean(a, start) || !keepNative(a.agentId, e.turnId, notRoster)) return false
+  decideFork(start, 'native')
+  // A message to it later runs in this instance too, unless its mark is visible.
+  noteNativeFork(a.agentId, lastForkTurn(a.agentId), notRoster)
+  spawnedNative.add(a.agentId)
+  endForkCall(a)
+  agents.delete(a.agentId)
+  claimNext(slot)
+  // The two timers that its spawn's reply took. The turn's end looks for the record, which is gone.
+  rowEnds($, a.agentId, viewNow($, a))
+  void endAs($, a, 'done')
+  tellNative($, 'forkCannotStart', generation, surfaces)
+  void writeLine($, eventLog, { t: 'forkNative', agentId: a.agentId, posted: start.isPosted === true })
+  return true
 }
 
 /** The worktree `$.agent.list()` names for an agent: its `cwd` when that is not the session's own; else none. */
@@ -2633,23 +3240,19 @@ async function worktreeOf($: EngineInterface, agentId: string): Promise<string |
   }
 }
 
-type CreateArgs = { cwd: string; prompt: string; settings: TurnSettings; model?: string; effort?: string; isClaude?: true }
+/** `fork`: the start of the fork whose create it is (F1). */
+type CreateArgs = { cwd: string; prompt: string; settings: TurnSettings; model?: string; effort?: string; isClaude?: true; fork?: ForkStart }
 
 /**
- * A recreate's create (Task 5f.3b): its creation, started before the old agent's stop, and its line
- * once the create is sent, or once a TaskStop (`abandonedLine`) or a kill (`killedLine`) abandoned it.
- */
-type Recreate = { creation: Creation; settle: (outcome: CreationOutcome) => void; line: string; abandonedLine: string; killedLine: string }
-
-/**
- * Posts `CreateAgent` and starts following the new agent's first turn (a create, or a recreate).
+ * Posts `CreateAgent` and starts following the new agent's first turn.
  * A TaskStop decided before the create is sent abandons it; one decided while it was in flight
  * stops the new agent: the TaskStop itself when it saw the create land, or this step when the
  * TaskStop's wait ran out first (Task 5f.3b, re-review R2).
  */
-async function* postCreate($: EngineInterface, e: TurnStepInput, a: RosterAgent, c: CreateArgs, link: BrokerLink, options: Options, lines: string[], recreate?: Recreate): Step {
+async function* postCreate($: EngineInterface, e: TurnStepInput, a: RosterAgent, c: CreateArgs, link: BrokerLink, options: Options, lines: string[]): Step {
   const s = c.settings
   const w = wordsOf(a)
+  const fork = c.fork
   // E2 (T3-02): what tells this session's transcript, which the session that continues it reads its proof
   // from. A Claude create sends none: this instance alone then knows its transcript by it.
   const ofTranscript = await noteTranscript($)
@@ -2661,17 +3264,19 @@ async function* postCreate($: EngineInterface, e: TurnStepInput, a: RosterAgent,
     claudeSandbox: s.sandbox,
     denyRules: s.denyRules,
     askCommands: s.ask?.ask ?? true,
-    createKey: a.createKey = newCreateKey(),
+    createKey: a.createKey = fork?.createKey ?? newCreateKey(),
     ...(s.developerInstructions === undefined ? {} : { developerInstructions: s.developerInstructions }),
     ...(c.model === undefined ? {} : { model: c.model }),
     ...(c.effort === undefined ? {} : { effort: c.effort }),
     ...(c.isClaude === true ? { engine: 'claude', claudeAgentId: a.agentId } : {}),
     // E2 (#135): the mark its task carries names this agent from here on, so a continuation's session can ask for it.
-    ...(c.isClaude !== true && a.mark !== undefined ? { mark: recreate === undefined ? a.mark : recreatedMark(a.mark), claudeAgentId: a.agentId } : {}),
+    ...(c.isClaude !== true && a.mark !== undefined ? { mark: a.mark, claudeAgentId: a.agentId } : {}),
     ...(transcriptId === undefined ? {} : { transcriptId }),
     ...(c.isClaude === true && a.backgroundJobs === true ? { backgroundJobs: true } : {}),
     // Step 4, part D: a rewritten agent's kind; the broker keeps an Explore or Plan worker read-only.
     ...(c.isClaude === true && a.kind !== undefined ? { claudeKind: a.kind } : {}),
+    // F1: where the broker finds the conversation that the fork takes over. The path goes nowhere else.
+    ...(fork === undefined ? {} : { parentTranscript: fork.transcriptPath }),
     // A5a Task 7 (D11): the Auto rules the spawn read; a Codex create carries none.
     ...(c.isClaude === true ? autoRulesOf(s) : {}),
   }
@@ -2681,36 +3286,32 @@ async function* postCreate($: EngineInterface, e: TurnStepInput, a: RosterAgent,
   // below reads the agent after the hold, and no await comes between the last of them and
   // `beginCreation`, so the abort's mark and the TaskStop's decision are each seen here or see the
   // create in flight.
-  if (recreate === undefined) await awaitCreateHold($, a)
+  await awaitCreateHold($, a)
+  // F1: whatever ended a fork's start ended it at once (design 8.1), so it waits for no answer of Claude Code.
+  if (fork !== undefined && !mayForkGoOn(a, fork)) return yield* endFork($, e, a, fork, await forkEndText($, a, fork))
   // A TaskStop before the create is sent (review P1): once core has answered it (a deny keeps the
   // agent), the create is never sent. The decision is awaited only once it is set; past it no await
   // comes before `a.creating`, so the TaskStop, which reads `a.creating` as it resolves its
-  // decision, sees the abandon or the create. A recreate's creation is already on the agent, so a
-  // TaskStop during its old agent's stop waits here too (re-review R1).
+  // decision, sees the abandon or the create.
   if (a.stopDecision !== undefined && (await a.stopDecision)) {
     a.isEnded = true
-    // A later TaskStop names what happened, with the recreate's own stop of the old agent as it came out.
-    if (recreate !== undefined) a.abandonedRecreate = abandonedRecreateText(recreate.creation.oldEnd)
-    recreate?.settle('abandoned')
-    await writeLine($, eventLog, { t: 'createAbandoned', agentId: a.agentId, why: 'stop in flight', recreate: recreate !== undefined })
-    return yield* finalStep($, e, a, recreate === undefined ? lines : [...lines, recreate.abandonedLine], recreate === undefined ? CREATE_ABANDONED(w) : RECREATE_ABANDONED, null, 'ended')
+    await writeLine($, eventLog, { t: 'createAbandoned', agentId: a.agentId, why: 'stop in flight' })
+    return yield* finalStep($, e, a, lines, CREATE_ABANDONED(w), null, 'ended')
   }
   // Claude Code killed the agent before the create was sent (review finding 2): it is never sent.
   // No await comes between this check and `a.creating`, so the abort, which sets the mark and then
   // reads `a.creating`, either is seen here or sees the create in flight and hands it the stop.
   // A2 (a) (M2c Task 7e): an abort before this create was sent found Claude Code no longer listing
   // the agent (a continuation): the create is never sent.
-  if (a.isContinuedBeforeCreate !== undefined && recreate === undefined) {
+  if (a.isContinuedBeforeCreate !== undefined) {
     a.isEnded = true
-    await writeLine($, eventLog, { t: 'createAbandoned', agentId: a.agentId, why: 'continued', recreate: false })
+    await writeLine($, eventLog, { t: 'createAbandoned', agentId: a.agentId, why: 'continued' })
     return yield* finalStep($, e, a, lines, CONTINUED_BEFORE_CREATE(w, a.workflow !== undefined), null, 'ended')
   }
   if (a.isKilled === true) {
     a.isEnded = true
-    if (recreate !== undefined) a.abandonedRecreate = abandonedRecreateText(recreate.creation.oldEnd, 'killed')
-    recreate?.settle('abandoned')
-    await writeLine($, eventLog, { t: 'createAbandoned', agentId: a.agentId, why: 'killed', recreate: recreate !== undefined })
-    return yield* finalStep($, e, a, recreate === undefined ? lines : [...lines, recreate.killedLine], recreate === undefined ? KILLED_BEFORE_CREATE(w) : KILLED_BEFORE_RECREATE, null, 'ended')
+    await writeLine($, eventLog, { t: 'createAbandoned', agentId: a.agentId, why: 'killed' })
+    return yield* finalStep($, e, a, lines, KILLED_BEFORE_CREATE(w), null, 'ended')
   }
   // The session ended (a `/clear` included, whatever the next session did since: E2, T3-03) after this step began and before the
   // create is sent (M2c Task 7h, lifecycle/REV2): it is never sent, since the broker's EndSession
@@ -2720,12 +3321,10 @@ async function* postCreate($: EngineInterface, e: TurnStepInput, a: RosterAgent,
   const isOver = () => (a.from === undefined ? sessionEndCount() !== endsAtStart : a.from.session.left !== undefined)
   if (isOver()) {
     a.isEnded = true
-    recreate?.settle('abandoned')
-    void writeLine($, eventLog, { t: 'createAbandoned', agentId: a.agentId, why: 'session ended', recreate: recreate !== undefined })
-    return yield* finalStep($, e, a, lines, recreate === undefined ? SESSION_ENDED_BEFORE_CREATE(w) : SESSION_ENDED_BEFORE_RECREATE, null, 'ended')
+    void writeLine($, eventLog, { t: 'createAbandoned', agentId: a.agentId, why: 'session ended' })
+    return yield* finalStep($, e, a, lines, SESSION_ENDED_BEFORE_CREATE(w), null, 'ended')
   }
-  const { creation, settle } = recreate ?? beginCreation(a, false)
-  if (recreate !== undefined) lines.push(recreate.line)
+  const { creation, settle } = beginCreation(a)
   let failed: string | undefined
   let isLanded = false
   try {
@@ -2735,6 +3334,7 @@ async function* postCreate($: EngineInterface, e: TurnStepInput, a: RosterAgent,
     // Before any chunk is yielded: a waiting TaskStop never waits on the step's consumer.
     settle(isLanded ? 'landed' : a.lostCreate !== undefined ? 'lost' : 'failed')
   }
+  if (failed !== undefined && fork !== undefined) return yield* (isForkClean(a, fork) ? leaveClean(e, fork, failed) : endFailedFork($, e, a, fork, failed))
   if (failed !== undefined) return yield* finalStep($, e, a, lines, failed, null, undefined, a.failedReason)
   // A stop handed over to this create is read from the creation, never from the decision alone: a
   // resume's reset or a later TaskStop's deny may have cleared the decision since (remediation, finding 1).
@@ -2761,6 +3361,12 @@ async function* postCreate($: EngineInterface, e: TurnStepInput, a: RosterAgent,
     await writeLine($, eventLog, { t: 'createAfterSessionEnd', agentId: a.agentId, brokerId: a.brokerId ?? null, stopped: end.isEnding !== true })
     return yield* finalStep($, e, a, lines, `${CREATED_AFTER_SESSION_END(w)} ${end.text}.`, null, endOfStop(a, end))
   }
+  // F1: the create landed after the start had ended, and nothing above stops its worker: another abort, or
+  // a TaskStop that Claude Code denied. The turn's end interrupts it or parks it, as any other worker's.
+  if (fork !== undefined && fork.decision !== 'served') {
+    startHeartbeat($, options, a.from)
+    return yield* finalStep($, e, a, [], FORK_STEP_ENDED, null)
+  }
   // The ask line only once a turn is followed (M2c Task 7f): a create that failed or was stopped
   // names no ask state.
   noteAsk(a, s, lines)
@@ -2768,8 +3374,7 @@ async function* postCreate($: EngineInterface, e: TurnStepInput, a: RosterAgent,
   return yield* carrierStep($, e, a, lines)
 }
 
-// The create races, in the agent's words (claude-pool step 5, Task 3). A recreate's three stay a
-// Codex agent's: a Claude agent is never recreated (it runs in bypassPermissions only).
+// The create races, in the agent's words (claude-pool step 5, Task 3).
 
 /**
  * How step 0 ends when a continuation came before its create was sent (M2c Task 7e, A2 (a)). A
@@ -2787,12 +3392,8 @@ const CREATED_AFTER_SESSION_END = (w: Words): string =>
 
 /** How step 0 ends when the session ended before its create was sent (M2c Task 7h, lifecycle/REV2). */
 export const SESSION_ENDED_BEFORE_CREATE = (w: Words): string => `${w.stopped} this Claude Code session ended before its ${w.agent} was created; none was created.`
-/** How step 0 ends when the session ended while its recreate stopped the old agent (M2c Task 7h). */
-const SESSION_ENDED_BEFORE_RECREATE = 'Codex turn stopped: this Claude Code session ended while its Codex agent was being recreated; the new Codex agent was never created.'
 /** How step 0 ends when a TaskStop came before its create was sent. */
 const CREATE_ABANDONED = (w: Words): string => `${w.stopped} TaskStop stopped this agent before its ${w.agent} was created; none was created.`
-/** How step 0 ends when a TaskStop came while its recreate stopped the old agent (re-review R1). */
-const RECREATE_ABANDONED = 'Codex turn stopped: TaskStop stopped this agent while its Codex agent was being recreated; the new Codex agent was never created.'
 /** How step 0 ends when a TaskStop came while its create was in flight. */
 const STOPPED_IN_CREATE = (w: Words): string =>
   `${w.stopped} TaskStop stopped this agent while its ${w.agent} was being created; the ${w.agent} was stopped once the create landed, and TaskStop's result names its end.`
@@ -2801,8 +3402,6 @@ const STOPPED_AFTER_WAIT = (w: Words): string =>
   `${w.stopped} TaskStop stopped this agent while its ${w.agent} was being created, and stopped waiting for the create; the ${w.agent} was stopped once the create landed: `
 /** How step 0 ends when Claude Code killed the agent before its create was sent (review finding 2). */
 const KILLED_BEFORE_CREATE = (w: Words): string => `${w.stopped} Claude Code killed this agent before its ${w.agent} was created; none was created.`
-/** How step 0 ends when Claude Code killed the agent while its recreate stopped the old agent (review finding 2). */
-const KILLED_BEFORE_RECREATE = 'Codex turn stopped: Claude Code killed this agent while its Codex agent was being recreated; the new Codex agent was never created.'
 /** How step 0 ends when Claude Code killed the agent while its create was in flight (Task 5h.B); the end follows. */
 const KILLED_AFTER_CREATE = (w: Words): string =>
   `${w.stopped} Claude Code killed this agent while its ${w.agent} was being created; the ${w.agent} was stopped once the create landed: `
@@ -2813,19 +3412,36 @@ const KILLED_AFTER_CREATE = (w: Words): string =>
  * recorded before it returns.
  */
 /**
- * The Agent `tool.call` hook's `.catch` (A5a, design D8, S13; T11's last sentence): a call with a
- * Codex `model` or a Codex-only `effort` (`hasCodexField`) could not be checked, so it is refused,
- * never passed on. Every other call goes on as given, the same object.
+ * The Agent `tool.call` hook's `.catch` (S13). For a call with a Codex `model` or a Codex-only `effort`
+ * (`hasCodexField`):
+ * - The hook failed before it passed the call on: the call could not be checked, so it is refused. A hook that
+ *   the engine left still runs: the record of its call (`readingCalls`) tells it not to pass the call on.
+ * - The hook had passed it on: `next` gives what the call settled to, the same object, and nothing runs
+ *   again. When `next` was rejected there is no result, and an agent may run: `OUTCOME_UNKNOWN`.
+ * Every other call goes on as given, the same object.
  */
-export function agentCallCaught<T extends object, R>(e: T, next: (x: T) => R): R | { deny: string } {
+export function agentCallCaught<T extends object, R>(e: T, next: ((x: T) => R | Promise<R>) & { readonly called?: boolean }): R | { deny: string } | Promise<R | { deny: string }> {
   let isCodexCall: boolean
   try {
     isCodexCall = hasCodexField(e)
   } catch {
     isCodexCall = true
   }
-  if (isCodexCall) return { deny: UNCHECKED_DENY }
-  return next(e)
+  if (!isCodexCall) return next(e)
+  if (next.called !== true) {
+    const id = (e as { tool_use_id?: string }).tool_use_id ?? ''
+    const reading = readingCalls.get(id)
+    if (reading !== undefined) reading.isLeft = true
+    readingCalls.delete(id)
+    return { deny: UNCHECKED_DENY }
+  }
+  return (async () => {
+    try {
+      return await next(e)
+    } catch {
+      return { deny: OUTCOME_UNKNOWN }
+    }
+  })()
 }
 
 /**
@@ -2851,28 +3467,51 @@ function withCheckedNames<T>(r: Reply<T>): Reply<T> {
 async function landCreate($: EngineInterface, a: RosterAgent, c: CreateArgs, body: CreateAgent, link: BrokerLink, options: Options): Promise<string | undefined> {
   const s = c.settings
   const w = wordsOf(a)
+  // F1 (design 8.1): a fork's create leaves only in the synchronous step in which its start is read as open,
+  // and its worker is followed only when the start is open as the reply is recorded.
+  const fork = c.fork
+  const mayGo = fork === undefined ? undefined : () => mayForkGoOn(a, fork) && (fork.isPosted = true)
+  const record = (body: AgentCreated) => {
+    recordCreated(a, body)
+    if (fork !== undefined && mayForkGoOn(a, fork)) decideFork(fork, 'served')
+  }
   a.lostCreate = undefined
   a.failedReason = undefined // set below only where the create fails with `replyReason` alone
-  let r = await call<AgentCreated>($, link, 'POST', '/agents', body, a.from)
+  let r = await call<AgentCreated>($, link, 'POST', '/agents', body, a.from, mayGo)
   // The dead link (claude-pool step 2, Task 8; item 145): a pooled create whose call never reached
   // a broker, or that a broker which forgot the session refused, ran no create. Once per create
-  // step: `ensure`, then the same body again with a new key on the new link, unless a stop, a kill
-  // or the session's end came meanwhile. A cut call (a person's stop) and a lost reply never retry.
+  // step: `ensure`, then the same body again with a new key on the new link, unless a stop (one handed
+  // over to this create too), a kill or the session's end came before that send. A cut call (a person's
+  // stop) and a lost reply never retry.
+  // A3c: a create that its account's last check stopped, for either engine, is sent again the same way.
+  // B1: so is a Claude create whose account was not signed in at the worker's start check.
   // Install, C2 (I3): a Codex create that no broker ran (a broker that ended idle) retries the same
   // way; a Codex create answered 401 stays as before.
+  // F1: a fork's create is sent again only when its connection failed, with its one key. Any answer, a 503 of
+  // an ending broker too, says that a broker had it.
   let ensuredHere = false
   {
-    const why = createRetryWhy(r)
+    const why = fork !== undefined && r.kind !== 'down' ? undefined : createRetryWhy(r)
     if (why !== undefined && (a.engine === 'claude' || why !== 'unauthorized')) {
       ensuredHere = true
-      const fresh = await reEnsure($, options.brokerPath)
-      const posted = fresh !== undefined && a.stopDecision === undefined && a.isKilled !== true && !hasSessionEnded(a)
-      await writeLine($, eventLog, { t: 'createRetried', agentId: a.agentId, why, ensured: fresh !== undefined, posted })
-      if (posted) {
+      const { link: fresh, isUnproved } = await reEnsureTold($, options.brokerPath)
+      if (fork !== undefined && isUnproved === true) fork.isUnproved = true
+      let posted = false
+      // Read when the send goes: no wait comes between these guards and `call`. A stop that `call`'s own
+      // checks or the send meet is read at the landing. A stop that an earlier TaskStop or a kill handed
+      // over to this create is read from the creation: the decision may have been cleared since.
+      if (fresh !== undefined && a.stopDecision === undefined && a.creating?.isStopHandedOver !== true && a.isKilled !== true && !hasSessionEnded(a)) {
         link = fresh
-        body = { ...body, createKey: (a.createKey = newCreateKey()) }
-        r = await call<AgentCreated>($, link, 'POST', '/agents', body, a.from)
+        if (fork === undefined) body = { ...body, createKey: (a.createKey = newCreateKey()) }
+        const second = await call<AgentCreated>($, link, 'POST', '/agents', body, a.from, mayGo)
+        // `call` itself sent nothing (the session ended, or the instance was replaced): the first refusal stays.
+        posted = !isUnsent(second)
+        if (posted) r = second
+        else if (fork !== undefined) fork.isUnproved = true
       }
+      // After the send, so that it says what happened. Not waited for: the created ids below come first,
+      // and the create's own line waits for this one's write.
+      void writeLine($, eventLog, { t: 'createRetried', agentId: a.agentId, why, ensured: fresh !== undefined, posted })
     }
   }
   // Way H (pane P6): a refusal that names Codex models is rebuilt from its names, each checked as
@@ -2880,7 +3519,10 @@ async function landCreate($: EngineInterface, a: RosterAgent, c: CreateArgs, bod
   r = withCheckedNames(r)
   // The created ids go on the same line (review T1-7), so a live row can find the agent.
   const created = r.kind === 'ok' && mismatch(SHAPES.AgentCreated, r.body) === undefined ? r.body : undefined
-  if (created !== undefined) a.brokerId = created.agentId
+  // The id, the end's marks and the transcript in one step, before any await (A6, T8-1).
+  if (created !== undefined) record(created)
+  // F1: the proof that no worker got the task. The last attempt says it of all: only one that reached no broker was followed by another.
+  if (fork !== undefined && ((r.kind === 'down' && isUnreached(r)) || ((r.kind === 'http' || r.kind === 'unauthorized') && r.notPrompted === true))) fork.isUnprompted = true
   // Dogfood D4: the model Codex's own reply named (absent: none named).
   a.runModel = created?.model ?? undefined
   a.runEffort = created?.effort ?? undefined
@@ -2901,8 +3543,6 @@ async function landCreate($: EngineInterface, a: RosterAgent, c: CreateArgs, bod
   a.mode = s.mode
   a.model = c.model
   a.effort = c.effort
-  a.firstTier = tierOf(s.mode, s.sandbox)
-  a.firstAllowlist = allowlistKey(s.sandbox, s.mode)
   a.isNetworkLimited = s.sandbox.enabled || s.mode === 'plan'
   a.isAllowlistChanged = false
   const key = typeof body.createKey === 'string' ? body.createKey : undefined
@@ -2917,18 +3557,22 @@ async function landCreate($: EngineInterface, a: RosterAgent, c: CreateArgs, bod
     if (found.kind === 'created') {
       a.lostCreate = undefined
       await writeLine($, eventLog, { t: 'createFound', agentId: a.agentId, brokerId: found.body.agentId })
-      recordCreated(a, found.body)
+      record(found.body)
       // A3a (design 5.5): a result found by its key counts as the reply would.
       if (found.body.systemAccount === true) await noteSystemAccount($, a)
       return undefined
     }
     a.isEnded = true
+    if (fork !== undefined && found.kind === 'abandoned' && found.notPrompted === true) fork.isUnprompted = true
     if (found.kind === 'abandoned') return `${w.failed} ${describe(r)}; the broker ran no ${w.agent} for this create (${found.why}).`
     a.lostCreate = key
     return `${w.failed} ${describe(r)}; whether the broker created its ${w.agent} could not be read (${found.why}), so it is looked for again once this turn ends.`
   }
   if (r.kind !== 'ok') {
-    if ((r.kind === 'down' || r.kind === 'unauthorized') && !ensuredHere) await reEnsure($, options.brokerPath)
+    if ((r.kind === 'down' || r.kind === 'unauthorized') && !ensuredHere) {
+      const { isUnproved } = await reEnsureTold($, options.brokerPath)
+      if (fork !== undefined && isUnproved === true) fork.isUnproved = true
+    }
     a.isEnded = true
     if (r.kind === 'down' && isUnreached(r)) return `${w.failed} ${describe(r)}; no broker was reached, so no ${w.agent} was created.`
     a.failedReason = replyReason(r)
@@ -2943,69 +3587,9 @@ async function landCreate($: EngineInterface, a: RosterAgent, c: CreateArgs, bod
     a.isEnded = true
     return `${w.failed} the broker's create reply is outside the contract (${wrong}).`
   }
-  a.brokerId = r.body.agentId
-  a.threadId = r.body.threadId
-  // A new Codex agent: the end read of the one before is not its end (Task 5h.C2).
-  a.isEndRead = undefined
-  const kept = a.transcript.lines
-  a.transcript = newTranscript(r.body.threadId, 0)
-  followQueue(a, 0)
-  a.transcript.lines.push(...kept)
-  beginTurn(a.transcript, r.body.turnId)
-  // A3a (design 5.5): a start on the system ChatGPT account, marked by the broker.
+  // A3a (design 5.5), A3b (design 6.8): a start on its vendor's system account, marked by the broker.
   if (r.body.systemAccount === true) await noteSystemAccount($, a)
   return undefined
-}
-
-/**
- * Profile-mismatch out of full access (§3): an agent started at full access cannot move to a
- * sandboxed mode, so the old Codex agent is stopped (its end waited for, as TaskStop does) and a
- * new one is created in the new mode with the first turn's model and effort, the kept cwd and the
- * turn's prompt. The old thread's history does not carry over.
- */
-async function* recreateStep($: EngineInterface, e: TurnStepInput, a: RosterAgent, p: PendingTurn, s: TurnSettings, cwd: string, options: Options, lines: string[]): Step {
-  // The recreate is a create in flight from here on (Task 5f.3b, re-review R1): a TaskStop while
-  // the old agent's stop waits leaves that stop to the recreate and waits for the new create, which
-  // its decision then abandons. The TaskStop never reports the old agent's end.
-  const { creation, settle } = beginCreation(a, true)
-  let end: StopOutcome
-  let link: BrokerLink | undefined
-  try {
-    end = await stopAgent($, options, a)
-    link = currentLink() ?? (await reEnsure($, options.brokerPath))
-  } catch (x) {
-    settle('failed')
-    throw x
-  }
-  // A TaskStop that abandons this recreate quotes this stop as it came out (remediation, finding 2).
-  creation.oldEnd = end.text
-  // The recreate's own stop is over. A TaskStop of this turn keeps its mark and its decision (a
-  // stale one was reset at the turn's start, `resetStaleStop`), so the create below sees it.
-  if (a.stopDecision === undefined) a.stopInFlight = undefined
-  a.isEnded = false
-  // The old agent's end is not the new one's (review P3): its line below quotes it. Its read mark
-  // (`isEndRead`) stays until a new Codex agent lands (`landCreate`): a create that fails leaves
-  // the old agent's transcript in place, and the mod did read that agent's end (Task 5h.C2).
-  a.recordedEnd = undefined
-  a.abandonedRecreate = undefined
-  a.needsEvictingPoll = false
-  a.brokerRestarted = false
-  a.restart = undefined
-  const why = `it started at full access, which a live Codex agent cannot leave for a sandboxed mode (${s.mode})`
-  if (link === undefined) {
-    a.isEnded = true
-    settle('failed')
-    lines.push(`This agent was to be recreated: ${why}, so the old Codex agent was stopped. The old agent's end: ${end.text}.`)
-    return yield* finalStep($, e, a, lines, 'Codex turn failed: the broker is unavailable, so no new Codex agent was created.', null)
-  }
-  const recreate: Recreate = {
-    creation,
-    settle,
-    line: `This agent was recreated: ${why}, so the old Codex agent was stopped and a new one started. The old thread's history does not carry over. The old agent's end: ${end.text}.`,
-    abandonedLine: `This agent was to be recreated: ${why}, so the old Codex agent was stopped; TaskStop stopped this agent before the new one was created. The old agent's end: ${end.text}.`,
-    killedLine: `This agent was to be recreated: ${why}, so the old Codex agent was stopped; Claude Code killed this agent before the new one was created. The old agent's end: ${end.text}.`,
-  }
-  return yield* postCreate($, e, a, { cwd, prompt: p.prompt, settings: s, model: a.model, effort: a.effort }, link, options, lines, recreate)
 }
 
 /** A step of a followed turn: the oldest queued approval's, else the carrier's. */
@@ -3165,6 +3749,30 @@ const MOVED_UNREAD = "Subagent Roster could not read this session's Claude Code 
 const dontAskRefusal = (mode: string | undefined): string | undefined => (mode === 'dontAsk' ? "This session runs in Claude Code's dontAsk mode, where nobody is asked" : undefined)
 
 /**
+ * The settings of now for a turn of the Codex agent `a` in `mode`, read as the spawn hook reads them,
+ * for a turn that no spawn brings. Undefined when a layer cannot be read. `forbidden` says why no
+ * Codex turn may start under them: the policy, or a denyWrite entry that cannot be carried.
+ */
+async function codexSettings($: EngineInterface, a: RosterAgent, mode: string): Promise<{ settings: TurnSettings; forbidden?: 'policy' | 'denyWrite' } | undefined> {
+  const read = await readLayers($)
+  const webfetch = await webFetchPresence($)
+  const recordAt = { toolUseId: a.toolUseId ?? '', resume: a.agentId }
+  if (read.error !== undefined) {
+    noteSandboxHold(read.layers, read.unreadable)
+    await writeLine($, eventLog, settingsRecord(read, [], recordAt, webfetch))
+    return undefined
+  }
+  await settingsShapeCheck($, read.layers)
+  if (webfetch.shape !== undefined) await markFailed($, 'sandbox', 'toolListShape', `Claude Code's tool list answered in a shape it does not know: ${webfetch.shape}`, true)
+  const probes: ProbeRecord[] = []
+  const home = await readHome($)
+  const settings = failClosedSettings(await turnSettings(read.layers, mode, webFetchProbe($, probes), webfetch.state, home, await denyWriteRoots($, home, a.cwd)))
+  await writeLine($, eventLog, settingsRecord(read, probes, recordAt, webfetch))
+  const forbidden = policyRefusal(read.layers.policy) !== undefined ? 'policy' : settings.refusal !== undefined ? 'denyWrite' : undefined
+  return { settings, ...(forbidden === undefined ? {} : { forbidden }) }
+}
+
+/**
  * What this session forbids a Codex agent that moved here (E2, T3-13): the settings read now, as the
  * spawn hook reads them, under the permission mode of the resume that moved it. `refusal` is why no
  * request may reach the person: something could not be read, this session would start no Codex agent,
@@ -3174,20 +3782,10 @@ async function movedSettings($: EngineInterface, a: RosterAgent, mode: string | 
   const unread = { settings: unreadSettings(mode ?? 'default'), refusal: MOVED_UNREAD }
   try {
     if (mode === undefined) return { ...unread, refusal: "Subagent Roster could not read this session's permission mode for a Codex agent that moved here" }
-    const read = await readLayers($)
-    const webfetch = await webFetchPresence($)
-    const recordAt = { toolUseId: a.toolUseId ?? '', resume: a.agentId }
-    if (read.error !== undefined) {
-      noteSandboxHold(read.layers, read.unreadable)
-      await writeLine($, eventLog, settingsRecord(read, [], recordAt, webfetch))
-      return unread
-    }
-    await settingsShapeCheck($, read.layers)
-    const probes: ProbeRecord[] = []
-    const home = await readHome($)
-    const settings = failClosedSettings(await turnSettings(read.layers, mode, webFetchProbe($, probes), webfetch.state, home, await denyWriteRoots($, home, a.cwd)))
-    await writeLine($, eventLog, settingsRecord(read, probes, recordAt, webfetch))
-    const isForbidden = policyRefusal(read.layers.policy) !== undefined || settings.refusal !== undefined
+    const read = await codexSettings($, a, mode)
+    if (read === undefined) return unread
+    const { settings } = read
+    const isForbidden = read.forbidden !== undefined
     return { settings, refusal: isForbidden ? "This session's Claude Code settings hold rules that a Codex agent cannot keep" : dontAskRefusal(mode) }
   } catch {
     return unread
@@ -3218,7 +3816,9 @@ async function followMoved($: EngineInterface, e: TurnStepInput, a: RosterAgent,
   a.turnSettings = s
   a.turnParentMode = p === undefined ? open.mode : (p.parentMode ?? p.mode)
   a.relayRefusal = refusal
-  a.mode = s.mode
+  // Another session started this turn, in a mode that nobody here knows. A continue of it never counts as
+  // refused in Bypass permissions. The next start, or a continue's answer, writes the mode of its own turn.
+  a.mode = s.mode === 'bypassPermissions' ? 'default' : s.mode
   const message = isWake || p === undefined ? undefined : p.prompt
   if (message !== undefined) {
     const r = await callAgent($, link, 'POST', `/agents/${a.brokerId}/steer`, { text: message }, a.from)
@@ -3382,7 +3982,7 @@ async function* resumeStep($: EngineInterface, e: TurnStepInput, a: RosterAgent,
     const cut = autoStepCut(a, auto)
     if (cut !== undefined) return yield* autoCutStep($, e, a, auto, cut)
   }
-  // Another process's agent: no broker call, and never a re-create (Task 5f.3; §13, §12).
+  // Another process's agent: no broker call, and never a create (Task 5f.3; §13, §12).
   if (a.isForeign === true) return yield* finalStep($, e, a, [], FOREIGN, null)
   const s = p.settings ?? unreadSettings(p.mode)
   a.mode = s.mode
@@ -3392,8 +3992,8 @@ async function* resumeStep($: EngineInterface, e: TurnStepInput, a: RosterAgent,
   // than contradict the TaskStop's.
   const c = a.creating
   if (c !== undefined && (c.isStopHandedOver === true || (a.stopDecision !== undefined && (await a.stopDecision)))) {
-    await writeLine($, eventLog, { t: 'resumeStopped', agentId: a.agentId, recreate: c.isRecreate, handedOver: c.isStopHandedOver === true, ...(c.isKilled === true ? { by: 'killed' } : {}) })
-    const text = c.isKilled === true ? resumeKilledCreate(c.isRecreate, w) : c.isRecreate ? RESUME_STOPPED_RECREATE : resumeStoppedCreate(w)
+    await writeLine($, eventLog, { t: 'resumeStopped', agentId: a.agentId, handedOver: c.isStopHandedOver === true, ...(c.isKilled === true ? { by: 'killed' } : {}) })
+    const text = c.isKilled === true ? resumeKilledCreate(w) : resumeStoppedCreate(w)
     return yield* finalStep($, e, a, [], text, null, 'ended')
   }
   // An abort Claude Code reported `killed` stopped the Codex agent (Task 5h.B): the resume waits for
@@ -3447,9 +4047,10 @@ async function* resumeStep($: EngineInterface, e: TurnStepInput, a: RosterAgent,
   // Killed with no Codex agent to stop: its create was never sent (review finding 2).
   if (a.isKilled === true) {
     await writeLine($, eventLog, { t: 'resumeKilled', agentId: a.agentId, brokerId: null, none: true })
-    return yield* finalStep($, e, a, [], resumeKilledNone(a.abandonedRecreate !== undefined, w), null, 'ended')
+    return yield* finalStep($, e, a, [], resumeKilledNone(w), null, 'ended')
   }
   if (a.brokerId === undefined) return yield* finalStep($, e, a, [], neverCreated(w), null)
+  const wasGoverned = a.isGoverned
   const lines: string[] = [...(parkedLine === undefined ? [] : [parkedLine]), ...settingsLines(a, s)]
   const ensured = await linkOrEnsure($, options)
   if (ensured === undefined) return yield* finalStep($, e, a, [], `${w.failed} the broker is unavailable (leftovers unknown).`, null, 'unknown')
@@ -3468,7 +4069,8 @@ async function* resumeStep($: EngineInterface, e: TurnStepInput, a: RosterAgent,
   let cwd = a.cwd ?? (await $.session.cwd())
   // A Claude agent's worker runs only in its create folder (decision 0008 §5 (a)): its cwd is sent as
   // it is, and when that folder is gone the broker refuses the turn naming it (503 `claude-unavailable`).
-  if (a.engine !== 'claude') {
+  // So is a Codex agent's in an automatic start: a turn that nobody asked for takes no other folder.
+  if (a.engine !== 'claude' && auto === undefined) {
     const kept = await $.fs.stat(cwd).catch(() => undefined)
     if (kept?.kind !== 'dir') {
       const fresh = await $.session.cwd()
@@ -3485,27 +4087,38 @@ async function* resumeStep($: EngineInterface, e: TurnStepInput, a: RosterAgent,
   let cutWhy: string | undefined
   // `signal`: the carrier call's, at the self turn's repost; else this step's.
   const post = async (signal?: AbortSignal): Promise<Reply<TurnStarted>> => {
-    // Fix round 2 (rule 3; T8-6): the last check of an automatic start, in the same synchronous
-    // step as the post, after `linkOrEnsure` and every log line. A start that fails it sends nothing.
-    if (auto !== undefined) {
-      const cut = signal !== undefined ? autoCut(a, signal) : autoStepCut(a, auto)
-      if (cut !== undefined) {
-        cutWhy = cut
-        return START_CUT
-      }
+    // Fix round 2 (rule 3; T8-6): the check of an automatic start, after `linkOrEnsure` and every log
+    // line. A start that fails it sends nothing.
+    const isCut = (): boolean => {
+      if (auto !== undefined) cutWhy = signal !== undefined ? autoCut(a, signal) : autoStepCut(a, auto)
+      return cutWhy !== undefined
     }
+    if (isCut()) return START_CUT
     // Fix round 1 (T8-2): the mode is decided at each post, the self turn's repost included.
-    const mode = postedMode(a, s.mode, p.period)
-    body.permissionMode = mode
-    modePosted(a, ask, mode)
+    let mode = s.mode
+    const decideMode = () => {
+      mode = postedMode(a, s.mode, p.period)
+      body.permissionMode = mode
+      modePosted(a, ask, mode)
+    }
+    // `call` has waits of its own, and a park can complete in one. So an automatic start is checked once
+    // more after the last of them, in the same synchronous step as the send. Its mode is decided there
+    // too: a start that is cut there leaves no mark on the record of the mode, as one that was not sent.
+    if (auto === undefined) decideMode()
+    const mayGo = () => {
+      if (isCut()) return false
+      decideMode()
+      return true
+    }
     let r: Reply<TurnStarted> = { kind: 'down', message: 'the turn start did not return' }
     try {
-      r = await call<TurnStarted>($, link, 'POST', `/agents/${a.brokerId}/turns`, body, a.from)
+      r = await call<TurnStarted>($, link, 'POST', `/agents/${a.brokerId}/turns`, body, a.from, auto === undefined ? undefined : mayGo)
     } finally {
       // A5a Task 8 (D5): the record moves on the start's answer, to the mode the worker runs in,
       // through the one function, at once (fix round 1, T8-10; fix round 2, rule 1).
       modeAnswer(a, ask, startVerdict(a, r, mode))
     }
+    if (cutWhy !== undefined) return START_CUT
     if (mayHaveRun(r)) workerSent(a)
     await logCall($, a, 'StartTurn', r, { cwd, permissionMode: mode, claudeSandbox: s.sandbox, askCommands: body.askCommands ?? null, profile: r.kind === 'ok' ? r.body.profile : null })
     await logDenyRules($, a, 'StartTurn', s.denyRules)
@@ -3554,9 +4167,11 @@ async function* resumeStep($: EngineInterface, e: TurnStepInput, a: RosterAgent,
     workerStarted(a)
     a.cwd = cwd
     a.isNetworkLimited = s.sandbox.enabled || s.mode === 'plan'
-    // Decided from what the mod sent, never from the profile id (§3).
-    a.isAllowlistChanged = isAllowlistChanged(a.firstAllowlist, s.sandbox, s.mode)
+    // The broker's word, never read from the profile id (§3): it alone knows the list of the agent's sandbox.
+    a.isAllowlistChanged = body.networkListNotHeld === true
     beginTurn(a.transcript, body.turnId)
+    // The change came before the turn, so its lines stand before every other line of the turn.
+    out.unshift(...changeLines(body))
     // The ask line only once the turn started (M2c Task 7f).
     noteAsk(a, s, out)
     // A5a Task 9: the broker parked a worker whose change into Auto did not take and booted one in
@@ -3663,11 +4278,11 @@ async function* resumeStep($: EngineInterface, e: TurnStepInput, a: RosterAgent,
     // After D's repost no interrupt was sent (the bound above): the reply alone.
     return yield* finalStep($, e, a, lines, isInterrupted ? `${w.failed} ${describe(r)} (the earlier turn did not end after the interrupt).` : `${w.failed} ${describe(r)}`, null, undefined, replyReason(r))
   }
-  if (r.kind === 'http' && r.status === 409 && r.code === 'profile-mismatch') {
-    // Two meanings, told apart from the mod's own record (§3): out of full access is a recreate;
-    // anything else fails the turn, with no stop and no recreate.
-    if (a.firstTier === 'full' && tierOf(s.mode, s.sandbox) === 'sandboxed') return yield* recreateStep($, e, a, p, s, cwd, options, lines)
-    return yield* finalStep($, e, a, lines, `${w.failed} ${describe(r)}`, null, undefined, replyReason(r))
+  const alone = r.kind === 'http' && r.status === 409 && r.code !== undefined ? FINAL_ALONE.get(r.code) : undefined
+  if (alone !== undefined) {
+    // The governance lines are said once for an agent: the next turn says those that this one leaves out.
+    a.isGoverned = wasGoverned
+    return yield* finalStep($, e, a, ALONE, alone, null, undefined, replyReason(r))
   }
   if (parkedBy !== undefined && r.kind === 'http' && r.status === 409 && r.code === 'agent-ended') {
     // A parked agent the broker ended meanwhile (the lease, the session's end) is never read as a
@@ -3685,10 +4300,15 @@ async function* resumeStep($: EngineInterface, e: TurnStepInput, a: RosterAgent,
       const again = turnEnsured !== undefined ? turnEnsured.fresh : await reEnsure($, options.brokerPath)
       if (again === undefined) return yield* finalStep($, e, a, lines, `${w.failed} the broker is unavailable (leftovers unknown).`, null, 'unknown')
     }
-    const end = await endFromState($, options, a, currentLink() ?? link, goneOf(w))
+    const end = await endFromState($, options, a, currentLink() ?? link, r)
     if (end.isEnding) {
       a.restart = { deadline: (await $.clock.now()) + RESTART_BOUND_MS, isAnnounced: true }
       return yield* carrierStep($, e, a, [...lines, RESTARTED])
+    }
+    if (end.end === 'unsaid') {
+      // The turn may be running, so nothing is said of how it runs, nor of an earlier turn.
+      a.isGoverned = wasGoverned
+      return yield* finalStep($, e, a, ALONE, end.text, null)
     }
     return yield* finalStep($, e, a, lines, end.text, null, end.end)
   }
@@ -3839,9 +4459,10 @@ async function continueInAuto($: EngineInterface, e: TurnStepInput, a: RosterAge
   }
   a.mode = 'auto'
   a.isNetworkLimited = s.sandbox.enabled
+  a.isAllowlistChanged = r.body.networkListNotHeld === true
   a.switchedUsage = usage ?? undefined
   beginTurn(t, r.body.turnId)
-  return carrierStep($, e, a, [...takeLines(t), switchLine(what)])
+  return carrierStep($, e, a, [...takeLines(t), ...changeLines(r.body), switchLine(what)])
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -3861,7 +4482,7 @@ async function restartWait($: EngineInterface, a: RosterAgent, options: Options,
     a.final = { text: `${wordsOf(a).failed} the broker is unavailable (leftovers unknown).`, usage: null, end: 'unknown' }
     return
   }
-  const end = await endFromState($, options, a, link, '')
+  const end = await endFromState($, options, a, link)
   if (end.state?.status === 'active') {
     // The same broker still serves the agent (the connection dropped, the broker did not
     // restart): follow its events again from the cursor, and say so (review T1-9).
@@ -3914,14 +4535,18 @@ const MAX_CONTINUES = 64
 
 /**
  * Why a create's reply asks for one `ensure` and one more post (claude-pool step 2, Task 8; Install,
- * C2): `unauthorized` for a 401 (the broker ran no route; a pooled create only), `unreached` for a
+ * C2; A3c): `unauthorized` for a 401 (the broker ran no route; a pooled create only), `unreached` for a
  * `down` that no person's stop cut and whose message names `ENOENT` or `ECONNREFUSED` (no broker read
  * the request), `stopping` for a 503 `broker-stopping` (a broker ending, idle or by `stop`, ran nothing
- * for it; `link.ts` `isUnreached`); else nothing: a cut call, any other `down` (the reply may be lost
- * after the create landed) and every other `http`.
+ * for it; `link.ts` `isUnreached`), `account-changed` for a 503 of that code (the picked account failed
+ * its last check, no agent was started there, and a new create picks again; B1: or its worker said at its
+ * start check that the folder is not signed in, it got no prompt, and a new create passes that folder
+ * over); else nothing: a cut call,
+ * any other `down` (the reply may be lost after the create landed) and every other `http`.
  */
-export function createRetryWhy(r: Reply<unknown>): 'unauthorized' | 'unreached' | 'stopping' | undefined {
+export function createRetryWhy(r: Reply<unknown>): 'unauthorized' | 'unreached' | 'stopping' | 'account-changed' | undefined {
   if (r.kind === 'unauthorized') return 'unauthorized'
+  if (r.kind === 'http' && r.status === 503 && r.code === 'account-changed') return 'account-changed'
   if (!isUnreached(r)) return undefined
   return r.kind === 'down' ? 'unreached' : 'stopping'
 }
@@ -3961,8 +4586,9 @@ type Refusal = { turnId: string; text: string; usage: TurnEnded['usage'] | null;
 /**
  * The refusal the poll just read, or undefined: a followed turn that ended `failed` with `limit` set,
  * whose final `settle` built, with no agent end read or pending. A Codex agent's turn carries `limit`
- * only at its pool account's usage limit (the Codex pool, part C); its continue answers `moved` once
- * the broker moved it by copy-then-fork (part D). A5a Task 9: a turn that ended `interrupted` with
+ * only at its pool account's usage limit (the Codex pool, part C), or when the vendor refused that
+ * account's login (package S1b: the reason `sign-in`); its continue answers `moved` once the broker
+ * moved it by copy-then-fork (part D). A5a Task 9: a turn that ended `interrupted` with
  * `cause` `mode` is a refusal too, marked `mode`.
  */
 function refusalOf(a: RosterAgent): Refusal | undefined {
@@ -3979,17 +4605,32 @@ function modeOf(r: { mode?: unknown }): { mode?: true } {
   return r.mode === true ? { mode: true } : {}
 }
 
+/** Whether the agent is a served fork whose last step's index is `FORK_LONG_STEP` or more: its carrier calls are long (F1, design 8.7). */
+function isLongFork(a: RosterAgent): boolean {
+  return isForkServed(a) && (a.steps ?? 0) > FORK_LONG_STEP
+}
+
+/** The carrier calls that a wait for a reset at `untilMs` takes. */
+function waitCalls(untilMs: number, nowMs: number): number {
+  return Math.ceil((untilMs + WAIT_AFTER_MAX_MS - nowMs) / (WAIT_CALL_S * 1000))
+}
+
+/** Whether the steps before `FORK_LAST_STEP` are too few for a fork's wait and the work after it (F1, design 8.7). */
+function isForkShort(a: RosterAgent, untilMs: number, nowMs: number): boolean {
+  return FORK_LAST_STEP - ((a.steps ?? 1) - 1) < waitCalls(untilMs, nowMs) + FORK_STEP_RESERVE
+}
+
 /**
  * The first reason a `wait` answer is not taken as a wait (claude-pool step 2, Task 7), or undefined:
- * native's conditions, in order. Pure.
+ * native's conditions, in order. Pure. A served fork's steps are counted by `isForkShort`.
  */
-function waitRefusal(a: RosterAgent, untilMs: number | undefined, nowMs: number, isInteractive: boolean, isSettingOff: boolean): string | undefined {
+export function waitRefusal(a: RosterAgent, untilMs: number | undefined, nowMs: number, isInteractive: boolean, isSettingOff: boolean): string | undefined {
   if (untilMs === undefined || !Number.isSafeInteger(untilMs)) return 'no time'
   if (!isInteractive) return 'not interactive'
   if (isSettingOff) return 'setting off'
   if (untilMs - nowMs > WAIT_MAX_MS) return 'past 24 h'
   if ((a.waits ?? 0) >= MAX_WAITS) return 'waited twice'
-  if ((a.engine === 'claude' ? CLAUDE_MAX_TURNS : MAX_TURNS) - (a.steps ?? 0) < Math.ceil((untilMs + WAIT_AFTER_MAX_MS - nowMs) / (WAIT_CALL_S * 1000)) + WAIT_STEP_MARGIN) return 'steps'
+  if (isForkServed(a) ? isForkShort(a, untilMs, nowMs) : (a.engine === 'claude' ? CLAUDE_MAX_TURNS : MAX_TURNS) - (a.steps ?? 0) < waitCalls(untilMs, nowMs) + WAIT_STEP_MARGIN) return 'steps'
   return undefined
 }
 
@@ -4065,6 +4706,83 @@ function continueCut(a: RosterAgent, signal: AbortSignal, isFirst: boolean, mark
 }
 
 /**
+ * The mode that a continue of a Codex agent names, from one reading of the session's mode. `refused` is
+ * the mode that the refused turn ran in. `sawNotBypass`: an earlier reading for that turn was Not Bypass.
+ *
+ * | Reading | Refused in Bypass permissions | Refused in another mode |
+ * |---|---|---|
+ * | Bypass | Bypass permissions | Bypass permissions after a Not Bypass reading, else the refused turn's mode |
+ * | Not Bypass, or unreadable | default | the refused turn's mode |
+ *
+ * One Bypass reading raises nothing by itself, because the query can be wrong. After a Not Bypass
+ * reading it says that the session changed in the wait.
+ */
+export function continuedMode(reading: ModeReading, refused: string, sawNotBypass: boolean): string {
+  if (reading === 'bypass' && sawNotBypass) return 'bypassPermissions'
+  return refused === 'bypassPermissions' && reading !== 'bypass' ? 'default' : refused
+}
+
+/**
+ * One reading for a continue of a Codex agent: the session's mode, asked once, and then the settings
+ * of now for the mode that `continuedMode` names. Its key and its settings stand in `mark` before
+ * the first post that carries the key. Only the answer Not Bypass sets the mark's `sawNotBypass`: an
+ * unreadable answer is no sign that the session left Bypass permissions. `why`: nothing may be posted.
+ * Never throws.
+ */
+async function continueReading($: EngineInterface, a: RosterAgent, mark: NonNullable<RosterAgent['continuing']>): Promise<{ key: string; settings: TurnSettings } | { why: string }> {
+  const reading = await askMode($)
+  // The mode of the refused turn, as each start, the auto switch and a continue's answer wrote it. For a turn
+  // whose mode is not known here it is never Bypass permissions (`followMoved`, `takeContinued`).
+  const refused = a.mode
+  const mode = continuedMode(reading, refused, mark.sawNotBypass === true)
+  if (reading === 'notBypass') mark.sawNotBypass = true
+  try {
+    await writeLine($, eventLog, { t: 'continueMode', agentId: a.agentId, turnId: mark.refusal.turnId, reading, refused, mode })
+    const read = await codexSettings($, a, mode)
+    if (read === undefined) return { why: 'unreadable' }
+    if (read.forbidden !== undefined) return { why: read.forbidden }
+    const key = newCreateKey()
+    // The parent's mode is known by name only from a spawn, so it stays while the turn's mode does.
+    mark.readings.set(key, { ...read.settings, parentMode: mode === refused ? a.turnParentMode : mode })
+    return { key, settings: read.settings }
+  } catch {
+    return { why: 'unreadable' }
+  }
+}
+
+/**
+ * A Codex agent's continue started a turn: the settings of the reading that `r` names become the
+ * turn's, so the relay judges its requests by them. An answer with no key says that the turn runs in
+ * the refused turn's own mode, and those settings stay. A key that this continue did not make names
+ * settings that nobody here knows: the narrow side, for the agent's mode too. Returns the lines of the turn: what the answer
+ * tells of a change back from full access, then what is new in the settings since the refused turn.
+ */
+function takeContinued($: EngineInterface, a: RosterAgent, mark: NonNullable<RosterAgent['continuing']>, r: AgentContinued): string[] {
+  const lines = changeLines(r)
+  // The broker's word, as for a message's turn. An answer with no key runs the refused turn's own allowlist, and
+  // an older broker says nothing of it, so what was said of that turn stands.
+  if (typeof r.readingKey === 'string' || r.networkListNotHeld === true) a.isAllowlistChanged = r.networkListNotHeld === true
+  if (typeof r.readingKey !== 'string') return lines
+  const got = mark.readings.get(r.readingKey)
+  if (got === undefined) {
+    a.turnSettings = unreadSettings(a.mode)
+    a.mode = a.turnSettings.mode
+    a.isNetworkLimited = true
+    return lines
+  }
+  const { parentMode, ...s } = got
+  const before = a.turnSettings
+  a.turnSettings = s
+  a.turnParentMode = parentMode
+  a.mode = s.mode
+  a.isNetworkLimited = s.sandbox.enabled || s.mode === 'plan'
+  noteParity($, s.ask)
+  lines.push(...s.lines.filter((l) => before?.lines.includes(l) !== true))
+  noteAsk(a, s, lines)
+  return lines
+}
+
+/**
  * Whether a failed answer of the continue route proves the agent parked, being parked or ending (so
  * the turn end awaits the broker's park with no POST of its own), and the `agent/parked` it still
  * owes: a boot refused before its prompt step parks on the old folder (502 `worker-refused`, or A5a's
@@ -4073,7 +4791,8 @@ function continueCut(a: RosterAgent, signal: AbortSignal, isFirst: boolean, mark
  * the route, which parked the agent at the refusal.
  */
 function isParkedAnswer(t: RosterAgent['transcript'], r: Extract<Reply, { kind: 'http' }>): boolean {
-  if (r.status === 409) return r.code === 'not-limited'
+  // `reload-failed` and `change-open` are said of a parked agent alone, and start nothing.
+  if (r.status === 409) return r.code === 'not-limited' || (r.code !== undefined && FINAL_ALONE.has(r.code))
   if (r.status === 502) {
     // A5a Task 9: a 502 `claude-no-auto` is a boot refused before its prompt step, as `worker-refused` is.
     if (r.message === 'the continue failed' || (r.code !== 'worker-refused' && r.code !== 'claude-no-auto')) return false
@@ -4162,9 +4881,16 @@ async function uncleanParkEnd($: EngineInterface, a: RosterAgent, link: BrokerLi
  *   reason, the turn ends as an untaken wait did before.
  *
  * No text of the route or of the wait reaches a model: it goes to the event log, the toast and the
- * terminal's row only.
+ * terminal's row only. The one exception is the lines of a continued Codex turn (`takeContinued`).
+ *
+ * A Codex agent goes on in the session's mode of now. Each continue makes one reading of the mode and
+ * of the settings before its first post (`continueReading`). Each of its posts, a retry and a repeat
+ * after a lost reply included, sends the same body with that reading's key. Each wake after a wait is a new
+ * continue, with a new reading. The answer's key says which settings the turn runs with
+ * (`takeContinued`). When no settings can be read, or they forbid a Codex turn, nothing is posted and
+ * the refused text is the final.
  */
-async function continueAfterLimit(
+export async function continueAfterLimit(
   $: EngineInterface,
   a: RosterAgent,
   link: BrokerLink,
@@ -4175,7 +4901,7 @@ async function continueAfterLimit(
   waiting?: NonNullable<RosterAgent['continuing']>,
 ): Promise<void> {
   const t = a.transcript
-  const mark: NonNullable<RosterAgent['continuing']> = waiting ?? { isCut: false, refusal: { turnId: refusal.turnId, text: refusal.text, usage: refusal.usage, ...modeOf(refusal) } }
+  const mark: NonNullable<RosterAgent['continuing']> = waiting ?? { isCut: false, refusal: { turnId: refusal.turnId, text: refusal.text, usage: refusal.usage, ...modeOf(refusal) }, readings: new Map() }
   const ask = continueAsk(mark)
   let posts = 0
   let skips = 0
@@ -4276,7 +5002,12 @@ async function continueAfterLimit(
       if (read === 'cut') break
       const at = await $.clock.now()
       if (at >= wakeAtMs) break
-      if (at >= callEnd || polls >= WAIT_CALL_POLLS || t.lines.length > 0 || a.approvals.length > 0) return
+      // F1: a new line does not end a long call of a fork, and a page that brought one is no reason to stop.
+      const isOver = isLongFork(a) ? read === 'done' : polls >= WAIT_CALL_POLLS || t.lines.length > 0
+      if (at < callEnd && !isOver && a.approvals.length === 0) continue
+      // F1 (design 8.7): a call that returns early costs a fork a step it had counted on, so its sum is made again.
+      if (at < callEnd && isForkServed(a) && isForkShort(a, untilMs, at)) return end('wait', true, { untilMs: String(untilMs), why: 'steps' })
+      return
     }
     // The wait is over: the same continue is posted again, as at a first post.
     mark.untilMs = undefined
@@ -4306,7 +5037,9 @@ async function continueAfterLimit(
   // message's turn (`startTurnSettings`), the sandbox included, none copied from the refused turn.
   // Fix pass B (WB-3; D11): a definite `skipped` answer reads them again for the next post, which may
   // boot another worker (`isRead`: a read made since the last post).
+  // A Codex agent's reading stands in the same place, and is made once: a new one comes only after a wait.
   let read = a.engine === 'claude' ? await startTurnSettings($, a) : undefined
+  const reading = a.engine === 'claude' ? undefined : await continueReading($, a, mark)
   let isRead = true
   for (;;) {
     const cut = continueCut(a, signal, isFirst, mark)
@@ -4328,6 +5061,7 @@ async function continueAfterLimit(
       // entry end the same way, with the refused text.
       return end('failed', false, { why: read.why })
     }
+    if (reading !== undefined && 'why' in reading) return end('failed', false, { why: reading.why })
     if (isRead && read !== undefined) {
       // A5a Task 8 (S6): the chosen mode's settings are the turn's from now on, so every post of
       // this continue, and any later one, sends it. The rules travel with this continue only.
@@ -4338,12 +5072,19 @@ async function continueAfterLimit(
     }
     isFirst = false
     isRead = false
-    const settings = a.turnSettings!
+    const settings = reading?.settings ?? a.turnSettings!
     // Fix round 1 (T8-2): the mode is decided at each post, a repeat after a dropped connection included.
     // A5a Task 9: a mode refusal's continue names `auto` itself: the carrier can read the turn's end
     // before the mode request's answer moved the record.
     const permissionMode = refusal.mode === true ? 'auto' : postedMode(a, settings.mode, read?.period)
-    const body: ContinueAgent = { turnId: refusal.turnId, permissionMode, claudeSandbox: settings.sandbox, ...(read === undefined ? {} : autoRulesOf(read.settings)) }
+    const body: ContinueAgent = {
+      turnId: refusal.turnId,
+      permissionMode,
+      claudeSandbox: settings.sandbox,
+      ...(read === undefined ? {} : autoRulesOf(read.settings)),
+      // The broker runs the refused turn's whole mode when the rules or the key are missing, so an empty list is sent too.
+      ...(reading === undefined ? {} : { denyRules: settings.denyRules, askCommands: settings.ask?.ask ?? true, readingKey: reading.key }),
+    }
     // A post may move the agent: it is no longer parked at rest.
     a.parkedAtRest = undefined
     posts++
@@ -4383,6 +5124,7 @@ async function continueAfterLimit(
         t.held = undefined
         // The Codex pool, part D: a moved Codex agent's new turn runs on the fork's thread.
         beginTurn(t, turnId, outcome === 'moved' && a.engine !== 'claude')
+        if (a.engine !== 'claude') t.lines.push(...takeContinued($, a, mark, r.body))
         a.continuing = undefined
         a.parkedAtRest = undefined
         // A5a Task 9: the agent was restarted in Auto (its record moved on the reply, `continueVerdict`).
@@ -4479,6 +5221,14 @@ async function continueAfterLimit(
       tries = 0
       continue
     }
+    // A5c (T2, T3): the broker tells that the change of the agent's thread stopped, or that an earlier one is open.
+    // No turn ran, so its text takes the place of the refused one. Once the posts are over nothing replaces that.
+    const alone = r.kind === 'http' && r.status === 409 && r.code !== undefined ? FINAL_ALONE.get(r.code) : undefined
+    if (alone !== undefined) {
+      a.final = { text: alone, usage: mapUsage(addUsage(a.switchedUsage, refusal.usage), model), isAlone: true }
+      // This final names no model, and no later one names the refused turn's.
+      a.ranOnTurn = refusal.turnId
+    }
     return end('failed', isParkedAnswer(t, r), { why: describe(r) })
   }
 }
@@ -4493,6 +5243,9 @@ async function continueAfterLimit(
  * broker held it for all that was left); and on a restart, a re-ensure, a reply outside the
  * contract or an abort. So a steer's line, an approval and an abort come back within the inner
  * poll that reads them, as before.
+ *
+ * F1 (design 8.7): from `FORK_LONG_STEP` on a served fork's call lasts up to `WAIT_CALL_S`, in polls of
+ * the same length. A line, or a timed-out page, does not end it.
  */
 async function carry($: EngineInterface, a: RosterAgent, options: Options, model: string, signal: AbortSignal): Promise<void> {
   if (a.final !== undefined) return
@@ -4520,14 +5273,15 @@ async function carryWait($: EngineInterface, a: RosterAgent, options: Options, m
     return uncleanParkEnd($, a, link, options, model, signal, unclean.parked)
   }
   // "The wake as native": a message's turn waiting for a self turn's end.
-  if (a.selfWait !== undefined) return selfTurnWait($, a, link, signal)
+  if (a.selfWait !== undefined) return isLongFork(a) ? longSelfWait($, a, link, signal) : selfTurnWait($, a, link, signal)
   // A pooled agent waiting for a reset (claude-pool step 2, Task 7): this call is a wait step.
   const waiting = a.continuing
   if (waiting?.wakeAtMs !== undefined) {
     return continueAfterLimit($, a, link, options, model, signal, { turnId: waiting.refusal.turnId, text: waiting.refusal.text, usage: (waiting.refusal.usage ?? null) as Refusal['usage'], ...modeOf(waiting.refusal) }, waiting)
   }
   const t = a.transcript
-  const deadline = (await $.clock.now()) + POLL_WAIT_S * 1000
+  const isLong = isLongFork(a)
+  const deadline = (await $.clock.now()) + (isLong ? WAIT_CALL_S : POLL_WAIT_S) * 1000
   for (let wait: number = POLL_WAIT_S, isFirst = true; ; isFirst = false) {
     // The first poll's own `ensure` (Install, C2) may have moved the link: later polls take it.
     const outcome = await pollOnce($, a, isFirst ? link : (currentLink() ?? link), options, model, signal, wait, isFirst)
@@ -4538,11 +5292,26 @@ async function carryWait($: EngineInterface, a: RosterAgent, options: Options, m
     // A woken turn posts no continue and no wait ("The wake as native").
     const refusal = a.wokenTurn === undefined ? refusalOf(a) : undefined
     if (refusal !== undefined) return continueAfterLimit($, a, link, options, model, signal, refusal)
-    if (outcome !== 'again') return
+    if (outcome !== 'again' && !(isLong && outcome === 'quiet')) return
     if (signal.aborted) return
-    if (t.lines.length > 0 || a.approvals.length > 0 || a.final !== undefined || a.needsEvictingPoll || a.restart !== undefined) return
-    wait = Math.floor((deadline - (await $.clock.now())) / 1000)
+    if ((t.lines.length > 0 && !isLong) || a.approvals.length > 0 || a.final !== undefined || a.needsEvictingPoll || a.restart !== undefined) return
+    wait = Math.min(POLL_WAIT_S, Math.floor((deadline - (await $.clock.now())) / 1000))
     if (wait < 1) return
+  }
+}
+
+/** A long carrier call of a fork whose message waits for its worker's own turn (`selfTurnWait`): polls of that wait, up to `WAIT_CALL_S`. */
+async function longSelfWait($: EngineInterface, a: RosterAgent, link: BrokerLink, signal: AbortSignal): Promise<void> {
+  const held = a.selfWait
+  let now = await $.clock.now()
+  const deadline = now + WAIT_CALL_S * 1000
+  while (held !== undefined) {
+    const from = { at: now, cursor: held.cursor }
+    await selfTurnWait($, a, link, signal, Math.min(POLL_WAIT_S, Math.floor((deadline - now) / 1000)))
+    if (signal.aborted || a.selfWait !== held) return
+    now = await $.clock.now()
+    // A round that neither waited nor read anything is not asked again at once.
+    if (deadline - now < 1000 || (now - from.at < 1000 && held.cursor === from.cursor)) return
   }
 }
 
@@ -4550,8 +5319,8 @@ async function carryWait($: EngineInterface, a: RosterAgent, options: Options, m
  * One poll of the agent's events, waiting at most `wait` seconds. `again`: a page with events was
  * folded in, so the carrier may poll again if it brought nothing for a step; `cut` (dogfood E4, fix
  * round 2): the fold stopped before a turn the owed continue has not named (`foldedCount`), whose
- * events the next poll reads; `done`: anything else (an abort, the evicting poll, a timed-out page,
- * a reply outside the contract, a failed poll).
+ * events the next poll reads; `quiet`: the broker held the poll for all of `wait`; `done`: anything
+ * else (an abort, the evicting poll, an empty page, a reply outside the contract, a failed poll).
  */
 async function pollOnce(
   $: EngineInterface,
@@ -4562,7 +5331,7 @@ async function pollOnce(
   signal: AbortSignal,
   wait: number,
   isFirst = false,
-): Promise<'again' | 'done' | 'cut'> {
+): Promise<'again' | 'quiet' | 'done' | 'cut'> {
   // A Claude agent marked for a claim (Install, C2; `ensure.ts` `ensure`): a broker was started under
   // its running turn, and that broker keeps it detached. The turn ends now, as T5a's restart end does;
   // the next message claims it and resumes it.
@@ -4655,7 +5424,7 @@ async function pollOnce(
     // Inputs are answered at once; approvals wait for their `approve` step (Task 2).
     await answerRequests($, a, link)
     if (folded < all.length) return 'cut'
-    return r.body.timedOut || all.length === 0 ? 'done' : 'again'
+    return r.body.timedOut ? 'quiet' : all.length === 0 ? 'done' : 'again'
   }
   await pollFailed($, a, link, options, r, ensured)
   return 'done'
@@ -4724,7 +5493,7 @@ async function pollFailed(
     return
   }
   if (r.status === 404 || r.status === 403) {
-    const end = await endFromState($, options, a, link, '')
+    const end = await endFromState($, options, a, link)
     if (end.isEnding) {
       a.restart = { deadline: (await $.clock.now()) + RESTART_BOUND_MS, isAnnounced: true }
       t.lines.push(RESTARTED)
@@ -4811,6 +5580,20 @@ export function ROUTING_UNREAD(kind: string): string {
 export const FOREIGN_UNRESOLVED =
   "Subagent Roster: Claude Code's agent list could not be read, so this process cannot tell whether the agent being resumed is a Roster agent, and the resume was refused. Try again."
 
+/** The start of each refusal for a pooled mark that could not be read (A6, WB-1, T6-4): each place ends it. */
+const MARK_UNREAD = 'Subagent Roster could not check whether this agent ran on a pooled account, so'
+/** The words of a step, a tool call and a resume of an agent whose pooled mark could not be read (A6). */
+export const STEP_MARK_UNREAD = `${CLAUDE_WORDS.failed} ${MARK_UNREAD} this step was not run. Send the agent a message to try again.`
+export const TOOL_MARK_UNREAD = `${MARK_UNREAD} this call is denied. Try the call again.`
+export const RESUME_MARK_UNREAD = `${MARK_UNREAD} it was not resumed. Send the message again.`
+/** The refusal of a resume under "Pool" of an agent that no new native spawn of this process answered with (A6, P-15). */
+export const RESUME_NOT_SEEN = 'Subagent Roster has not seen this agent start since it was last loaded, so it does not know whose agent it is, and it was not resumed. Start a new agent.'
+/** The words of a step of an agent that the list names as native and whose pooled mark is set (A6, WB-1). */
+export const STEP_MARKED = `${CLAUDE_WORDS.failed} Subagent Roster has a mark that this agent belongs to a pooled account. This step would run on this session's own account, so it was not run. Send the agent a message, and Subagent Roster tries to go on with it.`
+
+/** The words of a step of an agent that the list names as native and whose row the broker answered with (A6b). */
+export const STEP_POOLED = `${CLAUDE_WORDS.failed} Subagent Roster's broker answered that this agent belongs to a pooled account. This step would run on this session's own account, so it was not run. Send the agent a message, and Subagent Roster tries to go on with it.`
+
 /** The words of a step 0 the mod refused before any binding (D1, design 5.3). */
 export const STEP0_UNLISTED = `${CLAUDE_WORDS.failed} Claude Code's agent list has no entry for this agent, so Subagent Roster cannot tell whether it is a Roster agent, and its first step was not handed on.`
 export const STEP0_LIST_UNREAD = `${CLAUDE_WORDS.failed} Claude Code's agent list could not be read, so Subagent Roster cannot tell whether this is a Roster agent, and its first step was not handed on.`
@@ -4847,19 +5630,74 @@ async function failShape($: EngineInterface, check: CoreSwapCheck, why: string):
 async function* refuseStep($: EngineInterface, e: TurnStepInput, text: string, why: string, fail?: CoreSwapCheck): Step {
   // D1 fix round 2: the mark is written before the first await, so a re-entry or the `.catch` of an
   // overrun finds it (`rosterCatch`).
-  remember(refusedSteps, refusedKey(e), text)
+  refusedSteps.set(refusedKey(e), text)
   if (fail !== undefined) await failShape($, fail, why)
   await writeLine($, eventLog, { t: 'stepRefused', agentId: typeof e.agentId === 'string' ? e.agentId : null, step: typeof e.index === 'number' ? e.index : null, why }).catch(() => undefined)
-  yield { kind: 'text', index: 0, text }
-  yield { kind: 'stop', stopReason: 'end_turn', usage: null }
-  return { turnId: e.turnId, index: e.index, answer: text, toolUses: [], stopReason: 'end_turn', usage: null }
+  return yield* replayStep(refusalAnswer(e, text))
+}
+
+/** A refused step's whole answer: the text and an end_turn stop. */
+function refusalAnswer(e: TurnStepInput, text: string): ForkAnswer {
+  return {
+    chunks: [{ kind: 'text', index: 0, text }, { kind: 'stop', stopReason: 'end_turn', usage: null }],
+    result: { turnId: e.turnId, index: e.index, answer: text, toolUses: [], stopReason: 'end_turn', usage: null },
+  }
+}
+
+/** Gives a whole answer (F1): a repeat's, or the first arrival's own. Nothing is awaited in it. */
+async function* replayStep(answer: ForkAnswer): Step {
+  yield* answer.chunks
+  return answer.result
+}
+
+/**
+ * Gives the first arrival's answer of a fork's step (F1, design 8.4), once everything else of the step is done.
+ * One act: whose step it is, the answer kept and the repeats woken, the leaves of its carrier call when this
+ * answer is the step's and nothing ended the turn meanwhile (`ends`), and the first part. From that part on
+ * nothing is awaited and nothing is called: a throw there would let Claude Code ask its own model for the rest.
+ */
+async function* giveForkAnswer(e: TurnStepInput, a: RosterAgent, slot: StepSlot, built: ForkAnswer, ends: number): Step {
+  const now = whoseNow(a.agentId, {}, e.index === 0)
+  const answer = now.kind === 'agent' && now.agent === a ? built : refusalAnswer(e, forkFailureText(undefined))
+  const kept = publishStep(a.agentId, slot, answer)
+  if (kept === built && forkEnds(a) === ends && isLastStep(a.agentId, slot)) giveCarrier(a, kept)
+  yield* kept.chunks
+  return kept.result
+}
+
+/** Runs a step to its end and keeps the whole of it. */
+async function wholeAnswer(step: Step): Promise<ForkAnswer> {
+  const chunks: TurnStepChunk[] = []
+  for (;;) {
+    const part = await step.next()
+    if (part.done === true) return { chunks, result: part.value }
+    chunks.push(part.value)
+  }
+}
+
+/**
+ * Ends one arrival of a fork's step with `text` (F1; design 8.1, "A step that comes twice", and the step of a
+ * start that is `ended`). It asks no model. Unlike `refuseStep` it keeps no refusal for the turn: the first
+ * arrival, or a later raise of the step, may still be answered.
+ */
+async function* turnedAway($: EngineInterface, e: TurnStepInput, text: string, why: string): Step {
+  await writeLine($, eventLog, { t: 'stepRefused', agentId: e.agentId ?? null, step: e.index, why }).catch(() => undefined)
+  return yield* replayStep(refusalAnswer(e, text))
+}
+
+/**
+ * "The failure text" of a fork's step (design 8.1, 8.3): the text that its record's start ended with (the one
+ * that `rosterCatch` gave, when it answered first), or today's text for a step that could not be placed.
+ */
+function forkFailureText(a: RosterAgent | undefined): string {
+  return (a?.fork?.decision === 'ended' ? (a.fork.caughtText ?? a.lastReport) : undefined) ?? STEP_UNOWNED
 }
 
 /** What `$.agent.list()` said of one agent: not read (it threw), not listed, or listed with a type. */
 export type ListRead = { readonly isRead: false } | { readonly isRead: true; readonly isListed: false } | { readonly isRead: true; readonly isListed: true; readonly type: unknown }
 
-/** Why `nativeVerdict` refused (D1 fix round 1). */
-export type NotNative = 'roster' | 'routingUnread' | 'routingPool' | 'listUnread' | 'unlisted' | 'typeUnread' | 'typeUnknown' | 'ownerUnknown' | 'replyConflict'
+/** Why `nativeVerdict` refused (D1 fix round 1); `marked` and `markUnread`: what the pooled mark said beside it; `pooled`: the broker answered with the agent's row (A6b); `notSeen`: under "Pool", an agent this process did not see start (A6), or one whose id is kept as refused (F1). */
+export type NotNative = 'pooled' | 'marked' | 'markUnread' | 'notSeen' | 'roster' | 'routingUnread' | 'routingPool' | 'listUnread' | 'unlisted' | 'typeUnread' | 'typeUnknown' | 'ownerUnknown' | 'replyConflict'
 
 /** `nativeVerdict`'s answer. */
 export type NativeVerdict = { readonly isNative: true } | { readonly isNative: false; readonly why: NotNative }
@@ -4868,10 +5706,53 @@ export type NativeVerdict = { readonly isNative: true } | { readonly isNative: f
  * What a hand-on to native rests on (D1 fix round 1):
  * - `isMainLoop`: a step with no agent id on a turn no subagent started;
  * - `agentId`: the agent a resume or a step is for; none for a new spawn;
- * - `routing`: a spawn's own read of the routing choice, now; none for a step;
+ * - `routing`: a spawn's own read of the routing choice, now; none for a step. `noBroker`: that read's
+ *   one start showed that no broker runs (A6, R2);
+ * - `line`: the line of A6's table that sorted a new spawn (`NativeLine`); only the spawn hook's
+ *   `nativeRun` gives one. `resume`: the spawn hook's body asks for a resume, after its guards of a
+ *   pooled agent;
  * - `listed`: what `$.agent.list()` said of `agentId`, when it was read.
  */
-export type NativeEvidence = { readonly isMainLoop?: boolean; readonly agentId?: string; readonly routing?: 'native' | 'pool' | 'unread'; readonly listed?: ListRead }
+export type NativeEvidence = { readonly isMainLoop?: boolean; readonly agentId?: string; readonly routing?: 'native' | 'pool' | 'unread' | 'noBroker'; readonly line?: NativeLine | 'resume'; readonly listed?: ListRead }
+
+/** The lines of A6's table by which a new spawn that names no Roster type runs natively (design D2), and R17, F1's: a fork of a session that keeps no transcript. */
+export type NativeLine = 'R1' | 'R2' | 'R3' | 'R4' | 'R5' | 'R6' | 'R7' | 'R8' | 'R9' | 'R10' | 'R11' | 'R12' | 'R13' | 'R14' | 'R17'
+
+/** The toast of each line. R1 has none: with no extra account listed there is no quota to miss. A fork's R14 has its own words (`nativeRun`). */
+export const LINE_REASON: Readonly<Record<NativeLine, NativeReason | undefined>> = {
+  R1: undefined,
+  R2: 'noBroker',
+  R3: 'poolCannotStart',
+  R4: 'workflow',
+  R5: 'fork',
+  R6: 'teammate',
+  R7: 'custom',
+  R8: 'coreSwapOff',
+  R9: 'settingsUnread',
+  R10: 'policy',
+  R11: 'mode',
+  R12: 'sandboxUnchecked',
+  R13: 'sandboxOn',
+  R14: 'poolCannotStart',
+  R17: 'forkNoTranscript',
+}
+
+/** The line of each class the pool does not take (A6, R4 to R7); a fork's is that of one that is not the main conversation's (F1). */
+const CLASS_LINE: Readonly<Record<SpawnClass, NativeLine | undefined>> = { fork: 'R5', teammate: 'R6', workflow: 'R4', custom: 'R7', builtin: undefined }
+
+/**
+ * The line that a new spawn's read and its call alone give, before any check of the hook (A6, R1 to
+ * R7, in the design's order); undefined for a spawn that they do not stop. A fork of the main
+ * conversation goes on (F1): its transcript is asked for next.
+ */
+function lineOf(read: SpawnRead, take: { readonly class: SpawnClass }, e: AgentSpawnInput): NativeLine | undefined {
+  if (read.kind === 'noBroker') return 'R2'
+  if (read.kind !== 'pool') return undefined
+  if (read.claude === 'none') return 'R1'
+  if (read.claude === 'unusable') return 'R3'
+  if (isMainFork(e)) return undefined
+  return CLASS_LINE[take.class]
+}
 
 /** Whether `t` is an agent type this process knows to be native (`nativeTypes`); never a `subagent-roster:` type. */
 export function isKnownNative(t: unknown): boolean {
@@ -4882,41 +5763,70 @@ export function isKnownNative(t: unknown): boolean {
 function noteNativeType(t: unknown): void {
   if (typeof t !== 'string' || t === '' || t.length > 128 || t.startsWith('subagent-roster:')) return
   nativeTypes.add(t)
-  if (nativeTypes.size > MAX_REMEMBERED) nativeTypes.delete(nativeTypes.values().next().value as string)
+  if (nativeTypes.size <= MAX_REMEMBERED) return
+  for (const oldest of nativeTypes) {
+    if (oldest === FORK_TYPE) continue
+    nativeTypes.delete(oldest)
+    return
+  }
 }
 
 /**
  * Notes a native spawn's confirmed reply (D1 fix round 2, S1): the agent it names is native, and a
  * new spawn's reply also teaches its `type` (fix round 3, D2-18: a resume teaches no type). The spawn
- * hook and its `.catch` both call it. Returns the reply as it came: the engine takes no deny once
- * the spawn beneath has answered. The whole-branch fix (WB-1, D2-20): a resume was authorized for
+ * hook calls it. Returns the reply as it came: the engine takes no deny once the spawn beneath has
+ * answered. The whole-branch fix (WB-1, D2-20): a resume was authorized for
  * `resumed` alone, so a reply that names another agent marks nothing native; that agent is recorded
  * as a conflict (`replyConflicts`), and each of its steps is refused with the reason.
+ * F1: a fork is native until its turn's end (`noteNativeFork`). One whose step was refused for want of this
+ * reply stays refused: nothing is noted. `fork`: the spawn was a fork's, and the last turn of the resumed
+ * agent that was over at the hand-on.
  */
-export function nativeReplyOf<R extends { readonly agentId?: unknown }>(r: R, resumed: string | undefined, type: unknown): R {
+export function nativeReplyOf<R extends { readonly agentId?: unknown }>(r: R, resumed: string | undefined, type: unknown, fork?: { readonly isFork: boolean; readonly before: string | undefined }): R {
   if (resumed !== undefined && typeof r.agentId === 'string' && r.agentId !== resumed) {
-    if (!agents.has(r.agentId)) replyConflicts.add(r.agentId)
+    if (!agents.has(r.agentId)) {
+      replyConflicts.add(r.agentId)
+      wakePlaceWaits()
+    }
     return r
   }
   if (typeof r.agentId !== 'string' || agents.has(r.agentId)) return r
-  notRoster.add(r.agentId)
-  if (resumed === undefined) noteNativeType(type)
+  const isFork = fork?.isFork === true || type === FORK_TYPE || isRepliedFork(r.agentId)
+  // The reply of a new spawn that is no fork's shows that the id was no fork's either: it is refused no more.
+  if (!isFork && resumed === undefined) refusedForkIds.delete(r.agentId)
+  if (refusedForkIds.has(r.agentId)) return r
+  if (isFork) noteNativeFork(r.agentId, fork?.before, notRoster)
+  else notRoster.add(r.agentId)
+  if (resumed === undefined) {
+    spawnedNative.add(r.agentId)
+    noteNativeType(type)
+  }
+  // Its step may wait for a fork's reply, since it may have been that fork's (F1, design 8.3).
+  wakePlaceWaits()
   return r
 }
 
 /**
  * The one rule (D1, design 5.3; fix round 1): only a call or a step positively known to be native
  * runs natively. Every path from the mod's hooks to native goes through this function: the step
- * hook (through `rosterAgentOf`), the step's `.catch` (`rosterCatch`), the spawn hook's native
- * branch, and the spawn hook's `.catch`. Positive knowledge is one of:
+ * hook (through `whoseNow`), the step's `.catch` (`rosterCatch`) and the spawn hook's native
+ * branches. The spawn hook's `.catch` asks nothing here: it hands no call on (`caughtRefusal`).
+ * Positive knowledge is one of:
  * - the main loop's own step;
  * - for a spawn, a read of the routing choice made now that names native; a resume needs that and
  *   an owner known native;
+ * - for a new spawn, such a read that names Pool, with a line of A6's table that the pool cannot take
+ *   it by; or the certainty that no broker answers, with R2 (A6, "Mechanism" 4);
+ * - for a resume, such a read that names Pool, with `line: 'resume'` and an agent that a new native
+ *   spawn of this process answered with (`spawnedNative`): neither the list nor `notRoster` counts there,
+ *   since a broker of another build answers that it knows no such agent for a pooled one too (P-15);
  * - an agent this process itself recorded as native (`notRoster`: a spawn it handed to native, or
  *   one the list named with a known native type), or one the list names now with a type the mod
- *   knows is native (`isKnownNative`).
+ *   knows is native (`isKnownNative`). The caller reads the pooled mark beside the list: the list's
+ *   word counts only for an agent whose mark is read and not set (A6, WB-1).
  * An agent this process records as a Roster agent is never native, nor one a resume's reply named
- * in place of the agent it resumed (`replyConflicts`, WB-1). Anything else refuses: an
+ * in place of the agent it resumed (`replyConflicts`, WB-1), nor, at a resume, one whose id is kept as
+ * refused (`refusedForkIds`, F1). Anything else refuses: an
  * unread or Pool choice, a list that could not be read, an unlisted agent, a type that is not a
  * string, an unfamiliar type, no evidence at all.
  */
@@ -4924,12 +5834,22 @@ export function nativeVerdict(x: NativeEvidence): NativeVerdict {
   const no = (why: NotNative): NativeVerdict => ({ isNative: false, why })
   if (x.isMainLoop === true) return { isNative: true }
   if (x.routing === 'unread') return no('routingUnread')
-  if (x.routing === 'pool') return no('routingPool')
+  if (x.routing === 'pool') {
+    if (x.agentId === undefined) return x.line !== undefined && x.line !== 'R2' && x.line !== 'resume' ? { isNative: true } : no('routingPool')
+    // A6: the agent's own evidence below decides, for the hook's body alone.
+    if (x.line !== 'resume') return no('routingPool')
+  }
+  if (x.routing === 'noBroker') return x.agentId === undefined && x.line === 'R2' ? { isNative: true } : no('routingUnread')
   if (x.routing === 'native' && x.agentId === undefined) return { isNative: true }
   if (x.agentId === undefined) return no('ownerUnknown')
   if (agents.has(x.agentId)) return no('roster')
   if (replyConflicts.has(x.agentId)) return no('replyConflict')
+  if (x.routing === 'pool' && !spawnedNative.has(x.agentId)) return no('notSeen')
+  // F1: a message to an agent whose first step was refused for want of its spawn's reply (design, limit 14).
+  if (x.line === 'resume' && refusedForkIds.has(x.agentId)) return no('notSeen')
   if (notRoster.has(x.agentId)) return { isNative: true }
+  // F1: a fork leaves `notRoster` at its turn's end. A message to one that this process saw start goes on as before.
+  if (x.line === 'resume' && isRepliedFork(x.agentId) && spawnedNative.has(x.agentId)) return { isNative: true }
   const l = x.listed
   if (l === undefined) return no('ownerUnknown')
   if (!l.isRead) return no('listUnread')
@@ -5070,7 +5990,11 @@ function settleExposure(mine: Exposure | undefined, agentId: unknown): void {
   exposureMoved()
 }
 
-/** A claim that reached no hand-off (S-3): nothing was exposed. */
+/**
+ * Lets a claim go: one that reached no hand-off (S-3), so nothing was exposed; or a fork's, whose spawn
+ * was denied, threw or named no agent (F1, limit F2-7). No later step can be tied to a fork's claim, so
+ * it would be held for the life of the process.
+ */
 function dropExposure(mine: Exposure | undefined): void {
   if (mine === undefined || exposure !== mine) return
   exposure = undefined
@@ -5168,6 +6092,9 @@ export const JOIN_MISSING =
 /** A step's refusal for a verdict that is not native: its words, and the check it fails, if any. */
 function stepRefusalOf(why: NotNative, isFirst: boolean): Refused {
   if (why === 'replyConflict') return { refused: STEP_REPLY_OTHER, why: "a resume's reply named this agent in place of the one it resumed" }
+  if (why === 'pooled') return { refused: STEP_POOLED, why }
+  if (why === 'marked') return { refused: STEP_MARKED, why }
+  if (why === 'markUnread') return { refused: STEP_MARK_UNREAD, why }
   if (why === 'typeUnread') return { refused: isFirst ? STEP0_TYPE_UNREAD : `${STEP_UNOWNED} ${CORE_SWAP_OFF_TAIL}`, why: 'the agent list names a type in a form the mod does not read', fail: 'spawnBinding' }
   if (!isFirst) return { refused: STEP_UNOWNED, why }
   if (why === 'listUnread') return { refused: STEP0_LIST_UNREAD, why }
@@ -5185,7 +6112,9 @@ function spawnRefusalOf(why: NotNative, kind: string, resumed: string | undefine
   }
   if (why === 'routingUnread' || why === 'routingPool') return routingUnreadRefusal(kind)
   const a = resumed === undefined ? undefined : agents.get(resumed)
-  if (why === 'roster' && a !== undefined) return rosterResumeAs(kind, a.engine === 'claude' ? CLAUDE_TYPE : ROSTER_TYPE)
+  if (why === 'roster' && a !== undefined) return rosterResumeAs(kind, isPooledClaude(a) ? CLAUDE_TYPE : ROSTER_TYPE)
+  if (why === 'markUnread') return RESUME_MARK_UNREAD
+  if (why === 'notSeen') return RESUME_NOT_SEEN
   if (why === 'listUnread') return FOREIGN_UNRESOLVED
   return FOREIGN_UNOWNED
 }
@@ -5194,16 +6123,22 @@ function spawnRefusalOf(why: NotNative, kind: string, resumed: string | undefine
 // The step's registration `.catch`: constant, no `$` call, scoped to Roster agents.
 
 /**
- * Ends a Roster agent's failed step (a throw, a budget overrun) with `Codex turn failed:`, or a
- * Claude agent's `Turn failed:`, and a stop with no usage. It never calls `next(e)` for a Roster
- * agent, nor for an agent whose type the step was still reading (`unresolved`, Task 5f.3: it fails
- * closed); any other loop's step goes on.
+ * Ends a Roster agent's failed step (a throw, a budget overrun) with the failure text of issue #95
+ * (`followFailure`) and a stop with no usage. It also answers a refused step, and a step of an agent
+ * not known native: one this instance has no record of, or one whose type the step was still reading
+ * (`unresolved`, Task 5f.3: it fails closed). Only a native step goes on (in a worker each step is
+ * one), and only when `next.called` is not true. When it is true, this throws: the failure stands (N1).
  */
 export async function* rosterCatch(
   _$: unknown,
   e: TurnStepInput,
-  next: ((e: TurnStepInput) => AsyncGenerator<TurnStepChunk, TurnStepResult>) & { readonly error: { readonly kind: string; readonly message?: string } },
+  next: ((e: TurnStepInput) => AsyncGenerator<TurnStepChunk, TurnStepResult>) & { readonly called?: boolean; readonly error?: HookFailure },
 ): AsyncGenerator<TurnStepChunk, TurnStepResult> {
+  if (workerMark()) {
+    if (!next.called) return yield* next(e)
+    // In a worker the failed step stands: a second `next(e)` would run the stream again (`worker.ts`).
+    throw new Error(messageOf(next.error) ?? 'the step beneath failed')
+  }
   // D1 fix round 2 (D2-12): the step's owner is `stepOwnerOf`'s, so an id-less step of a turn an
   // agent owns is that agent's. A step refused before this throw keeps its refusal (`refusedSteps`,
   // written before the refusal's first await).
@@ -5214,12 +6149,23 @@ export async function* rosterCatch(
   const ownerId = owner.kind === 'agent' ? owner.agentId : undefined
   const known = ownerId === undefined ? undefined : agents.get(ownerId)
   const isUnresolved = known === undefined && ownerId !== undefined && unresolved.has(ownerId)
+  // F1 (design 8.3): a fork's start that is open ends here. Its time ran out and no create was posted: no
+  // worker is there, and the text says so, whatever the step had said. So does a step that was still waiting for its
+  // place while a fork that is to be served has no reply: its id is kept as refused.
+  if (known?.fork !== undefined) decideFork(known.fork, 'ended')
+  if (known === undefined && ownerId !== undefined && !notRoster.has(ownerId) && outstandingForks().served > 0 && isStepOpen(ownerId, e.turnId, e.index)) refusedForkIds.add(ownerId)
+  const isForkTimedOut = next.error?.kind === 'timeout' && e.index === 0 && known?.fork?.decision === 'ended' && known.fork.isPosted !== true
+  const isRefusedFork = known === undefined && ownerId !== undefined && refusedForkIds.has(ownerId)
   // D1 fix round 1: the one rule decides the hand-on: the main loop's step, or an agent recorded native.
-  if (refused === undefined && known === undefined && !isUnresolved && nativeVerdict(ownerEvidence(owner)).isNative) return yield* next(e)
-  const why =
-    next.error.kind === 'timeout'
-      ? `the step overran its hook budget${next.error.message === undefined ? '' : ` (${next.error.message})`}`
-      : `the step threw: ${next.error.message ?? 'no message'}`
+  if (refused === undefined && known === undefined && !isUnresolved && !isRefusedFork && nativeVerdict(ownerEvidence(owner)).isNative) {
+    // F1: a native fork's step goes on for its own turn alone, and never beside another arrival of it.
+    const isTaken = ownerId !== undefined && isNativeFork(ownerId) && (joinStep(ownerId, e.turnId, e.index).kind !== 'first' || !keepNative(ownerId, e.turnId, notRoster))
+    if (next.called || isTaken) throw new Error(messageOf(next.error) ?? 'the step beneath failed')
+    return yield* next(e)
+  }
+  // Its message is read once, and only for the two texts that hold it (A6, T8-3).
+  const message = refused === undefined && known === undefined ? messageOf(next.error) : undefined
+  const why = next.error?.kind === 'timeout' ? `the step overran its hook budget${message === undefined ? '' : ` (${message})`}` : `the step threw: ${message ?? 'no message'}`
   // A later step of an agent this process has no record of, whose type could not be read: never
   // handed to the stand-in model, never recorded (no broker call follows from it). D1 fix round 1:
   // so is a step of any other agent not known native.
@@ -5227,21 +6173,37 @@ export async function* rosterCatch(
   const a = known ?? newAgent(ownerId ?? '', undefined)
   const text = refused !== undefined
     ? refused
+    : isRefusedFork
+    ? forkFailureText(undefined)
     : isUnresolved
     ? `Codex turn failed: this Claude Code process has no record of this agent, and its type could not be read (${why}), so the step was not handed on. If it is a Codex agent another process started, this process cannot reach it; a new Agent spawn starts a fresh agent.`
+    : known !== undefined
+    ? isForkTimedOut ? FORK_TIMED_OUT : caughtFailure(known, next.error).final
     : `${wordsOf(a).failed} ${why}.`
   a.final = undefined
-  a.carrierCallId = undefined
+  clearCarrier(a)
+  // F1: the step's body may still run, and gives no leave then.
+  endForkCall(a)
   a.restart = undefined
   a.finalEmitted = true
+  // F1: nothing was said of the fork's start yet, so this is its failure text. The step's body may still run.
+  if (known?.fork?.decision === 'ended' && known.lastReport === undefined) known.fork.caughtText ??= text
   // The failure is the turn's report (Task 5h.A): under the hand-back contract it is handed back
   // here, so a failure never bounces; a later re-entry hands back this text, never a stale one.
   a.lastReport = text
+  a.goOnEnd = refused === undefined && known !== undefined && text.endsWith(GO_ON) ? text.length : undefined
   a.failedReason = undefined // an engine's error text: no reason (Task K4)
   a.handbackTries = (a.handbackTries ?? 0) + 1
   const out = a.handback === 'armed' ? handbackOf(e, a, text, text, null) : endOf(e, a, text, null)
+  const line = (c: TurnStepChunk) => bufferLine(eventLog, { t: 'chunk', agentId: a.agentId, turnId: e.turnId, step: e.index, chunk: c, caught: next.error?.kind })
+  if (ownerId !== undefined && (isRefusedFork || (known !== undefined && isForkAgent(known)))) {
+    // F1 (design 8.4): nothing is called once the first part is out.
+    for (const c of out.chunks) line(c)
+    answerCaught(ownerId, e.turnId, e.index, out)
+    return yield* replayStep(out)
+  }
   for (const c of out.chunks) {
-    bufferLine(eventLog, { t: 'chunk', agentId: a.agentId, turnId: e.turnId, step: e.index, chunk: c, caught: next.error.kind })
+    line(c)
     yield c
   }
   return out.result
@@ -5250,7 +6212,109 @@ export async function* rosterCatch(
 // ---------------------------------------------------------------------------------------------
 // Session start and hooks.
 
-/** Registers the carrier and the Roster type, only while `coreSwap` is on. */
+/** A type that Claude Code took only with no effort, and why it refused the number. */
+type Unmarked = { type: string; why: string }
+
+/**
+ * Registers a type with `NO_EFFORT_MARK` as its effort. When Claude Code refuses that, it is registered once
+ * more with no effort: the fallback. What the fallback throws goes to the caller. The type then stays as it
+ * was, and so does `noMark` (`NumberState`).
+ * - The number was taken: `noMark` is cleared, but only when `rev` is still what it was before the call. Else
+ *   a fallback was called or taken meanwhile, and nothing says which of the two definitions came last.
+ * - `rev` and `open` go up before the fallback's call, so that no agent is trusted while it is under way.
+ * - What a reply changes is changed at once, with no wait between: no spawn and no step sees a part of it.
+ */
+async function registerType($: EngineInterface, type: string, spec: Omit<Parameters<EngineInterface['agent']['register']>[0], 'effort'>): Promise<Unmarked | undefined> {
+  const n = numberStateOf(type)
+  const before = n.rev
+  let why: string
+  try {
+    await $.agent.register({ ...spec, effort: NO_EFFORT_MARK })
+    if (n.rev === before) n.noMark = false
+    return undefined
+  } catch (x) {
+    why = errorText(x)
+  }
+  n.rev++
+  n.open++
+  try {
+    await $.agent.register(spec)
+  } catch (x) {
+    n.open--
+    throw x
+  }
+  n.open--
+  n.rev++
+  n.noMark = true
+  return { type, why }
+}
+
+/** Registers the `subagent-roster:codex` type (`registerType`). */
+async function registerCodexType($: EngineInterface): Promise<Unmarked | undefined> {
+  return registerType($, ROSTER_TYPE, {
+    name: AGENT_NAME,
+    description: [
+      'Runs the task on a Codex agent (OpenAI Codex, the logged-in account) instead of a Claude model: commands, file edits, Codex sub-agents. Use when the person asks for Codex.',
+      "It runs on the person's ChatGPT sign-in, on GPT models: a request for ChatGPT or GPT is a request for this agent.",
+    ].join(' '),
+    prompt: AGENT_PROMPT,
+    tools: [CARRIER, APPROVE],
+    model: STAND_IN_MODEL,
+    maxTurns: MAX_TURNS,
+    omitClaudeMd: true,
+  })
+}
+
+/** Registers the `subagent-roster:claude` type (`registerType`). */
+async function registerClaudeType($: EngineInterface): Promise<Unmarked | undefined> {
+  return registerType($, CLAUDE_TYPE, {
+    name: CLAUDE_AGENT_NAME,
+    description: CLAUDE_DESCRIPTION,
+    prompt: CLAUDE_AGENT_PROMPT,
+    tools: [CLAUDE_CARRIER],
+    model: STAND_IN_MODEL,
+    maxTurns: CLAUDE_MAX_TURNS,
+    omitClaudeMd: true,
+  })
+}
+
+/** The notice of these types, whose number Claude Code refused; none for no type. A person reads it. */
+function noMarkNotice(types: readonly string[]): string | undefined {
+  const [isCodex, isClaude] = [types.includes(ROSTER_TYPE), types.includes(CLAUDE_TYPE)]
+  if (isCodex && isClaude) return "Subagent Roster: the `effort` that a Workflow's script names for subagent-roster:codex and subagent-roster:claude agents cannot be read on this Claude Code version, so it is not used. For a Codex agent, write [codex-effort: LEVEL] on the prompt's first line."
+  if (isCodex) return "Subagent Roster: the `effort` that a Workflow's script names for subagent-roster:codex agents cannot be read on this Claude Code version, so it is not used. Write [codex-effort: LEVEL] on the prompt's first line."
+  if (isClaude) return "Subagent Roster: the `effort` that a Workflow's script names for subagent-roster:claude agents cannot be read on this Claude Code version, so it is not used. Such an agent runs at its model's default effort."
+  return undefined
+}
+
+/**
+ * Tells the event log, with Claude Code's reason, which types a start registered with no number, and the
+ * person those of them that still may have none. Another start can have registered a type with its number
+ * meanwhile. So that is read after the last wait, right before the toast. Never throws.
+ */
+async function tellNoMark($: EngineInterface, unmarked: readonly Unmarked[]): Promise<void> {
+  if (unmarked.length === 0) return
+  await writeLine($, eventLog, { t: 'effortMark', refused: unmarked }).catch(() => undefined)
+  try {
+    const surfaces = await toastSurfaces($)
+    const notice = noMarkNotice(unmarked.map((u) => u.type).filter((type) => numberStateOf(type).noMark))
+    if (notice !== undefined) $.ui.toast(toastText(notice, surfaces), { timeoutMs: CHANGE_TOAST_MS })
+  } catch {
+    // Telling never fails the start.
+  }
+}
+
+/**
+ * The two Roster agent types in a worker, where each is refused at its spawn (A3b; `worker.ts`). Each
+ * by itself: a type that is not registered cannot be asked for, and says nothing of the other. It tells
+ * nothing of a refused number, since no agent starts here. Never throws.
+ */
+export async function registerRosterTypes($: EngineInterface): Promise<void> {
+  await registerCodexType($).catch(() => undefined)
+  await registerClaudeType($).catch(() => undefined)
+}
+
+/** Registers the carriers and the Roster types, only while `coreSwap` is on. */
 export async function startRoster($: EngineInterface, options: Options): Promise<void> {
   configureLog(eventLog, options.eventLog)
   // The instance line's session id and cwd (Task 5f.2), read before anything is logged.
@@ -5270,35 +6334,24 @@ export async function startRoster($: EngineInterface, options: Options): Promise
     inputSchema: APPROVE_SCHEMA,
     isDeferred: false,
   })
-  await $.agent.register({
-    name: AGENT_NAME,
-    description: [
-      'Runs the task on a Codex agent (OpenAI Codex, the logged-in account) instead of a Claude model: commands, file edits, Codex sub-agents. Use when the person asks for Codex.',
-      "It runs on the person's ChatGPT sign-in, on GPT models: a request for ChatGPT or GPT is a request for this agent.",
-    ].join(' '),
-    prompt: AGENT_PROMPT,
-    tools: [CARRIER, APPROVE],
-    model: STAND_IN_MODEL,
-    maxTurns: MAX_TURNS,
-    omitClaudeMd: true,
-  })
-  // The `subagent-roster:claude` type (decision 0008 §5 (a)): its own carrier, and no approve tool,
-  // since a Claude worker asks nothing.
-  await $.tool.register({
-    name: CLAUDE_CARRIER_NAME,
-    description: "Internal to Subagent Roster agents: follows the agent's worker. Only the mod calls it; never call it yourself.",
-    inputSchema: { type: 'object', properties: {}, additionalProperties: false },
-    isDeferred: false,
-  })
-  await $.agent.register({
-    name: CLAUDE_AGENT_NAME,
-    description: CLAUDE_DESCRIPTION,
-    prompt: CLAUDE_AGENT_PROMPT,
-    tools: [CLAUDE_CARRIER],
-    model: STAND_IN_MODEL,
-    maxTurns: CLAUDE_MAX_TURNS,
-    omitClaudeMd: true,
-  })
+  const unmarked: Unmarked[] = []
+  try {
+    const codex = await registerCodexType($)
+    if (codex !== undefined) unmarked.push(codex)
+    // The `subagent-roster:claude` type (decision 0008 §5 (a)): its own carrier, and no approve tool,
+    // since a Claude worker asks nothing.
+    await $.tool.register({
+      name: CLAUDE_CARRIER_NAME,
+      description: "Internal to Subagent Roster agents: follows the agent's worker. Only the mod calls it; never call it yourself.",
+      inputSchema: { type: 'object', properties: {}, additionalProperties: false },
+      isDeferred: false,
+    })
+    const claude = await registerClaudeType($)
+    if (claude !== undefined) unmarked.push(claude)
+  } finally {
+    // Also when a registration ended the start: a type that was registered before it is still told.
+    await tellNoMark($, unmarked)
+  }
   // Way H (pane P6, owner item 353): the Codex model names for the Agent tool's description, read
   // detached: the broker may start each enabled account's app-server to read its list, and the
   // session's start never waits for that. The first request is normally sent after it lands; one
@@ -5335,72 +6388,286 @@ async function listedType($: Pick<EngineInterface, 'agent'>, id: string): Promis
   }
 }
 
-/** What `rosterAgentOf` hands back for a later step of a listed Roster agent this process has no record of. */
-type Reloaded = { reloaded: true; isClaude: boolean }
-
-/** What `rosterAgentOf` hands back for a step 0 it cannot tell (D1, design 5.3): refused, never handed on. */
+/** A step 0 that the mod cannot tell (D1, design 5.3): refused, never handed on. */
 type Refused = { refused: string; why: string; fail?: CoreSwapCheck }
 
-/**
- * Finds the Roster agent a step belongs to; binds a new agent whose spawn has not resolved yet.
- * `reloaded`: a later step of a Roster agent this process has no record of (a mod reload mid-turn,
- * row 118; Task 5f.3), which is never recorded and never handed to the stand-in model. Its type is
- * read with `$.agent.list()` while the id is `unresolved`, so a throw fails closed in `rosterCatch`.
- * `isClaude`: it is listed with the Claude type, so its answer takes a Claude agent's words
- * (claude-pool step 5, Task 3, B1).
- */
-async function rosterAgentOf($: EngineInterface, e: TurnStepInput, text: string | null | undefined): Promise<RosterAgent | Reloaded | Refused | NativeVerdict> {
-  const id = e.agentId
-  // D1 fix round 1: every answer that hands the step on is `nativeVerdict`'s. Fix round 2: an id-less
-  // step's owner is `stepOwnerOf`'s; only the main loop, or an unseen turn, is the main loop's.
-  if (id === undefined) return nativeVerdict(ownerEvidence(stepOwnerOf(e)))
-  // A record of a Roster agent wins over any native mark (D2-2).
-  const known = agents.get(id)
-  if (known !== undefined) return known
-  if (notRoster.has(id)) return nativeVerdict({ agentId: id })
-  if (e.index !== 0) {
-    // A list that throws is the step's own throw: its `.catch` refuses it while the id is unresolved
-    // (`rosterCatch`), never handing it on.
-    unresolved.add(id)
-    const later = (await $.agent.list()).find((x) => x.id === id)
-    if (isRosterType(later?.type)) return { reloaded: true, isClaude: later?.type === CLAUDE_TYPE }
-    unresolved.delete(id)
-    // Not a Roster agent: handed on only when the list names a type known native (D1 fix round 1,
-    // D2-4); the agent is then remembered as native.
-    const v = nativeVerdict({ agentId: id, listed: later === undefined ? { isRead: true, isListed: false } : { isRead: true, isListed: true, type: later.type } })
-    if (!v.isNative) return stepRefusalOf(v.why, false)
-    notRoster.add(id)
-    return v
-  }
-  // D1 (design 5.3): step 0's first list lookup. While it runs the id is `unresolved`, so an overrun
-  // of the hook's budget fails closed in `rosterCatch`; a throw, a missing entry and a type that is
-  // not a string are refused here. None of them is handed to the stand-in model.
-  let info: Awaited<ReturnType<EngineInterface['agent']['list']>>[number] | undefined
-  let isListRead = true
-  unresolved.add(id)
+/** How long a step of an agent with no record waits for its reads and the broker's answer (A6b): under the step hook's 10 s budget. */
+export const STEP_DECIDE_MS = 6_000
+
+/** How long the last list read of a step that waited for a fork's reply may take (F1, design 8.3), after `STEP_DECIDE_MS`. */
+export const STEP_LAST_LIST_MS = 1_000
+
+/** What the race of the question and the bound gave. `row`: an object that is not `null`. `none`: `null`. `noAnswer`: `'down'`, the bound, and any other value. */
+export function stepAnswerOf(x: unknown): 'row' | 'none' | 'noAnswer' {
+  if (x === null) return 'none'
+  return typeof x === 'object' ? 'row' : 'noAnswer'
+}
+
+/** What `boundOf`'s sleep gives: no answer of the broker, and no list of surfaces, equals it. */
+const BOUND = Symbol('the bound of a step')
+
+/** The one bound of a step's reads, of its question (A6b) and of its wait for a fork's reply (F1). A sleep that fails counts as the bound come. Never rejects. */
+async function boundOf($: EngineInterface, ms: number = STEP_DECIDE_MS): Promise<typeof BOUND> {
   try {
-    info = (await $.agent.list()).find((x) => x.id === id)
+    await $.clock.sleep(ms)
   } catch {
-    isListRead = false
-  } finally {
-    unresolved.delete(id)
+    // No clock, so no wait.
   }
-  // P6 fix 3 (finding 1): the spawn's reply may have come during the list read. It named this
-  // agent, so its record is this agent's own, whole: the step takes nothing else.
-  const replied = agents.get(id)
-  if (replied !== undefined) {
-    noteCoreSwapCheck('spawnBinding', 'checked', "a step 0 bound to its spawn by the agent id the spawn's reply named")
-    return replied
+  return BOUND
+}
+
+/**
+ * What a step of an agent with no record reads with. `generation`: the session its hook began in. `shown`: the
+ * read of the surfaces for the toast, under the step's bound. `isFirst`: it is a step 0.
+ */
+type StepAsk = { readonly options: Options; readonly shown: Promise<readonly string[] | typeof BOUND | undefined>; readonly isFirst: boolean }
+
+type AgentEntry = Awaited<ReturnType<EngineInterface['agent']['list']>>[number]
+
+/**
+ * What a step has read of its agent so far (F1, design 8.3). `entry`: the agent's place in the list that
+ * `listed` tells of. `marking`: the mark's read, begun beside the list's. `last`: the last list result from
+ * before a wait, for a later read that fails. `surfaces`: read only for the toast of a question with no answer.
+ */
+type WhoseRead = {
+  /** A tool call's: `every` reads as the guard did before F1, `listed` first asks whether the list names a fork. A step's has none. */
+  readonly call?: 'every' | 'listed'
+  mark?: PooledMark
+  broker?: ReturnType<typeof stepAnswerOf>
+  listed?: ListRead
+  entry?: AgentEntry
+  marking?: Promise<PooledMark>
+  last?: { readonly listed: ListRead; readonly entry: AgentEntry | undefined }
+  surfaces?: readonly string[]
+}
+
+/** Whose agent a step or a tool call belongs to (`whoseNow`). */
+type Whose =
+  /** A record of this instance; a fork's goes by its decision. */
+  | { readonly kind: 'agent'; readonly agent: RosterAgent }
+  /** An id that is kept as refused (`refusedForkIds`). */
+  | { readonly kind: 'refusedId' }
+  | { readonly kind: 'native' }
+  /** The mark, or the broker's row, says that a pooled account has the agent; or the mark cannot be read. */
+  | { readonly kind: 'protected'; readonly why: 'marked' | 'markUnread' | 'pooled' }
+  /** It may be the agent of a fork's spawn that has no reply yet. */
+  | { readonly kind: 'notPlaced'; readonly isListed: boolean }
+  /** The list names a Roster type, and there is no record: `rosterAgentOf` binds a step 0 by its text. */
+  | { readonly kind: 'rosterType' }
+  /** Today's list rule refuses it. */
+  | { readonly kind: 'refusedByList'; readonly refused: Refused }
+  /** One read is missing. */
+  | { readonly kind: 'more'; readonly need: 'mark' | 'broker' | 'list' }
+
+/** Whether the list names the agent with a type that is no fork's. */
+function isListedOther(l: ListRead | undefined): boolean {
+  return l?.isRead === true && l.isListed && l.type !== FORK_TYPE
+}
+
+/** Whether the list names the agent as a fork. */
+function isListedFork(l: ListRead | undefined): boolean {
+  return l?.isRead === true && l.isListed && l.type === FORK_TYPE
+}
+
+/**
+ * Whose agent a step or a tool call belongs to (F1, design 8.3, the function's second part). It waits for nothing, and
+ * each call starts at the first point, so what became known since the last one counts. The caller acts on
+ * the answer in the same synchronous step, or asks again.
+ * 1. What this instance knows: a record; an id that was refused; a fork that is native for its turn.
+ * 2. A6b's rules, for any other agent: the broker's row, as this step read it, stands before a native
+ *    reply, and before another step of the agent that went on at its bound.
+ * 3. The list, and the mark that is read beside it: a Roster type needs neither the mark nor the broker. A
+ *    list that proves no native agent refuses the step before the mark, as before F1, and asks nothing more. While a fork's
+ *    spawn has no reply, an agent that is not listed goes on to the next points.
+ * 4. The mark: Claude Code may have restored a pooled agent with no spawn, and it then lists it with a
+ *    native type (A6, WB-1). Then the broker (A6b).
+ * 5. Only then the outstanding forks: one of them may be this agent.
+ * A tool call goes by the first point, then by its own reads (`whoseCall`).
+ */
+function whoseNow(id: string, read: WhoseRead, isFirst: boolean): Whose {
+  const agent = agents.get(id)
+  if (agent !== undefined) {
+    // A tool call of an agent that is no fork goes on by the reads that it began before the record came, as before F1.
+    const isBegun = read.call !== undefined && (read.mark !== undefined || read.listed !== undefined)
+    return isBegun && !isForkAgent(agent) ? whoseCall(id, read) : { kind: 'agent', agent }
   }
-  // D1 fix round 1: anything but a Roster type is handed on only when the list names a type known
-  // native (D2-3); an unread list, an unlisted agent, a type that is not a string and an
-  // unfamiliar type are refused.
-  if (!isListRead || info === undefined || !isRosterType(info.type)) {
-    const v = nativeVerdict({ agentId: id, listed: !isListRead ? { isRead: false } : info === undefined ? { isRead: true, isListed: false } : { isRead: true, isListed: true, type: info.type } })
-    if (!v.isNative) return stepRefusalOf(v.why, true)
-    notRoster.add(id)
-    return v
+  if (refusedForkIds.has(id)) return { kind: 'refusedId' }
+  if (isNativeFork(id)) return { kind: 'native' }
+  if (read.call !== undefined) return whoseCall(id, read)
+  if (read.broker === 'row') return { kind: 'protected', why: 'pooled' }
+  if (replyConflicts.has(id)) return { kind: 'refusedByList', refused: stepRefusalOf('replyConflict', isFirst) }
+  if (notRoster.has(id)) return { kind: 'native' }
+  const l = read.listed
+  if (l === undefined) return { kind: 'more', need: 'list' }
+  if (l.isRead && l.isListed && isRosterType(l.type)) return { kind: 'rosterType' }
+  if (l.isRead && read.mark === undefined) return { kind: 'more', need: 'mark' }
+  const v = nativeVerdict({ agentId: id, listed: l })
+  const forks = outstandingForks()
+  const mayBeFork = l.isRead && !isListedOther(l) && forks.served + forks.native > 0
+  if (!v.isNative && !mayBeFork) return { kind: 'refusedByList', refused: stepRefusalOf(v.why, isFirst) }
+  if (read.mark !== 'unmarked') return { kind: 'protected', why: read.mark === 'marked' ? 'marked' : 'markUnread' }
+  if (read.broker === undefined) return { kind: 'more', need: 'broker' }
+  if (mayBeFork) return { kind: 'notPlaced', isListed: l.isListed }
+  return v.isNative ? { kind: 'native' } : { kind: 'refusedByList', refused: stepRefusalOf(v.why, isFirst) }
+}
+
+/**
+ * `whoseNow` for a tool call of an agent that nothing here binds: the guard's own rules from before F1, in their
+ * order. The mark; the list; the broker's kept answer; and a mark that cannot be read, but for an agent that a new
+ * native spawn of this process started. Only what the list says of a marked agent is read beside them, since a
+ * fork gets its own text. One that may be an outstanding fork is handed on: its step was handed on, or none ran.
+ * `listed`: the call gets the same answer whatever else is read, unless the list names a fork.
+ */
+function whoseCall(id: string, read: WhoseRead): Whose {
+  const l = read.listed
+  if (read.call === 'listed') {
+    if (l === undefined) return { kind: 'more', need: 'list' }
+    if (!isListedFork(l)) return { kind: 'native' }
   }
+  if (read.mark === undefined) return { kind: 'more', need: 'mark' }
+  if (l === undefined) return { kind: 'more', need: 'list' }
+  if (read.mark === 'marked') return { kind: 'protected', why: 'marked' }
+  if (l.isRead && l.isListed && l.type === CLAUDE_TYPE) return { kind: 'protected', why: 'pooled' }
+  if (read.broker === undefined) return { kind: 'more', need: 'broker' }
+  if (read.broker === 'row') return { kind: 'protected', why: 'pooled' }
+  return read.mark === 'unreadable' && !spawnedNative.has(id) && !agents.has(id) ? { kind: 'protected', why: 'markUnread' } : { kind: 'native' }
+}
+
+/** Gets the one thing that `whoseCall` named, into `read`: the first part for a tool call. Never throws. */
+async function readCall($: EngineInterface, id: string, read: WhoseRead, need: 'mark' | 'broker' | 'list', options: Options): Promise<void> {
+  if (need === 'list') read.listed = await listRead($, id)
+  else if (need === 'broker') read.broker = isKnownClaude(await knownClaude($, options, id, true)) ? 'row' : 'none'
+  else {
+    read.mark = await readPooledMark($, id)
+    // The list is still to be read for its text. A throw meanwhile hands nothing on. The text of an earlier check stays.
+    if (read.mark === 'marked' && !agents.has(id) && !isNativeFork(id) && !heldCalls.has(id)) heldCalls.set(id, RERUN_DENY)
+  }
+}
+
+/**
+ * The agents with no record that are a pooled account's by their mark or by the broker, each with the text that
+ * the guard's `.catch` denies its calls with. A mark that cannot be read is not kept: the next call reads again.
+ */
+const heldCalls = new Map<string, string>()
+
+/** Notes a fork that a step or a tool call found to be a pooled account's (`heldCalls`). */
+function keepHeldFork(id: string, why: 'marked' | 'markUnread' | 'pooled', read: WhoseRead): void {
+  if (why !== 'markUnread' && isListedFork(read.listed)) heldCalls.set(id, FORK_DENY)
+}
+
+type CheckDenied = { decision: 'deny'; reason: string }
+
+/** Denies a fork's own tool call (9.3). Nothing is parked, and nothing is waited for. */
+function denyForkCall($: EngineInterface, e: { readonly tool?: unknown; readonly agentId?: string }, why: string): CheckDenied {
+  void writeLine($, eventLog, { t: 'forkDeny', agentId: e.agentId ?? null, tool: typeof e.tool === 'string' ? e.tool : null, why })
+  return { decision: 'deny', reason: FORK_DENY }
+}
+
+/** Denies a call of a pooled agent that this process has no record of, as before F1. A mark that cannot be read parks nothing and keeps nothing. */
+async function denyPooledCall($: EngineInterface, options: Options, e: { readonly tool?: unknown }, id: string, why: 'marked' | 'markUnread' | 'pooled'): Promise<CheckDenied> {
+  if (why !== 'markUnread') parkPooledOnce($, options, id)
+  await writeLine($, eventLog, { t: why === 'markUnread' ? 'markUnreadDeny' : 'pooledDeny', agentId: id, tool: e.tool })
+  return { decision: 'deny', reason: why === 'markUnread' ? TOOL_MARK_UNREAD : RERUN_DENY }
+}
+
+/**
+ * The tool guard (F1; design 8.3, "The tool guard", and 8.4): what a `tool.check` hook answers for a call inside an
+ * agent. It asks whose the call is, and acts in the same synchronous step; after each await it asks again.
+ * - A fork that the pool has runs no tool in this process, which is the main session's: only its pending carrier
+ *   call is allowed, by the tool's name and the call's id, once. Any other call is denied.
+ * - A native fork, and every other agent, gets `asToday`: the hook's answer from before F1, the hand-on included.
+ * - An agent with no record that a pooled account has: a fork is denied with its own text. For another one the
+ *   guard (`every`) denies with today's text, and a carrier's check (`listed`) answers as it did.
+ */
+async function checkCall<R>($: EngineInterface, e: { readonly tool?: unknown; readonly tool_use_id?: string; readonly agentId?: string }, options: Options, call: 'every' | 'listed', asToday: () => R | Promise<R>): Promise<R | CheckDenied | { decision: 'allow' }> {
+  const id = e.agentId
+  if (id === undefined) return asToday()
+  const read: WhoseRead = { call }
+  for (;;) {
+    const w = whoseNow(id, read, false)
+    if (w.kind === 'more') {
+      await readCall($, id, read, w.need, options)
+      continue
+    }
+    if (w.kind === 'agent' && isForkCall(w.agent)) {
+      if (isForkServed(w.agent) && e.tool === CLAUDE_CARRIER && takeCheck(w.agent, e.tool_use_id)) return { decision: 'allow' }
+      return denyForkCall($, e, w.agent.fork?.decision ?? 'claimed')
+    }
+    if (w.kind === 'refusedId') return denyForkCall($, e, 'refusedId')
+    if (w.kind === 'protected') {
+      keepHeldFork(id, w.why, read)
+      if (isListedFork(read.listed)) return denyForkCall($, e, w.why)
+      if (call === 'every') return denyPooledCall($, options, e, id, w.why)
+    }
+    return asToday()
+  }
+}
+
+/** Whether a check that threw is a fork's that hands nothing on (`checkCall`'s rule, by what is known in this step). */
+function isCaughtFork(id: string | undefined): boolean {
+  if (id === undefined) return false
+  const a = agents.get(id)
+  if (a !== undefined) return isForkCall(a)
+  return refusedForkIds.has(id) || (!isNativeFork(id) && heldCalls.get(id) === FORK_DENY)
+}
+
+/** Why the guard's `.catch` denies the call; undefined: it goes on as before F1. */
+function caughtDeny(id: string | undefined): string | undefined {
+  if (isCaughtFork(id)) return FORK_DENY
+  return hasRefusedPooled(id) || (id !== undefined && !agents.has(id) && !isNativeFork(id) && heldCalls.has(id)) ? RERUN_DENY : undefined
+}
+
+/** The agent's place in `$.agent.list()`. Throws as the list does. */
+async function listEntry($: Pick<EngineInterface, 'agent'>, id: string): Promise<Pick<WhoseRead, 'listed' | 'entry'>> {
+  const entry = (await $.agent.list()).find((x) => x.id === id)
+  return { entry, listed: entry === undefined ? { isRead: true, isListed: false } : { isRead: true, isListed: true, type: entry.type } }
+}
+
+/**
+ * Gets the one thing that `whoseNow` named (F1, design 8.3, the function's first part), into `read`.
+ * - `list`: the mark's read begins with it. While they run the id is `unresolved`, so a throw or an overrun
+ *   fails closed in `rosterCatch`. A list that throws refuses a step 0 (D1, design 5.3); at a later step it is
+ *   the step's own throw. After a wait the last result stands in its place.
+ * - `broker`: the question of a step (A6b), raced against `bound`. A row or a "no record" that is kept for
+ *   the agent answers it, the tool guard's too; a kept failed start does not, and the step leaves none behind
+ *   (`knownClaude`, `'step'`). It stands first in the race, so that a kept answer wins over a bound that has
+ *   come.
+ */
+async function whoseRead($: EngineInterface, id: string, read: WhoseRead, need: 'mark' | 'broker' | 'list', ask: StepAsk, bound: Promise<typeof BOUND>): Promise<void> {
+  if (need === 'list') {
+    unresolved.add(id)
+    read.marking = readPooledMark($, id)
+    try {
+      Object.assign(read, await listEntry($, id))
+    } catch (x) {
+      if (read.last === undefined && !ask.isFirst) throw x
+      Object.assign(read, read.last ?? { listed: { isRead: false } })
+    }
+    return
+  }
+  if (need === 'mark') {
+    read.mark = await (read.marking ?? readPooledMark($, id))
+    return
+  }
+  const answer = stepAnswerOf(await Promise.race([knownClaude($, ask.options, id, 'step'), bound]))
+  if (answer === 'noAnswer') {
+    const surfaces = await ask.shown
+    if (surfaces !== BOUND) read.surfaces = surfaces
+  }
+  read.broker = answer
+}
+
+/** The last list read of a step that waited for a fork's reply (F1). It has a bound of its own; one that fails, or comes later, changes nothing. */
+async function readLastList($: EngineInterface, id: string, read: WhoseRead): Promise<void> {
+  const got = await Promise.race([listEntry($, id).catch(() => undefined), boundOf($, STEP_LAST_LIST_MS)])
+  if (got !== BOUND && got !== undefined) Object.assign(read, got)
+}
+
+/**
+ * Binds the step 0 of an agent that the list names with a Roster type, and that has no record: its spawn's
+ * reply has not come yet (`info`, its place in the list). It always makes the record.
+ */
+async function rosterAgentOf($: EngineInterface, id: string, info: AgentEntry, text: string | null | undefined): Promise<void> {
   // `text`: this turn's text, which step zero took (`takeTurnText`) before any await; `null`, a
   // text a terminal end removed: it matches no record.
   // A step-0 agent pairs only with a pending spawn of its own engine (decision 0008 §5 (a)), so a
@@ -5538,7 +6805,6 @@ async function rosterAgentOf($: EngineInterface, e: TurnStepInput, text: string 
   if (holdsRow(a)) rowRuns($, id)
   // The line under the Agent row (desktop plan, Task K1): its spawn time and timer, for an agent spawned here.
   if (a.pending !== undefined) lineStarts($, a)
-  return a
 }
 
 /** What a carrier's `tool.call` results read: the Codex carrier's, or the Claude carrier's. */
@@ -5568,16 +6834,28 @@ function checkCarrier($: EngineInterface, e: { tool?: unknown; tool_use_id?: str
  */
 async function serveCarrier(
   $: EngineInterface,
-  e: { tool_use_id: string; agentId?: string },
+  e: { tool: string; tool_use_id: string; agentId?: string },
   next: { signal: AbortSignal },
   options: Options,
   outside: string,
   result: CarrierResult,
 ): Promise<{ deny: string } | { result: string }> {
-  const a = e.agentId === undefined ? undefined : agents.get(e.agentId)
-  if (a === undefined || a.carrierCallId === undefined || e.tool_use_id !== a.carrierCallId) {
-    return { deny: outside }
-  }
+  const w = e.agentId === undefined ? undefined : whoseNow(e.agentId, {}, false)
+  if (w?.kind !== 'agent' || w.agent.carrierCallId === undefined || e.tool_use_id !== w.agent.carrierCallId) return { deny: outside }
+  // F1: a fork's one run is the Claude carrier's own, and only while a worker has its task.
+  if (isForkAgent(w.agent) && !(isForkServed(w.agent) && e.tool === CLAUDE_CARRIER)) return { deny: outside }
+  return runCarrier($, w.agent, e, next, options, result)
+}
+
+/** Runs the agent's pending carrier call: it takes the leave for the run first. */
+async function runCarrier(
+  $: EngineInterface,
+  a: RosterAgent,
+  e: { tool_use_id: string },
+  next: { signal: AbortSignal },
+  options: Options,
+  result: CarrierResult,
+): Promise<{ result: string }> {
   a.carrierCallId = undefined
   // Aborted already: no new poll (Task 3).
   if (next.signal.aborted) return { result: result.aborted }
@@ -5585,6 +6863,8 @@ async function serveCarrier(
   // model yet (one queued behind another: the Task 2g re-review's O1) is given now, with no poll.
   const held = a.approvals[0]
   const isHandOff = held !== undefined && a.final === undefined && usesModelStep(a) && a.relayInput?.approvalId !== held.req.approvalId
+  /** The tool's result once the wait threw. */
+  let failed: string | undefined
   if (!isHandOff) {
     // The row an account line read during this call is drawn on (claude-pool step 2, Task 5).
     a.servingCallId = e.tool_use_id
@@ -5593,7 +6873,9 @@ async function serveCarrier(
     try {
       await carry($, a, options, STAND_IN_MODEL, next.signal)
     } catch (x) {
-      a.final ??= { text: `${wordsOf(a).failed} ${result.failed}: ${errorText(x)}`, usage: null }
+      const failure = followFailure(a, 'throw', x)
+      a.final ??= { text: failure.final, usage: null, isFollowFailure: true }
+      failed = failure.result
     } finally {
       a.servingCallId = undefined
       // A turn that ended or failed for good holds no tool redraw (claude-pool step 4, T2).
@@ -5613,14 +6895,20 @@ async function serveCarrier(
     await logCarrier($, a, q.req, input, lines.length, !isHandOff)
     return { result: carrierText(lines, input) }
   }
-  return { result: result.followed }
+  // The log was written since the failure: the words on how to go on are looked at again (A6, T8-2).
+  return { result: failed === undefined ? result.followed : withGoOn(a, failed, failed.endsWith(GO_ON) ? failed.length : undefined).text }
 }
 
-/** A carrier call whose hook threw: the turn's final says so, and the call answers `result.failed`. */
-function failCarrier(e: { agentId?: string }, result: CarrierResult): { result: string } {
+/**
+ * A carrier call whose hook threw or was ended for its time: the turn's final and the call's result
+ * say so (issue #95). For no agent of this process the call answers `result.failed`.
+ */
+function failCarrier(e: { agentId?: string }, error: HookFailure | undefined, result: CarrierResult): { result: string } {
   const a = e.agentId === undefined ? undefined : agents.get(e.agentId)
-  if (a !== undefined) a.final ??= { text: `${wordsOf(a).failed} ${result.failed}.`, usage: null }
-  return { result: result.failed }
+  if (a === undefined) return { result: result.failed }
+  const failure = caughtFailure(a, error)
+  a.final ??= { text: failure.final, usage: null, isFollowFailure: true }
+  return { result: failure.result }
 }
 
 // ---- "The wake as native" (step 2's last task) ----------------------------------------------
@@ -5877,9 +7165,9 @@ async function* wokenStep($: EngineInterface, e: TurnStepInput, a: RosterAgent, 
  * `turn/ended`, at most one poll; then it posts the turn's `StartTurn` again (after a park, as
  * `resumeStep` does), and waits again while the answer is `self-turn-active`, until `WAKE_HOLD_MS`
  * after the first refusal. Any other answer ends the wait: the started turn is followed from the
- * next carrier call, and a refusal is the turn's final.
+ * next carrier call, and a refusal is the turn's final. `wait`: the poll's length, in seconds.
  */
-export async function selfTurnWait($: EngineInterface, a: RosterAgent, link: BrokerLink, signal: AbortSignal): Promise<void> {
+export async function selfTurnWait($: EngineInterface, a: RosterAgent, link: BrokerLink, signal: AbortSignal, wait: number = POLL_WAIT_S): Promise<void> {
   const held = a.selfWait!
   // Fix round 6 (T8-21): the step that owns the carrier at this flow's entry. A new step installs its
   // signal before its step zero clears the old slot, so only this tells a newer owner at the cut.
@@ -5888,7 +7176,7 @@ export async function selfTurnWait($: EngineInterface, a: RosterAgent, link: Bro
   const running = st.kind === 'ok' && st.body.status === 'active' ? (st.body.turnId ?? undefined) : undefined
   if (running !== undefined) {
     const after = held.cursor
-    const r = await untilAborted(callAgent<AgentEventsPage>($, link, 'GET', `/agents/${a.brokerId}/events?after=${after}&wait=${POLL_WAIT_S}`, undefined, a.from), signal)
+    const r = await untilAborted(callAgent<AgentEventsPage>($, link, 'GET', `/agents/${a.brokerId}/events?after=${after}&wait=${wait}`, undefined, a.from), signal)
     if (r === ABORTED) return
     if (r.kind === 'ok' && mismatch(SHAPES.AgentEventsPage, r.body) === undefined) {
       // A4 (feature fix round 2, F1): as the watcher's, this poll's facts and gap.
@@ -6456,6 +7744,46 @@ function sayRestore($: EngineInterface, line: string): void {
 }
 
 /**
+ * What the spawn hook's `.catch` answers for a call that the hook did not hand on: the refusal's
+ * words, or undefined in a Roster worker for a call that names no Roster type, which goes on there as
+ * with no mod. Every other call is refused, under either Mode (owner items 1078, 1079): the hook
+ * failed, or Claude Code ended it for its time, and nothing it read is kept for this answer. Every
+ * read of the event stands in the guard, so an event that cannot be read is refused too (R-13).
+ * `fieldRefusal` is not used here: it says that core swap was turned off, which the hook's body alone
+ * does (R-14).
+ */
+function caughtRefusal($: EngineInterface, raw: AgentSpawnInput): string | undefined {
+  try {
+    if (workerMark()) return isRosterType(raw.subagentType) ? WORKER_REFUSAL : undefined
+    // The resumed id, read once: no object, or no string with a character in it, names no agent.
+    const resume: unknown = raw.resume
+    const given = typeof resume === 'object' && resume !== null ? (resume as { agentId?: unknown }).agentId : undefined
+    const id = typeof given === 'string' && given !== '' ? given : undefined
+    if (id !== undefined) {
+      // E2 (#135): a marked task's resume. Claude Code shows no reason of a denied restore (T3-11).
+      const marked = markedResumeOf({ resume: { agentId: id }, description: raw.description, prompt: raw.prompt })
+      if (marked !== undefined) {
+        const line = restoreHeld('the spawn hook failed')
+        if (!marked.isMessage) sayRestore($, line)
+        return line
+      }
+      // Block 1, part B: a resume the broker named as a pooled Claude agent.
+      if (claimables.has(id)) return RERUN_REFUSED
+    }
+    const known = id === undefined ? undefined : agents.get(id)
+    // A resume of a rewritten agent names its kind, never the Roster type (T1's fix round, M1).
+    if (known?.kind !== undefined) return poolCaught(known.kind)
+    const type: unknown = raw.subagentType
+    // A resume of a known Claude agent may come typed as the Codex type (claude-pool step 5, Task 3, B12).
+    if (type === CLAUDE_TYPE || (type === ROSTER_TYPE && known?.engine === 'claude')) return 'Subagent Roster: the spawn hook failed, so no subagent-roster:claude agent was started.'
+    if (type === ROSTER_TYPE) return 'Subagent Roster: the spawn hook failed, so no Codex agent was started.'
+    return poolCaught(typeof type === 'string' ? type : '')
+  } catch {
+    return poolCaught('')
+  }
+}
+
+/**
  * What the spawn hook answers a resume of a marked task (E2, #135; design 7.2, 7.4): the deny's line,
  * or undefined for a message that goes on to the agent, which is this session's by then. The line is
  * also written in the transcript (`sayRestore`). A move that ends after the wait still records its
@@ -6548,8 +7876,6 @@ function recordMoved($: EngineInterface, options: Options, e: { name?: string; t
   a.brokerId = s.agentId
   a.threadId = s.threadId
   a.transcript = newTranscript(s.threadId, moved.cursor)
-  // The tier its profile was made in, which decides a recreate (`resumeStep`).
-  a.firstTier = s.tier === 'full' ? 'full' : 'sandboxed'
   a.model = a.runModel = moved.model
   a.effort = a.runEffort = moved.effort
   a.finalEmitted = true
@@ -6574,8 +7900,6 @@ export function registerRoster(on: On, options: Options): void {
   // The M2c probe (plan M2c Task 1, `m2cprobe.ts`): off by default. On, the hooks below call it
   // first, and the five `classic.*` observers on `approve` are registered; off, none of it runs.
   const isProbe = isM2cProbeOn(options)
-  // The approve step probe (plan M2c Task 2d; kept for the measurement rows only since Task 2g, `approvestep.ts`): off by default; read here once.
-  configureApproveStep(options)
   if (isProbe) {
     resetM2cProbe()
     registerClassicObservers(on)
@@ -6583,6 +7907,7 @@ export function registerRoster(on: On, options: Options): void {
   // Every plugin.register this instance hears, observed and never refused (M2c Task 7i, A1: the
   // plugins whose hooks a native Bash call meets; `pluginhooks.ts`), the probe's line first.
   on('plugin.register', async ($, e, next) => {
+    if (workerMark() ?? (await isRosterWorker($, next))) return next(e)
     if (isProbe) await probePluginRegister($, e)
     notePluginRegister(e)
     return next(e)
@@ -6590,36 +7915,59 @@ export function registerRoster(on: On, options: Options): void {
   // A folder added to the session (`/add-dir`, an SDK host's repo root): its settings may enable
   // plugins the mod does not read (M2c Task 7j, ph7i-2; `pluginhooks.ts` source 11). Observed only.
   on('classic.DirectoryAdded', async ($, e, next) => {
+    if (workerMark() ?? (await isRosterWorker($, next))) return next(e)
     noteDirectoryAdded()
     return next(e)
   }).catch(($, e, next) => next(e))
 
   // The Agent call's own fields, which `agent.spawn` lacks (row 53), joined by `tool_use_id`.
-  // A5a (design D8, S11, S13): a Codex model or effort is read only from the first lines of the
-  // spawn's own prompt. A `subagent-roster:codex` call that names a Codex model in `model`, or a
-  // Codex-only effort in `effort` (`hasCodexField`), asks the mode query once. A Bypass reading moves
-  // them into the prompt's first lines (`moveCodexName`), so the spawn reads them there; any other
-  // reading refuses the call with T11 and changes nothing, except that a field and a first line that
-  // name two different models, or two different efforts, get their own refusal in every mode (D8,
-  // `fieldConflict`). Every other call goes on as the same object. A refusal never quotes the call.
-  // The `.catch` refuses a call with such a field.
+  // A5a (design D8, S11, S13), as A4b changed it (its design, Mechanism 2): a Codex model or effort is
+  // read only from the first lines of the spawn's own prompt (a Workflow's spawn, which has no Agent call,
+  // may also name its model in `model`: C1). A `subagent-roster:codex` call that names
+  // a Codex model in `model`, or a Codex-only effort in `effort` (`hasCodexField`), is changed in every
+  // permission mode: they move into the prompt's first lines (`moveCodexName`), where the spawn reads
+  // them. Every other call goes on as the same object, with no query and no read of the state.
+  // - The call's own faults come first, in every mode: a bad name, effort or first line, and a field and
+  //   a first line that name two different models or two different efforts.
+  // - An older Claude Code can return a changed call in Auto. A changed call that ended, was not cut
+  //   off, and for which no agent start was seen sets the mark (`setCallMark`). The form of its answer
+  //   is not read. While the mark stands, the mode query is asked once for each such call: a Bypass
+  //   reading passes the changed call on, and any other reading refuses the call with T11.
+  // - The caller reads the answer as it came, the same object. No refusal quotes the call.
+  // The `.catch` (`agentCallCaught`) refuses a call with such a field that was not passed on. A hook that
+  // was left during its reads, the worker's mark among them, does not pass the call on after that, with a
+  // signal or without. In a worker every call goes on as it came, also one whose hook was left: the spawn hook
+  // refuses a Roster agent there, so nothing starts late.
   on('tool.call', { tool: 'Agent' }, async ($, given, next) => {
+    const own = startReading(given)
     let e = given
-    if (hasCodexField(given)) {
-      const field = Object.prototype.hasOwnProperty.call(given, 'model') ? 'model' : 'effort'
-      const reading = await askMode($)
-      if (reading !== 'bypass') {
-        const conflict = fieldConflict(given)
-        await writeLine($, eventLog, { t: 'codexNameRefused', toolUseId: given.tool_use_id, field: conflict === undefined ? field : 'firstLine', reading }).catch(() => undefined)
-        return { deny: conflict ?? (field === 'model' ? MODEL_FIELD_DENY : EFFORT_FIELD_DENY) }
+    try {
+      if (workerMark() ?? (await isRosterWorker($, next))) return next(given)
+      if (hasCodexField(given)) {
+        const moved = moveCodexName(given)
+        if (moved.deny !== undefined) {
+          await writeLine($, eventLog, { t: 'codexNameRefused', toolUseId: given.tool_use_id, field: moved.deny === NAME_DENY ? 'model' : moved.deny === EFFORT_DENY ? 'effort' : 'firstLine' }).catch(() => undefined)
+          return { deny: moved.deny }
+        }
+        if (await readCallMark($)) {
+          const reading = await askMode($)
+          if (reading !== 'bypass') {
+            const hasModel = Object.prototype.hasOwnProperty.call(given, 'model')
+            await writeLine($, eventLog, { t: 'codexNameRefused', toolUseId: given.tool_use_id, field: hasModel ? 'model' : 'effort', isMarked: true, reading }).catch(() => undefined)
+            if (!hasModel) return { deny: EFFORT_FIELD_DENY }
+            return { deny: moved.effort === undefined ? MODEL_FIELD_DENY : `${MODEL_FIELD_DENY} ${EFFORT_FIELD_DENY} ${BOTH_LINES_ORDER}` }
+          }
+        }
+        // The engine left this hook while it read, so its `.catch` has answered that no agent was created: the
+        // call is not passed on late, it is not remembered, and no mark is set. Nobody reads this answer.
+        if (wasLeft(own, next)) return { deny: UNCHECKED_DENY }
+        e = moved.call
       }
-      const moved = moveCodexName(given)
-      if (moved.deny !== undefined) {
-        await writeLine($, eventLog, { t: 'codexNameRefused', toolUseId: given.tool_use_id, field: moved.deny === NAME_DENY ? 'model' : moved.deny === EFFORT_DENY ? 'effort' : 'firstLine', reading }).catch(() => undefined)
-        return { deny: moved.deny }
-      }
-      e = moved.call
+    } finally {
+      endReading(given, own)
     }
+    // A call with a Codex field goes on as another object, and every other one as it came.
+    const isChanged = e !== given
     // Mode 2 (step 4): every kind's call, since any kind may run in the pool. D1 fix round 1 (D2-8):
     // every Agent call is remembered, so a spawn the pool takes on a later read still joins its call.
     // Fix round 2: the call reads no settings. Its read only chose which calls to remember; the
@@ -6635,22 +7983,34 @@ export function registerRoster(on: On, options: Options): void {
     }
     // Owner item 259: any other call goes on as given, key for key. Auto mode drops its review of an
     // Agent call a hook changed, so the mod adds no name (step 4's T5d and T5d-c, withdrawn).
-    return next(e)
-  }).catch(($, e, next) => agentCallCaught(e, next))
+    if (!isChanged) return next(e)
+    changedCalls.set(e.tool_use_id, false)
+    try {
+      return await next(e)
+    } finally {
+      const isSpawnSeen = changedCalls.get(e.tool_use_id)
+      changedCalls.delete(e.tool_use_id)
+      // Claude Code raises `agent.spawn` for each agent that the Agent tool starts, so no such event is
+      // no agent. A `next` with no signal, an older Claude Code's, counts as not cut off.
+      if (isSpawnSeen === false && next.signal?.aborted !== true) await setCallMark($)
+    }
+  }).catch(($, e, next) => (workerMark() ? next(e) : agentCallCaught(e, next)))
 
   // Way H (pane P6, owner item 353): one line added to the Agent tool's description, read at the
   // session's start and before each compaction of the main conversation (`readCodexLine`), never
   // here: this hook waits for nothing.
   on('tool.describe', { tool: 'Agent' }, async ($, e, next) => {
+    if (workerMark() ?? (await isRosterWorker($, next))) return next(e)
     const r = await next(e)
     if (!isCoreSwapOn() || r.description.includes(codexLine)) return r
     return { ...r, description: `${r.description}\n\n${codexLine}` }
-  }).catch(($, e, next) => (next.called ? { description: e.description } : next(e)))
+  }).catch(($, e, next) => (workerMark() ? next(e) : (next.called ? { description: e.description } : next(e))))
 
   // The read is bounded (fix 1, safety I-1), as `refreshSettings` bounds its own: past
   // `CODEX_LINE_WAIT_MS` the compaction goes on with the old line, and the read's late result still
   // sets the line for the next compaction (unless a later read has begun).
   on('session.compact', async ($, e, next) => {
+    if (workerMark() ?? (await isRosterWorker($, next))) return next(e)
     if (e.agentId === undefined && isCoreSwapOn()) {
       await Promise.race([
         readCodexLine($, options),
@@ -6661,10 +8021,11 @@ export function registerRoster(on: On, options: Options): void {
       ])
     }
     return next(e)
-  }).catch(($, e, next) => (next.called ? Promise.reject(new Error('the compaction beneath failed')) : next(e)))
+  }).catch(($, e, next) => (workerMark() ? next(e) : (next.called ? Promise.reject(new Error('the compaction beneath failed')) : next(e))))
 
   // Pane P5: every kind `agent.offer` raises is a row of the pane's kinds table (measurement 5).
   on('agent.offer', async ($, e, next) => {
+    if (workerMark() ?? (await isRosterWorker($, next))) return next(e)
     noteKind((e as { agent?: unknown }).agent)
     // D1 fix round 1: a kind the engine offers, other than the mod's own, is a native type.
     noteNativeType((e as { agent?: unknown }).agent)
@@ -6672,18 +8033,36 @@ export function registerRoster(on: On, options: Options): void {
   }).catch(($, e, next) => next(e))
 
   on('agent.offer', { agent: 'subagent-roster:codex' }, async ($, e, next) => {
+    if (workerMark() ?? (await isRosterWorker($, next))) return next(e)
     if (!isCoreSwapOn()) return { isOffered: false }
     return next(e)
-  }).catch(() => ({ isOffered: false }))
+  }).catch((_$, e, next) => (workerMark() ? next(e) : ({ isOffered: false })))
 
   on('agent.offer', { agent: 'subagent-roster:claude' }, async ($, e, next) => {
+    if (workerMark() ?? (await isRosterWorker($, next))) return next(e)
     if (!isCoreSwapOn()) return { isOffered: false }
     return next(e)
-  }).catch(() => ({ isOffered: false }))
+  }).catch((_$, e, next) => (workerMark() ? next(e) : ({ isOffered: false })))
 
   // The spawn guard: the gate, governance (§11), then what the settings make the turn send (§3),
-  // read at every spawn and resume. Its `.catch` refuses a Roster spawn it did not hand on.
+  // read at every spawn and resume. Its `.catch` refuses every call it did not hand on (item 1078).
   on('agent.spawn', async ($, raw, next) => {
+    // A6 (design D5): the session this hook began in, whose told reasons a native run's toast marks. Read
+    // before the mark's line, which can wait (T5-4); it reads one number of this module's memory.
+    const generation = currentGeneration()
+    if (workerMark() ?? (await isRosterWorker($, next))) return next.signal?.aborted === true || isRosterType(raw.subagentType) ? { deny: WORKER_REFUSAL } : next(raw)
+    // C1: whether the type has its number, as this spawn found it: a start can change it during any wait below.
+    // The line above changes nothing of it: a start registers a type only once the mark was read, and from
+    // then on that line awaits nothing.
+    const effortMark = raw.workflow === undefined || !isRosterType(raw.subagentType) ? undefined : effortMarkOf(raw.subagentType)
+    // A changed call's spawn was seen (`changedCalls`), whatever this hook then answers: Claude Code let the
+    // call through. It stands before every check of this hook. The line above awaits nothing here when there
+    // is an entry: the call's own hook has read the worker's mark, and it is kept. A read that was cut off is
+    // not kept, but then that hook had ended, and such a call is not passed on and has no entry.
+    if (changedCalls.has(raw.tool_use_id)) changedCalls.set(raw.tool_use_id, true)
+    // The engine left this hook at the mark's read, so its `.catch` has answered: nothing is read or
+    // started, and nobody reads this answer (R-4). In a worker the line above hands nothing on (R-9).
+    if (next.signal?.aborted === true) return { deny: poolCaught('') }
     noteLoaded($)
     const given = withOwnWords(raw)
     // E2 (T3-03): the session this resume came in: a claim or a move is asked as that one.
@@ -6713,46 +8092,51 @@ export function registerRoster(on: On, options: Options): void {
     // of its own, the wait for the start included (THE LIST compares it: `isSameByList`). A terminal
     // end during that wait comes after this spawn's entry (V2-T2-4).
     const endsAtSpawn = sessionEndCount()
-    // The safety fix (S-2): this hook's entry in `spawnPools`, before any await. Every outcome lets
-    // go of it once: a return here, a throw in the `.catch`.
-    enterSpawnPool(given.tool_use_id)
     const isEntryTimedOut = mustWaitAtEntry(START_WAIT_MS) ? await awaitStartInFlight($, START_WAIT_MS) : false
     // V2-T2-18: a call whose wait reached its bound is refused first: before any settings read,
     // ownership lookup, broker start or other write, and never handed to native (V2-T2-1). Only its
     // own record is started, not awaited (6R-5).
     if (isEntryTimedOut) {
-      dropSpawnSnapshot(given.tool_use_id)
       void writeLine($, eventLog, { t: 'spawnRefused', resume: given.resume?.agentId ?? null, why: given.resume === undefined ? 'notStarted' : 'noBroker' })
       return { deny: timedOutDeny(given) }
     }
-    // Mode 2 (step 4): a new spawn of a type that is not the mod's own is rewritten to the Claude
-    // type before any other check, or refused (`poolmode.ts`). Off, nothing changes. Pane P5: the
+    // Mode 2 (step 4): a new spawn of a built-in kind is rewritten to the Claude type before any other
+    // check; any other kind that is not the mod's own runs natively (A6). Off, nothing changes. Pane P5: the
     // mode is read from the broker's store at every spawn and resume, before it is used. It is read
-    // once: this hook and its `.catch` use this one snapshot to the end (pane D3, fix A).
+    // once: this hook uses this one read to its end (pane D3, fix A). It keeps it in its own variables
+    // alone, so no other hook, and no `.catch`, can take it (T5-11, R-1, R-2).
     // D1 (design 5.3), `agent-tool-fields`' check: the fields every call is routed by (the type, a
     // resume's agent id) are read before anything else. A missing or mistyped one refuses the call.
     const unroutable = spawnFieldProblem(given, 'routing')
     if (unroutable !== undefined) {
-      dropSpawnSnapshot(given.tool_use_id)
       await failShape($, 'agentToolFields', `an agent.spawn came with ${unroutable} missing or mistyped`)
       void writeLine($, eventLog, { t: 'spawnRefused', resume: null, why: 'fields' })
       return { deny: fieldRefusal(unroutable) }
     }
-    const read = await refreshSettings($, options)
+    // A6: a new spawn's read may start the broker once; a resume's is as before.
+    const read = given.resume === undefined ? await readForSpawn($, options, next.signal) : await refreshSettings($, options)
     const spawnPool = isPoolMode(read)
-    // This hook's entry: no other hook's work removes it. A return removes it here; a throw leaves
-    // it to this hook's `.catch`, which reads it and removes it (fix round 2). D1 (#134): it holds
-    // whether the routing choice was read. The safety fix (S-2): it is kept only while no other live
-    // hook shares the id.
-    const snapshot = { pool: spawnPool, isModeRead: read.isModeRead }
-    setSpawnSnapshot(given.tool_use_id, snapshot)
-    // D1 fix round 1 (D2-6): no rewrite to the pool on a choice not read now: a kept Pool is no more
-    // trusted than a kept native. Such a spawn reaches the native branch and is refused there.
-    // Fix round 2 (D2-1): nor while core swap is off: such a spawn reaches the native branch, where
-    // only a native read runs, and Pool is refused with core swap's words.
-    const pool = isCoreSwapOn() && spawnPool && read.isModeRead && given.resume === undefined && !isRosterType(given.subagentType) ? poolTake(given) : undefined
-    const e = pool !== undefined && pool.deny === undefined ? { ...given, subagentType: CLAUDE_TYPE } : given
-    let returned = false
+    const isChoiceRead = read.isModeRead
+    // A6 ("Mechanism" 3): a new spawn that names no Roster type follows its own read, never a kept
+    // choice (D1 fix round 1, D2-6). `line`: what its read and its call alone say, R1 to R7. `pool`: a
+    // built-in spawn that the pool may take. It is rewritten, also while core swap is off, and each
+    // check below that refuses it hands on `given`, the spawn as it came, with that check's line.
+    // F1: a fork of the main conversation is taken too, and `given` is handed on also then: its record,
+    // made at the reply, says that it is the pool's. `fork`: what its record needs beside the call.
+    const outcome = read.read
+    const take = given.resume === undefined && !isRosterType(given.subagentType) ? poolTake(given) : undefined
+    const isFork = take?.class === 'fork'
+    let line = take === undefined ? undefined : lineOf(outcome, take, given)
+    let fork: { readonly transcriptPath: string; readonly spawnedAtMs: number } | undefined
+    if (isFork && outcome.kind === 'pool' && line === undefined) {
+      const spawnedAtMs = await spawnClock($)
+      const parent = await readParentTranscript($)
+      if (parent.kind === 'none') line = 'R17'
+      else if (parent.kind === 'unread' || spawnedAtMs === undefined) line = 'R14'
+      else fork = { transcriptPath: parent.path, spawnedAtMs }
+    }
+    const pool = outcome.kind === 'pool' && line === undefined ? take : undefined
+    const e = pool === undefined || fork !== undefined ? given : { ...given, subagentType: CLAUDE_TYPE }
     // Set on the path that ends in the startup refusal (6R-5): its line and its record are started, not awaited.
     let isStartupRefused = false
     // The safety fix (S-3): the first exposure this hook claimed, and whether it reached its hand-off
@@ -6760,14 +8144,10 @@ export function registerRoster(on: On, options: Options): void {
     let claimedExposure: Exposure | undefined
     let isHandedOff = false
     try {
-      const r = await answer()
-      returned = true
-      return r
+      return await answer()
     } catch (x) {
       if (!isHandedOff) dropExposure(claimedExposure)
       throw x
-    } finally {
-      if (returned) dropSpawnSnapshot(given.tool_use_id)
     }
 
     /** The hook's answer: the spawn, and the probe's records around it. */
@@ -6807,11 +8187,110 @@ export function registerRoster(on: On, options: Options): void {
       return r
     }
 
-    async function serveSpawn() {
-      if (pool?.deny !== undefined) {
-        await writeLine($, eventLog, { t: 'spawnRefused', resume: null, why: 'poolKind', kind: pool.kind })
-        return { deny: pool.deny }
+    /**
+     * A6's native run of a new spawn ("Mechanism" 5; D3): `given`, the spawn as it came, is handed on
+     * by `at`, a line of the table, with that line's toast. The read of the surfaces is the last await
+     * before the hand-on. From the test of the signal to the hand-on nothing is awaited: the engine
+     * leaves a hook at an await, so a hook it left raises no toast and hands nothing on. The pool's
+     * path never comes here once its claim is won: a check that fails after that refuses (S16).
+     */
+    async function nativeRun(at: NativeLine) {
+      const reason = isFork && at === 'R14' ? 'forkCannotStart' : LINE_REASON[at]
+      const surfaces = reason === undefined ? undefined : await toastSurfaces($)
+      // The engine reads this answer no more: the hook's `.catch`, or the person, answered for it. A
+      // Claude Code whose `next` has no signal hands on.
+      if (next.signal?.aborted === true) return { deny: poolCaught(given.subagentType) }
+      const v = nativeVerdict({ routing: outcome.kind === 'unknown' ? 'unread' : outcome.kind, line: at })
+      if (!v.isNative) {
+        void writeLine($, eventLog, { t: 'spawnRefused', resume: null, why: v.why })
+        return { deny: spawnRefusalOf(v.why, given.subagentType, undefined) }
       }
+      // A6 (S-1): the call's id is read before the notice. From the notice to the hand-on nothing reads the
+      // call and nothing can throw, so a call that is refused uses up no notice.
+      const callId = given.tool_use_id
+      if (reason !== undefined) tellNative($, reason, generation, surfaces)
+      agentCalls.delete(callId)
+      return handOnNative(given, undefined, () => void writeLine($, eventLog, { t: 'spawnNative', why: at })) // started, not awaited
+    }
+
+    /**
+     * Hands `x` on to native, and notes what its reply names (`nativeReplyOf`). A new fork's spawn is counted
+     * from right before the hand-on until its reply is noted, or it fails (F1). `handed` runs right after the
+     * hand-on.
+     */
+    async function handOnNative(x: AgentSpawnInput, resumed: string | undefined, handed?: () => void) {
+      const counted: ForkSpawn | undefined = isFork ? { route: 'native' } : undefined
+      const before = lastForkTurn(resumed)
+      if (counted !== undefined) noteForkSpawn(counted)
+      try {
+        const reply = next(x)
+        handed?.()
+        return nativeReplyOf(await reply, resumed, x.subagentType, { isFork, before })
+      } finally {
+        if (counted !== undefined) dropForkSpawn(counted)
+      }
+    }
+
+    /**
+     * Hands on a fork that the pool takes (F1; design 8.2, steps 5 to 7): `given`, as it came. It is bound by
+     * its reply alone, so `spawn` goes into no queue a first step takes from. The caller holds the claim, and
+     * nothing is awaited from its last check to the hand-on.
+     */
+    async function handOnFork(spawn: PendingSpawn, of: { readonly transcriptPath: string; readonly spawnedAtMs: number }) {
+      const start: ForkStart = { decision: 'undecided', createKey: newCreateKey(), parentModel: given.parentModel, ...of }
+      const counted: ForkSpawn = { route: 'served' }
+      // Denied, thrown or with no agent: nothing of it stays, the claim included (`dropExposure`).
+      const failed = () => {
+        decideFork(start, 'ended')
+        dropForkSpawn(counted)
+        dropExposure(claimedExposure)
+      }
+      // Claude Code left this hook while it waited: the person stopped the call, or the hook's time ran out.
+      // The claim goes and nothing is handed on, as in `nativeRun`.
+      if (next.signal?.aborted === true) {
+        dropExposure(claimedExposure)
+        return { deny: poolCaught(given.subagentType) }
+      }
+      noteForkSpawn(counted)
+      isHandedOff = true
+      let r: Awaited<ReturnType<typeof next>>
+      try {
+        r = await next(given)
+      } catch (x) {
+        failed()
+        throw x
+      }
+      if (r.agentId === undefined) {
+        failed()
+        return r
+      }
+      // One act: the record is there when the spawn is no longer counted.
+      settleExposure(claimedExposure, r.agentId)
+      // Its step came long before this reply and was refused (8.3): no record, no mark and no create follow.
+      if (refusedForkIds.has(r.agentId)) {
+        decideFork(start, 'ended')
+        dropForkSpawn(counted)
+        await writeLine($, eventLog, { t: 'forkRefused', agentId: r.agentId, toolUseId: given.tool_use_id })
+        return r
+      }
+      const a = newAgent(r.agentId, spawn)
+      a.fork = start
+      a.gotName = false
+      agents.set(r.agentId, a)
+      dropForkSpawn(counted)
+      // Right after that act. Step 0 waits for the answer, and no create is posted without it.
+      start.marked = markPooledOnce($, r.agentId)
+      lineStarts($, a)
+      rowRuns($, r.agentId)
+      await writeLine($, eventLog, { t: 'spawn', agentId: r.agentId, resume: false, background: given.background, name: given.name ?? null, toolUseId: given.tool_use_id, ...spawnDiagnostics(given), kind: a.kind })
+      // A call of this hook can end with it.
+      await start.marked
+      return r
+    }
+
+    async function serveSpawn() {
+      // A6: no broker runs (R2), or the read and the call alone say that the pool cannot take it (R1, R3 to R7).
+      if (line !== undefined) return nativeRun(line)
       // A resume of a Roster agent this instance has no record of may come typed otherwise (a
       // continuation's new process typed it `general-purpose` on 2.1.325, with `$.agent.list()`
       // naming the Roster type; M2c Task 5): the list's type decides.
@@ -6832,52 +8311,75 @@ export function registerRoster(on: On, options: Options): void {
       }
       // The native-rerun guard (decision 0008): a resume of a pooled agent this process has no
       // record of would run its task again on this session's own account.
-      if (claimable === undefined && e.resume !== undefined && !agents.has(e.resume.agentId) && (e.subagentType === CLAUDE_TYPE || (await isPooled($, e.resume.agentId)) || (await listedType($, e.resume.agentId)) === CLAUDE_TYPE)) {
-        await writeLine($, eventLog, { t: 'spawnRefused', resume: e.resume.agentId, why: 'pooledRerun' })
-        parkPooledOnce($, options, e.resume.agentId)
-        return { deny: RERUN_REFUSED }
+      if (claimable === undefined && e.resume !== undefined && !agents.has(e.resume.agentId)) {
+        const mark = e.subagentType === CLAUDE_TYPE ? 'marked' : await readPooledMark($, e.resume.agentId)
+        if (mark === 'marked' || (await listedType($, e.resume.agentId)) === CLAUDE_TYPE) {
+          await writeLine($, eventLog, { t: 'spawnRefused', resume: e.resume.agentId, why: 'pooledRerun' })
+          parkPooledOnce($, options, e.resume.agentId)
+          return { deny: RERUN_REFUSED }
+        }
+        // A6 (T6-1): a mark that cannot be read may be a pooled agent's, so the owner cannot be told.
+        // An agent that a new native spawn of this process started needs no mark (`spawnedNative`), and a
+        // call that names the Codex type never reaches native. Nothing is parked: nothing says the agent
+        // is a pooled one. Under "Pool" such an agent is refused below whatever its mark says: the same words.
+        if (mark === 'unreadable' && !spawnedNative.has(e.resume.agentId) && e.subagentType !== ROSTER_TYPE) {
+          const why = isChoiceRead && spawnPool ? 'notSeen' : 'markUnread'
+          await writeLine($, eventLog, { t: 'spawnRefused', resume: e.resume.agentId, why })
+          return { deny: spawnRefusalOf(why, e.subagentType, e.resume.agentId) }
+        }
       }
       // E2: so does a resume of an agent that moved here, whose task Claude Code restored as native.
       const isListedRoster = e.subagentType !== ROSTER_TYPE && e.resume !== undefined && (agents.has(e.resume.agentId) ? agents.get(e.resume.agentId)?.movedHere !== undefined : (await listedType($, e.resume.agentId)) === ROSTER_TYPE)
-      // Mode 2: a known Claude agent's resume is the mod's whatever its type; any other resume is refused.
-      // A known agent's mode is its spawn's record; any other resume reads this spawn's snapshot.
-      const resumePool = (e.resume === undefined ? undefined : agents.get(e.resume.agentId)?.spawnedInPool) ?? spawnPool
+      // Mode 2: a known Claude agent's resume is the mod's whatever its type; a known Codex agent's, typed
+      // otherwise, is refused; any other goes on natively where its owner is known native, and under "Pool"
+      // only where this process saw it start (A6, D3, P-15).
+      // A known agent's mode is its spawn's record; any other resume takes this hook's own read. F1: only
+      // "Pool" serves a fork, so a fork's record that this process claimed is one of it, whatever the Mode is now.
+      const recordHere = e.resume === undefined ? undefined : agents.get(e.resume.agentId)
+      const resumePool = recordHere?.spawnedInPool ?? (spawnPool || (recordHere !== undefined && isForkAgent(recordHere)))
       const isPoolResume = resumePool && e.resume !== undefined && agents.get(e.resume.agentId)?.engine === 'claude'
-      if (!isRosterType(e.subagentType) && !isListedRoster && claimable === undefined && !isPoolResume) {
+      if (!isRosterType(e.subagentType) && !isListedRoster && claimable === undefined && !isPoolResume && fork === undefined) {
         // D1 fix round 1: every hand-on to native is `nativeVerdict`'s. A known agent's own record says
         // whether it ran in the pool; with no record, only a read made now does (D2-6).
         const recorded = e.resume === undefined ? undefined : agents.get(e.resume.agentId)?.spawnedInPool
-        // Fix round 2 (D2-1): a new spawn always takes the verdict here; the pool took any it could.
-        if (e.resume === undefined || !resumePool || (recorded === undefined && !snapshot.isModeRead)) {
-          const routing = !snapshot.isModeRead ? 'unread' : snapshot.pool ? 'pool' : 'native'
+        // Fix round 2 (D2-1): a new spawn always takes the verdict here. Since A6 its read named native,
+        // or is not known: `line` and `pool` took every other.
+        if (e.resume === undefined || !resumePool || !agents.has(e.resume.agentId) || (recorded === undefined && !isChoiceRead)) {
+          const routing = !isChoiceRead ? 'unread' : spawnPool ? 'pool' : 'native'
           const resumed = e.resume?.agentId
           const isUnowned = resumed !== undefined && !agents.has(resumed) && !notRoster.has(resumed)
-          const v = nativeVerdict({ routing: recorded === false ? 'native' : routing, ...(resumed === undefined ? {} : { agentId: resumed }), ...(isUnowned && routing === 'native' ? { listed: await listRead($, resumed) } : {}) })
+          const v = nativeVerdict({ routing: recorded === false ? 'native' : routing, ...(resumed === undefined ? {} : { agentId: resumed, line: 'resume' as const }), ...(isUnowned && routing === 'native' ? { listed: await listRead($, resumed) } : {}) })
           if (!v.isNative) {
             void writeLine($, eventLog, { t: 'spawnRefused', resume: resumed ?? null, why: v.why })
             return { deny: spawnRefusalOf(v.why, e.subagentType, resumed) }
           }
           if (resumed !== undefined) noteCoreSwapCheck('foreignAgent', 'checked', 'a resume resolved its owner as native')
+          // As `nativeRun`'s test: a hook the engine left hands nothing on (S17). Nothing is awaited from
+          // here to the hand-on.
+          if (next.signal?.aborted === true) return { deny: poolCaught(e.subagentType) }
           agentCalls.delete(e.tool_use_id)
-          const r = await next(e)
           // The reply's agent and its type are known native only once the reply names the agent
           // (fix round 2, D2-13): a denied or thrown spawn notes nothing. Fix round 3 (D2-18): a
           // resume's reply confirms only the agent it resumed, which keeps its own type, so a resume
           // teaches no type; only a new spawn's reply does.
-          return nativeReplyOf(r, resumed, e.subagentType)
+          return handOnNative(e, resumed)
         }
-        await writeLine($, eventLog, { t: 'spawnRefused', resume: e.resume?.agentId ?? null, why: 'poolResume' })
+        await writeLine($, eventLog, { t: 'spawnRefused', resume: e.resume.agentId, why: 'poolResume' })
         // A record here is a Codex agent's: a known Claude agent's resume is the mod's above (T1's fix round, M4).
-        return { deny: e.resume !== undefined && agents.has(e.resume.agentId) ? poolCodexResumeRefusal(e.subagentType) : poolResumeRefusal(e.subagentType) }
+        return { deny: poolCodexResumeRefusal(e.subagentType) }
       }
       // D1 (design 5.3), `agent-tool-fields`' check: a call the mod routes carries the fields it binds by.
       const unbound = spawnFieldProblem(e, 'binding')
       if (unbound !== undefined) {
         await failShape($, 'agentToolFields', `an agent.spawn the mod routes came with ${unbound} missing or mistyped`)
+        if (pool !== undefined) return nativeRun('R14')
         await writeLine($, eventLog, { t: 'spawnRefused', resume: e.resume?.agentId ?? null, why: 'fields' })
         return { deny: fieldRefusal(unbound) }
       }
       noteCoreSwapCheck('agentToolFields', 'checked', 'an Agent call the mod routes carried the fields it routes and binds by')
+      // A6 (R8 to R14): from the check above to the claim of the first exposure, each check that refuses
+      // a spawn runs a rewritten built-in one natively instead, with its line. A refusal added here
+      // takes R14, unless the design gives it a line of its own.
       // What cannot start, in the words of a refusal at the gate.
       const cannot = pool !== undefined ? `the ${pool.kind} agent cannot start on your Claude account pool.` : e.subagentType === CLAUDE_TYPE || claimable !== undefined ? 'a subagent-roster:claude agent cannot start.' : 'a Codex agent cannot start.'
       // Issue #126: no start of this instance has set the gate (none was heard, or the one in flight
@@ -6885,17 +8387,18 @@ export function registerRoster(on: On, options: Options): void {
       // (6R-5): its line and its record are started, not awaited. A call whose wait reached its bound
       // was refused at the entry (V2-T2-18).
       if (!isGateKnown()) {
+        if (pool !== undefined) return nativeRun('R14')
         isStartupRefused = true
         void writeLine($, eventLog, { t: 'spawnRefused', resume: e.resume?.agentId ?? null, why: 'notStarted' })
         return { deny: `Subagent Roster has not finished starting in this process, so ${cannot}` }
       }
-      // With core swap off, a built-in spawn that Pool rewrote is refused; it never runs on the
-      // parent account. D1 (design 5.3): after a failed shape check the refusal names it.
+      // With core swap off, a built-in spawn that Pool rewrote runs natively before the claim (A6, R8)
+      // and is refused after it. D1 (design 5.3): after a failed shape check the refusal names it.
       const offDeny = () => {
         const failure = coreSwapFailed()
         return failure !== undefined ? `Subagent Roster: core swap is off in this Claude Code process (${failure}), so ${cannot}` : `Subagent Roster: core swap is off for this Claude Code version, so ${cannot}`
       }
-      if (!isCoreSwapOn()) return { deny: offDeny() }
+      if (!isCoreSwapOn()) return pool !== undefined ? nativeRun('R8') : { deny: offDeny() }
       // The safety fix (S-3), round 2: right before a hand-off to the engine, each path awaits
       // `claimExposure`, then checks its answer and core swap with `handOffRefusal` in the same
       // synchronous block as `next(e)`. A refusal there has dispatched nothing; its line may be awaited.
@@ -6912,12 +8415,14 @@ export function registerRoster(on: On, options: Options): void {
       const recordAt = { toolUseId: e.tool_use_id, resume: e.resume?.agentId ?? null }
       // A Claude spawn, or a resume of a known Claude agent, which may carry another type: `ROSTER_TYPE`
       // is admitted for a resume above (decision 0008 §5 (a)).
-      const isClaude = e.subagentType === CLAUDE_TYPE || (e.resume !== undefined && agents.get(e.resume.agentId)?.engine === 'claude') || claimable !== undefined
+      const isClaude = e.subagentType === CLAUDE_TYPE || (e.resume !== undefined && isPooledClaude(agents.get(e.resume.agentId))) || claimable !== undefined || fork !== undefined
       if (read.error !== undefined) {
         // A source whose read threw counts as newly unreadable for the held state (M2c Task 2j; the Task 2i
         // re-review's M5), so the next read starts from it; the spawn is refused as before.
         noteSandboxHold(read.layers, read.unreadable)
         await writeLine($, eventLog, settingsRecord(read, [], recordAt, webfetch))
+        // A6 (R9): whichever source it is, and with no throw.
+        if (pool !== undefined) return nativeRun('R9')
         // A5a Task 7 (S19): a Claude worker takes the Auto rules of these three layers: one that cannot
         // be read refuses the spawn with T17. Another layer's failure throws, as before.
         if (isClaude && AUTO_RULES_SOURCES.some((source) => read.unreadable.includes(source))) {
@@ -6933,6 +8438,7 @@ export function registerRoster(on: On, options: Options): void {
       const refusal = policyRefusal(layers.policy, isClaude)
       if (refusal !== undefined) {
         await writeLine($, eventLog, settingsRecord(read, [], recordAt, webfetch))
+        if (pool !== undefined) return nativeRun('R10')
         await writeLine($, eventLog, { t: 'spawnRefused', resume: e.resume?.agentId ?? null, why: 'policy' })
         return { deny: refusal }
       }
@@ -6951,6 +8457,7 @@ export function registerRoster(on: On, options: Options): void {
       if (isClaude) {
         const why = claudeRefusal(parentMode, settings, settings !== translated, pool?.kind ?? (e.resume === undefined ? undefined : agents.get(e.resume.agentId)?.kind), !WORKER_MODES.includes(parentMode) && await isOnDesktop($))
         if (why !== undefined) {
+          if (pool !== undefined) return nativeRun(claudeRefusalLine(parentMode, settings, settings !== translated) ?? 'R14')
           await writeLine($, eventLog, { t: 'spawnRefused', resume: e.resume?.agentId ?? null, why: 'claudeMode' })
           return { deny: why }
         }
@@ -6959,12 +8466,14 @@ export function registerRoster(on: On, options: Options): void {
       // task (claude-pool step 5): no worker is started on it. The deny is what `agent()` throws.
       // Keyed on the field's presence, whatever its shape (the review of Task 1, M5).
       if (isClaude && e.workflow !== undefined && e.prompt === WITHHELD_PROMPT) {
+        if (pool !== undefined) return nativeRun('R14')
         await writeLine($, eventLog, { t: 'spawnRefused', resume: null, why: 'withheld' })
         return { deny: WORKFLOW_WITHHELD }
       }
       // A denyWrite entry the Codex agent's sandbox cannot carry (M2c Task 7h, A4): no agent starts
       // and no turn runs, never one that could write it.
       if (settings.refusal !== undefined) {
+        if (pool !== undefined) return nativeRun('R14')
         await writeLine($, eventLog, { t: 'spawnRefused', resume: e.resume?.agentId ?? null, why: 'denyWrite' })
         return { deny: settings.refusal }
       }
@@ -6972,6 +8481,7 @@ export function registerRoster(on: On, options: Options): void {
       // and policy, joined; what cannot be joined, or is over the bound, refuses the spawn with T17.
       const autoJoin: ReturnType<typeof joinAutoRules> = isClaude ? joinAutoRules(layers) : {}
       if ('deny' in autoJoin) {
+        if (pool !== undefined) return nativeRun('R9')
         await writeLine($, eventLog, { t: 'spawnRefused', resume: e.resume?.agentId ?? null, why: 'autoRules' })
         return { deny: autoJoin.deny }
       }
@@ -6995,6 +8505,8 @@ export function registerRoster(on: On, options: Options): void {
           // (A4, Task 5), and Desktop's rail keeps the engine's row for it.
           claimed.name = e.name
           claimed.engine = 'claude'
+          // F1 (design 8.5, 6): a fork's, by the event's type or its flag. Whoever sends the message, the pool has main forks only.
+          if (isForkSpawn(e)) claimed.kind = FORK_TYPE
           claimed.brokerId = c.agentId
           claimed.threadId = c.threadId
           claimed.toolUseId = e.tool_use_id
@@ -7003,6 +8515,7 @@ export function registerRoster(on: On, options: Options): void {
           claimed.transcript = newTranscript(c.threadId, Number.isSafeInteger(cursor) && cursor >= 0 ? cursor : 0)
           await markPooled($, claimed.agentId).catch(() => undefined)
           agents.set(claimed.agentId, claimed)
+          wakePlaceWaits()
           await writeLine($, eventLog, { t: 'claudeClaimed', agentId: claimed.agentId, brokerId: c.agentId })
           known = claimed
         }
@@ -7011,7 +8524,10 @@ export function registerRoster(on: On, options: Options): void {
         // through to the stand-in model.
         const a = known ?? { ...newAgent(e.resume.agentId, undefined), name: e.name, isForeign: true }
         // Since V2 (Task 1) nothing is claimed from another process: its answer is the foreign one.
-        if (known === undefined) agents.set(a.agentId, a)
+        if (known === undefined) {
+          agents.set(a.agentId, a)
+          wakePlaceWaits()
+        }
         await writeLine($, eventLog, {
           t: 'spawn',
           agentId: a.agentId,
@@ -7049,37 +8565,63 @@ export function registerRoster(on: On, options: Options): void {
       // D1 fix round 1 (D2-8): a new spawn the mod routes (not a Workflow agent's) whose tool call id
       // joins no Agent call is refused: its call's settings would be dropped. Fix round 2: from the
       // first spawn on, a reload mid-call included (design 5.3: the call and its spawn share
-      // `tool_use_id`).
-      if (joined === undefined && workflowOf(e) === undefined) {
+      // `tool_use_id`). F1: a fork that a person's command started has no Agent call, and an empty id.
+      if (joined === undefined && workflowOf(e) === undefined && !(fork !== undefined && e.tool_use_id === '')) {
+        if (pool !== undefined) return nativeRun('R14')
         await writeLine($, eventLog, { t: 'spawnRefused', resume: null, why: 'noJoin' })
         return { deny: JOIN_MISSING }
       }
       // The whole-branch fix (WB-4): two calls shared this id, so neither's settings are known to be this spawn's.
       if (joined?.isShared === true) {
+        if (pool !== undefined) return nativeRun('R14')
         await writeLine($, eventLog, { t: 'spawnRefused', resume: null, why: 'sharedJoin' })
         return { deny: JOIN_AMBIGUOUS }
       }
+      // The run of a Workflow's spawn (claude-pool step 5), for both types: a spawn that joins no Agent
+      // call and names its run.
+      const workflow = joined === undefined ? workflowOf(e) : undefined
       // A5a (design D8, S12): a new Codex spawn's first lines are read from its own prompt here, and
       // a bad form line refuses the spawn: it never runs on the default model, and the refusal quotes
       // nothing. A resume's prompt is plain text (above).
-      if (e.subagentType === ROSTER_TYPE && typeof e.prompt === 'string') {
-        const deny = readFirstLines(e.prompt).deny
+      // C1: a Workflow's script can name the model in `model` too. The rules for it and a first line are
+      // those of an Agent call. The call that `moveCodexName` gives is not used: no `model` of such a
+      // spawn is changed. An Agent call's own `model` is on the first line already (the `tool.call` hook).
+      const script = workflow !== undefined && e.subagentType === ROSTER_TYPE && e.model !== undefined ? moveCodexName({ subagent_type: ROSTER_TYPE, prompt: e.prompt, model: e.model }) : undefined
+      if (e.subagentType === ROSTER_TYPE && (script !== undefined || typeof e.prompt === 'string')) {
+        const deny = script === undefined ? readFirstLines(e.prompt).deny : script.deny
         if (deny !== undefined) {
-          await writeLine($, eventLog, { t: 'spawnRefused', resume: null, why: 'firstLine' })
+          await writeLine($, eventLog, { t: 'spawnRefused', resume: null, why: deny === NAME_DENY ? 'model' : 'firstLine' })
           return { deny }
         }
       }
       // The safety fix (S-3), round 2: the claim, then the final check, with no await from the check
       // to the hand-off.
       const held = await claimExposure($, undefined)
+      // A6: such an answer took nothing, so a rewritten built-in spawn can still run natively. Any other
+      // goes to the last check, and what that refuses stays refused (S16).
+      if (pool !== undefined && (held === 'busy' || held === 'off')) return nativeRun(held === 'busy' ? 'R14' : 'R8')
       const handOff = handOffRefusal(held)
       if (handOff !== undefined) return refuseHandOff(handOff)
       claimedExposure = held as Exposure | undefined
-      const spawn = spawnRecordOf(e, joined, { endsAtSpawn, mode, parentMode, settings: startSettings, spawnPool, kind: pool?.kind })
+      const spawn = spawnRecordOf(e, joined, { endsAtSpawn, mode, parentMode, settings: startSettings, spawnPool, kind: pool?.kind, ...(fork === undefined ? {} : { isFork: true as const }) })
+      // F1: no first step takes a fork's record, so its claim is tied to no spawn.
+      if (fork !== undefined) return handOnFork(spawn, fork)
       if (claimedExposure !== undefined) claimedExposure.spawn = spawn
-      // A Workflow agent of the Claude type (claude-pool step 5): its run is recorded; a Codex spawn's never is.
-      const workflow = e.subagentType === CLAUDE_TYPE ? workflowOf(e) : undefined
-      if (workflow !== undefined) spawn.workflow = workflow
+      // From here on a Workflow's record goes by its own reply alone, and its answer is handed over as a
+      // structured result.
+      if (workflow !== undefined) {
+        spawn.workflow = workflow
+        spawn.effortMark = effortMark
+      }
+      if (script !== undefined) spawn.codexAsk = { ...spawn.codexAsk, model: script.model }
+      // A4b: the header of the agent's own view reads the model that Claude Code starts the agent with, so
+      // the spawn takes the name that its own prompt names: the one its create asks for. The record says
+      // so before the rivals are looked for, since two spawns that differ in it are not equal.
+      // C1: a script's own `model` is that name already, so the spawn goes on as the same object, also
+      // while the note is set. Only a name given here, to a spawn that came in with none, can set the note.
+      const name = script !== undefined || isNameRefused ? undefined : spawn.codexAsk?.model
+      if (script !== undefined || name !== undefined) spawn.gotName = true
+      if (name !== undefined && e.model === undefined) spawn.mayNote = true
       // P6 fix 3 (owner item 373): a spawn beside another of its engine with its prompt, both still
       // waiting for their replies, that differs from it by THE LIST (`isSameByList`) is contested,
       // both of them: each keeps the other among its rivals.
@@ -7107,10 +8649,24 @@ export function registerRoster(on: On, options: Options): void {
       // A spawn that throws has no agent: its record is consumed as a reply's that names none (P6 fix 4).
       // Safety fix round 2 (S-7): a throw, or a reply that names no agent, leaves the exposure held:
       // that call may still step, late (`consumeUnnamed`). Only evidence closes it.
-      const r = await Promise.resolve(next(spawn.mark === undefined ? e : { ...e, description: withMark(e.description, spawn.mark) })).catch((x: unknown) => {
-        consumeUnnamed(spawn)
-        throw x
-      })
+      const handed = spawn.mark === undefined && name === undefined ? e : { ...e, ...(spawn.mark === undefined ? {} : { description: withMark(e.description, spawn.mark) }), ...(name === undefined ? {} : { model: name }) }
+      let r: Awaited<ReturnType<typeof next>>
+      if (spawn.mayNote === true) namedWaits.add(spawn)
+      try {
+        r = await Promise.resolve(next(handed)).catch((x: unknown) => {
+          consumeUnnamed(spawn)
+          throw x
+        })
+        // A4b: a deny can be over the name that the mod gave, and nothing tells it from another one. The
+        // spawn is not sent again. A spawn that was cut off says nothing of the name, and neither does a throw.
+        if (r.deny !== undefined && spawn.mayNote === true && next.signal?.aborted !== true) isNameRefused = true
+        // The agent that this reply names can have ended in an error already.
+        if (r.agentId !== undefined && spawn.mayNote === true && errorEnds.has(r.agentId)) isNameRefused = true
+      } finally {
+        // On every way out, a throw too. Nothing is awaited from here until the agent's record says what it got.
+        namedWaits.delete(spawn)
+        if (namedWaits.size === 0) errorEnds.clear()
+      }
       if (r.agentId === undefined) consumeUnnamed(spawn)
       else {
         settleExposure(claimedExposure, r.agentId)
@@ -7128,11 +8684,17 @@ export function registerRoster(on: On, options: Options): void {
         if (slot !== undefined && spawn.endsAtSpawn !== undefined && spawn.endsAtSpawn < terminalEndMark) compactSlot(slot, spawn)
         if (bound === undefined) {
           agents.set(r.agentId, newAgent(r.agentId, spawn))
+          wakePlaceWaits()
           lineStarts($, agents.get(r.agentId)!) // the line's spawn time and timer (Task K1)
         } else bound.name = e.name
         // The row (part B): held by the record, the test its release reads (T1's fix round, M-3), once
         // the reply named it (fix round 3). Plan A4: a name no longer lets go of it.
         const named = agents.get(r.agentId)
+        // A4b: a step that was not told apart made its record with no spawn: the reply says what this agent got.
+        if (named !== undefined) {
+          named.gotName = spawn.gotName === true
+          named.mayNote = spawn.mayNote
+        }
         if (named !== undefined && spawn.mark !== undefined) named.mark ??= spawn.mark
         if (holdsRow(named)) rowRuns($, r.agentId)
         await writeLine($, eventLog, { t: 'spawn', agentId: r.agentId, resume: false, background: e.background, name: e.name ?? null, toolUseId: e.tool_use_id, ...spawnDiagnostics(e), ...(pool === undefined ? {} : { kind: pool.kind }), ...(workflow === undefined ? {} : { workflow: { runId: workflow.runId, agentIndex: workflow.agentIndex } }) })
@@ -7140,41 +8702,15 @@ export function registerRoster(on: On, options: Options): void {
       return r
     }
   }).catch(($, raw, next) => {
-    const e = withOwnWords(raw)
-    // E2 (T3-11): Claude Code shows no reason of a denied restore, this one included.
-    const late = next.called ? undefined : markedResumeOf(e)
-    if (late !== undefined && !late.isMessage) sayRestore($, restoreHeld('the spawn hook failed'))
-    // The hook's own snapshot, taken out once: its outcome is this answer (fix round 2). The safety
-    // fix (S-2): a shared entry is no one hook's, so it reads as none, and the call is refused.
-    const snapshot = dropSpawnSnapshot(e.tool_use_id)
-    return next.called
-      ? next(e)
-      : // E2 (#135): a marked task's resume that the hook did not hand on never passes to native.
-        markedResumeOf(e) !== undefined
-        ? { deny: restoreHeld('the spawn hook failed') }
-        : // Block 1, part B: a resume the broker named as a pooled Claude agent never passes to native.
-        e.resume !== undefined && claimables.has(e.resume.agentId)
-        ? { deny: RERUN_REFUSED }
-        : // A resume of a rewritten agent names its kind, never the Roster type (T1's fix round, M1).
-          e.resume !== undefined && agents.get(e.resume.agentId)?.kind !== undefined
-          ? { deny: poolCaught(agents.get(e.resume.agentId)?.kind ?? '') }
-        : e.subagentType === CLAUDE_TYPE
-        ? { deny: 'Subagent Roster: the spawn hook failed, so no subagent-roster:claude agent was started.' }
-        : e.subagentType === ROSTER_TYPE
-          ? // A resume of a known Claude agent may come typed as the Codex type (claude-pool step 5, Task 3, B12).
-            (e.resume === undefined ? undefined : agents.get(e.resume.agentId))?.engine === 'claude'
-            ? { deny: 'Subagent Roster: the spawn hook failed, so no subagent-roster:claude agent was started.' }
-            : { deny: 'Subagent Roster: the spawn hook failed, so no Codex agent was started.' }
-          : // Mode 2 (step 4): a throw denies; nothing it did not hand on runs natively. The hook's
-            // own snapshot decides. D1 (design 5.3, #134): only a snapshot that read the routing
-            // choice as native hands on; a hook that threw before it read one denies.
-            // D1 fix round 1: through `nativeVerdict`; a resume needs its owner recorded native.
-            nativeVerdict({ routing: snapshot === undefined || !snapshot.isModeRead ? 'unread' : snapshot.pool ? 'pool' : 'native', ...(e.resume === undefined ? {} : { agentId: e.resume.agentId }) }).isNative
-            ? Promise.resolve(next(e)).then((r) => nativeReplyOf(r, e.resume?.agentId, undefined))
-            : { deny: poolCaught(typeof e.subagentType === 'string' ? e.subagentType : '') }
+    // Handed on already: a second `next` answers with the outcome that exists, and runs nothing again.
+    // It stands first, and reads nothing of the event (R-13).
+    if (next.called) return next(raw)
+    const refusal = caughtRefusal($, raw)
+    return refusal === undefined ? next(raw) : { deny: refusal }
   })
 
   on('turn.start', async ($, e, next) => {
+    if (workerMark() ?? (await isRosterWorker($, next))) return next(e)
     // Release 1, part Z (the re-review's finding 2): the entry and its session-end count are set
     // before the first await, so a terminal end during the probe's awaits retires it.
     if (e.agentId !== undefined && !notRoster.has(e.agentId)) turnTexts.set(e.turnId, { text: e.text, endsAtStart: sessionEndCount() })
@@ -7201,36 +8737,44 @@ export function registerRoster(on: On, options: Options): void {
   // check beneath fails after it was handed on, that failure stands (the engine fails the check
   // closed), never a second hand-on.
   on('tool.check', { agentId: /./, tool: /^(?!mcp__subagent-roster__)/ }, async ($, e, next) => {
+    if (workerMark() ?? (await isRosterWorker($, next))) return next(e)
     // A pooled agent this process has no record of, which Claude Code resumed as a native agent, runs
     // no tool here. Block 1, part B: with no mark and no listed type, the broker is asked (its answer
     // kept per id); while it cannot be started, the mark and the listed type alone decide, as before.
-    if (e.agentId !== undefined && !agents.has(e.agentId) && ((await isPooled($, e.agentId)) || (await listedType($, e.agentId)) === CLAUDE_TYPE || isKnownClaude(await knownClaude($, options, e.agentId, true)))) {
-      parkPooledOnce($, options, e.agentId)
-      await writeLine($, eventLog, { t: 'pooledDeny', agentId: e.agentId, tool: e.tool })
-      return { decision: 'deny', reason: RERUN_DENY }
-    }
-    return next(e)
-  }).catch(($, e, next) => (hasRefusedPooled(e.agentId) ? { decision: 'deny', reason: RERUN_DENY } : next.called ? Promise.reject(new Error('the check beneath failed')) : next(e)))
+    // A6 (WB-1): a mark that cannot be read may be a pooled agent's. An agent that a new native spawn of
+    // this process started needs none, nor one whose record came during the reads. Nothing is parked or
+    // kept: the next call reads again.
+    // F1: a fork that the pool has runs none here either, with a record or without (`checkCall`).
+    return checkCall($, e, options, 'every', () => next(e))
+  }).catch(($, e, next) => {
+    if (workerMark()) return next(e)
+    const reason = caughtDeny(e.agentId)
+    if (reason !== undefined) return { decision: 'deny', reason }
+    return next.called ? Promise.reject(new Error('the check beneath failed')) : next(e)
+  })
 
   // The carriers' checks: allowed for a Roster agent's own pending carrier call, denied otherwise,
   // so no ask is raised for it (a mod tool is an ask by default, row 61). One hook per carrier, each
   // on its literal name (the Codex type's, and the `subagent-roster:claude` type's: decision 0008 §5 (a)).
   on('tool.check', { tool: 'mcp__subagent-roster__Codex' }, async ($, e, next) => {
-    return checkCarrier($, e, next, "Subagent Roster: the Codex tool runs only inside a Roster agent's own step.")
-  }).catch(() => ({ decision: 'deny', reason: "Subagent Roster: the Codex tool's check failed." }))
+    if (workerMark() ?? (await isRosterWorker($, next))) return next(e)
+    return checkCall($, e, options, 'listed', () => checkCarrier($, e, next, "Subagent Roster: the Codex tool runs only inside a Roster agent's own step."))
+  }).catch((_$, e, next) => (workerMark() ? next(e) : ({ decision: 'deny', reason: isCaughtFork(e.agentId) ? FORK_DENY : "Subagent Roster: the Codex tool's check failed." })))
 
   on('tool.check', { tool: 'mcp__subagent-roster__Claude' }, async ($, e, next) => {
-    return checkCarrier($, e, next, "Subagent Roster: the Claude tool runs only inside a Roster agent's own step.")
-  }).catch(() => ({ decision: 'deny', reason: "Subagent Roster: the Claude tool's check failed." }))
+    if (workerMark() ?? (await isRosterWorker($, next))) return next(e)
+    return checkCall($, e, options, 'listed', () => checkCarrier($, e, next, "Subagent Roster: the Claude tool runs only inside a Roster agent's own step."))
+  }).catch((_$, e, next) => (workerMark() ? next(e) : ({ decision: 'deny', reason: isCaughtFork(e.agentId) ? FORK_DENY : "Subagent Roster: the Claude tool's check failed." })))
 
   // A Workflow agent's structured result the engine refused (step 5, Task 6): the result of the
   // relay's own call (its `tool_use_id`) that is an error starting `SCHEMA_REFUSAL` is recorded, and
   // the next re-entry retries. A check's deny (`Permission to use StructuredOutput denied …`), any
-  // other error and any other call are not. A Claude Workflow agent only; every result passes as it is.
-  on('tool.call', { tool: STRUCTURED_OUTPUT_TOOL } as never, (async ($: EngineInterface, e: { agentId?: string; tool_use_id?: unknown }, next: (x: unknown) => Promise<unknown>) => {
+  // other error and any other call are not. A Workflow agent of either type; every result passes as it is.
+  on('tool.call', { tool: STRUCTURED_OUTPUT_TOOL } as never, (async ($: EngineInterface, e: { agentId?: string; tool_use_id?: unknown }, next: ((x: unknown) => Promise<unknown>) & { readonly signal?: AbortSignal }) => {
+    if (workerMark() ?? (await isRosterWorker($, next))) return next(e)
     const r = await next(e)
     const a = e.agentId === undefined ? undefined : agents.get(e.agentId)
-    if (a?.engine !== 'claude' || a.workflow === undefined) return r
+    if (a?.workflow === undefined) return r
     const text = schemaRefusalOf(r)
     const isRelay = e.tool_use_id !== undefined && e.tool_use_id === a.relayCallId
     if (text !== undefined && isRelay) a.refusal = text
@@ -7238,14 +8782,20 @@ export function registerRoster(on: On, options: Options): void {
     return r
   }) as never)
   on('tool.call', { tool: 'mcp__subagent-roster__Codex' }, async ($, e, next) => {
+    if (workerMark() ?? (await isRosterWorker($, next))) return next(e)
     return serveCarrier($, e, next, options, "Subagent Roster: the Codex tool runs only inside a Roster agent's own step.", CARRIER_RESULT)
-  }).catch(($, e) => failCarrier(e, CARRIER_RESULT))
+  }).catch(($, e, next) => (workerMark() ? next(e) : failCarrier(e, next.error, CARRIER_RESULT)))
 
   on('tool.call', { tool: 'mcp__subagent-roster__Claude' }, async ($, e, next) => {
+    if (workerMark() ?? (await isRosterWorker($, next))) return next(e)
     return serveCarrier($, e, next, options, "Subagent Roster: the Claude tool runs only inside a Roster agent's own step.", CLAUDE_CARRIER_RESULT)
-  }).catch(($, e) => failCarrier(e, CLAUDE_CARRIER_RESULT))
+  }).catch(($, e, next) => (workerMark() ? next(e) : failCarrier(e, next.error, CLAUDE_CARRIER_RESULT)))
 
   on('turn.step', async function* ($, e, next) {
+    // A6b: the session this hook began in, whose told reasons the toast of a native run marks. Read
+    // before the mark's line, which can wait; it reads one number of this module's memory.
+    const generation = currentGeneration()
+    if (workerMark() ?? (await isRosterWorker($, next))) return yield* next(e)
     if (e.agentId !== undefined) noteLoaded($)
     // D1 fix round 1 (D2-9): a turn whose step this hook saw, whatever it answered. Fix round 2: any
     // turn whose owner is recorded. The whole-branch fix (WB-5): only its step 0 counts, so a turn
@@ -7259,8 +8809,10 @@ export function registerRoster(on: On, options: Options): void {
     try {
       return yield* stepOf()
     } finally {
-      // The event log's `agentRecord` line after each Roster step (V2 Task 1).
-      if (e.agentId !== undefined && agents.has(e.agentId)) await logAgentRecords($, 'step')
+      // The event log's `agentRecord` line after each Roster step (V2 Task 1). A fork's answer is its step's
+      // last act (F1, design 8.4), so its line went out before it.
+      const a = e.agentId === undefined ? undefined : agents.get(e.agentId)
+      if (a !== undefined && !isForkAgent(a)) await logAgentRecords($, 'step')
     }
 
     async function* stepOf(): Step {
@@ -7299,36 +8851,211 @@ export function registerRoster(on: On, options: Options): void {
       // step's reads is one its create must see.
       const endsAtStep = sessionEndCount()
       const from = e.index === 0 && e.agentId !== undefined ? originOf($) : undefined
-      const found = await rosterAgentOf($, e, turnText)
-      // D1 fix round 1: the step goes on only on `nativeVerdict`'s word.
-      if ('isNative' in found) return found.isNative ? yield* next(e) : yield* refuseStep($, e, STEP_UNOWNED, found.why)
-      if ('refused' in found) return yield* refuseStep($, e, found.refused, found.why, found.fail)
-      if (!('reloaded' in found) && e.index === 0) {
-        found.endsAtStep = endsAtStep
-        if (found.from !== undefined && found.from.session.left !== undefined) found.hadEndedSession = true
-        found.from = from
+      const id = e.agentId
+      // One turn of the microtasks, as before F1: a signal that aborts as the step comes is seen below.
+      await Promise.resolve()
+      if (id === undefined) {
+        // Fix round 2: an id-less step's owner is `stepOwnerOf`'s; only the main loop, or an unseen turn, is
+        // the main loop's. D1 fix round 1: the step goes on only on `nativeVerdict`'s word.
+        const v = nativeVerdict(ownerEvidence(stepOwnerOf(e)))
+        return v.isNative ? yield* next(e) : yield* refuseStep($, e, STEP_UNOWNED, v.why)
+      }
+      const isFirst = e.index === 0
+      let read: WhoseRead = {}
+      // A6b: one bound for the reads, the question, the toast's own read and the waits, counted from the first of them.
+      let bound: Promise<typeof BOUND> | undefined
+      let ask: StepAsk | undefined
+      const boundNow = () => (bound ??= boundOf($))
+      /** The step's own reservation, when it is the first arrival of a fork's step. */
+      let slot: StepSlot | undefined
+      /** What was read before a wait counts for nothing after it. The list result alone is kept, for a later read that fails. */
+      const readAnew = (): WhoseRead => (read.listed === undefined ? {} : { last: { listed: read.listed, entry: read.entry } })
+      let isPast = false
+      /** The broker was asked, and nothing was awaited since its answer. */
+      let isAsked = false
+      let isByText = false
+      // Whose step it is (F1, design 8.3). `whoseNow` answers, and the step acts on the answer before
+      // anything is awaited. After each await it asks again from the start.
+      for (;;) {
+        const w = whoseNow(id, read, isFirst)
+        // A throw from here on is not one of the type's read. A reloaded agent's step keeps the mark to its end.
+        if (w.kind === 'more' ? w.need === 'broker' : w.kind !== 'rosterType' || isFirst) unresolved.delete(id)
+        if (w.kind === 'more') {
+          // A6: a step that Claude Code left during its first reads asks the broker nothing, and starts none.
+          if (w.need === 'broker' && next.signal?.aborted === true) {
+            if (slot !== undefined) dropStep(id, slot)
+            return yield* notOwnEnd(e)
+          }
+          const until = boundNow()
+          ask ??= { options, shown: Promise.race([toastSurfaces($), until]), isFirst }
+          await whoseRead($, id, read, w.need, ask, until)
+          isAsked = w.need === 'broker'
+          continue
+        }
+        // A6: a step of an agent with no record, which the engine left (the hook's `.catch`, or the person,
+        // answered for it), runs nothing, refuses no turn and fails no check. A6b: one that it left during
+        // its question is no one's, also when a record came meanwhile.
+        const isLeft = (isAsked || (w.kind !== 'agent' && w.kind !== 'rosterType')) && next.signal?.aborted === true
+        isAsked = false
+        if (isLeft) {
+          if (slot !== undefined) dropStep(id, slot)
+          return yield* notOwnEnd(e)
+        }
+        const isFork = w.kind === 'agent' ? isForkAgent(w.agent) : w.kind === 'notPlaced' || isNativeFork(id) || isListedFork(read.listed)
+        if (isFork && slot === undefined) {
+          // The first arrival of a fork's step reserves it. A repeat gets the first one's answer (8.1).
+          const j = joinStep(id, e.turnId, e.index)
+          if (j.kind === 'replay') return yield* replayStep(j.answer)
+          if (j.kind === 'busyNative') return yield* turnedAway($, e, forkFailureText(undefined), 'repeatInFlight')
+          if (j.kind === 'wait') {
+            if (isPast) return yield* turnedAway($, e, forkFailureText(w.kind === 'agent' ? w.agent : undefined), 'repeatPastBound')
+            isPast = (await Promise.race([j.until, boundNow()])) === BOUND
+            if (!isPast) read = readAnew()
+            continue
+          }
+          slot = reserveStep(id, e.turnId, e.index)
+        } else if (!isFork && slot !== undefined && w.kind !== 'refusedId') {
+          dropStep(id, slot)
+          slot = undefined
+        }
+        // A kept id refuses each step, but this very step may have its answer already: a repeat gets that one (8.1).
+        if (w.kind === 'refusedId' && slot === undefined) {
+          const j = joinStep(id, e.turnId, e.index)
+          if (j.kind === 'replay') return yield* replayStep(j.answer)
+        }
+        // Another step of this turn may have been refused during the reads: the turn stays refused.
+        const refusedMeanwhile = slot !== undefined || w.kind === 'agent' ? refusedSteps.get(refusedKey(e)) : undefined
+        if (refusedMeanwhile !== undefined) {
+          if (slot !== undefined) publishStep(id, slot, refusalAnswer(e, refusedMeanwhile))
+          return yield* refuseStep($, e, refusedMeanwhile, 'refusedTurn')
+        }
+        if (w.kind === 'agent') {
+          const a = w.agent
+          // P6 fix 3 (finding 1): the spawn's reply came during the reads. It named this agent, so its record
+          // is this agent's own, whole: the step takes nothing else.
+          if (isFirst && !isByText && read.marking !== undefined && read.broker === undefined) noteCoreSwapCheck('spawnBinding', 'checked', "a step 0 bound to its spawn by the agent id the spawn's reply named")
+          if (slot === undefined) return yield* agentStep(a, turnText, endsAtStep, from)
+          // A later step while the start is open ends it: nothing of the start may go on beside that step.
+          if (!isFirst && a.fork !== undefined) decideFork(a.fork, 'ended')
+          // A start that ended before its step 0 came has no text yet: the start itself gives it.
+          if (a.fork?.decision === 'ended' && (!isFirst || a.lastReport !== undefined)) {
+            publishStep(id, slot, refusalAnswer(e, forkFailureText(a)))
+            return yield* turnedAway($, e, forkFailureText(a), 'forkEnded')
+          }
+          // A fork's answer is given whole, so that a repeat gets the same one.
+          const ends = forkEnds(a)
+          let built = await wholeAnswer(agentStep(a, turnText, endsAtStep, from))
+          if (a.fork?.cleanText !== undefined) {
+            // Its start failed, and no worker got its task: Claude Code runs it, when that still holds. The
+            // surfaces are read before the check, so that nothing is awaited from there to `next`.
+            const surfaces = await toastSurfaces($)
+            const mine = whoseNow(id, {}, isFirst)
+            if (mine.kind === 'agent' && mine.agent === a && forkToNative($, e, a, a.fork, slot, generation, surfaces)) {
+              try {
+                return yield* next(e)
+              } finally {
+                endNext(slot)
+              }
+            }
+            built = await wholeAnswer(endFailedFork($, e, a, a.fork, a.fork.cleanText))
+          }
+          // The step's `agentRecord` line, which any other agent's step writes after its answer.
+          await logAgentRecords($, 'step').catch(() => undefined)
+          return yield* giveForkAnswer(e, a, slot, built, ends)
+        }
+        if (w.kind === 'rosterType') {
+          if (!isFirst) return yield* reloadedStep(id, read.entry?.type === CLAUDE_TYPE)
+          // It makes the record, and the next answer is that record.
+          await rosterAgentOf($, id, read.entry!, turnText)
+          isByText = true
+          continue
+        }
+        let refusal: Refused | undefined
+        if (w.kind === 'refusedByList') refusal = w.refused
+        else if (w.kind === 'refusedId') refusal = { refused: forkFailureText(undefined), why: 'refusedId' }
+        else if (w.kind === 'protected') {
+          // A6b: a row takes the agent out of `notRoster`, so that its next turn comes here again. Nothing is parked.
+          if (w.why === 'pooled') notRoster.delete(id)
+          keepHeldFork(id, w.why, read)
+          refusal = stepRefusalOf(w.why, isFirst)
+        } else if (w.kind === 'notPlaced') {
+          if (!isPast) {
+            // Registered here: a reply that comes from now on wakes it.
+            isPast = (await Promise.race([awaitForkReply(), boundNow()])) === BOUND
+            // The end of the time: one more look at the list. A reply: what was read before it counts for nothing.
+            if (isPast) await readLastList($, id, read)
+            else read = readAnew()
+            continue
+          }
+          // No reply and no more time: the last list result decides. A fork that is to be served may be this
+          // agent, and an agent that is not listed may be anyone's.
+          if (!w.isListed) refusal = stepRefusalOf('unlisted', isFirst)
+          else if (outstandingForks().served > 0) refusal = { refused: STEP_UNOWNED, why: 'forkNotPlaced' }
+        }
+        if (refusal !== undefined) {
+          // While a fork that is to be served has no reply, its reply may name this agent: it then finds the id refused.
+          if (outstandingForks().served > 0 && !isListedOther(read.listed) && !replyConflicts.has(id)) refusedForkIds.add(id)
+          if (slot !== undefined) publishStep(id, slot, refusalAnswer(e, refusal.refused))
+          return yield* refuseStep($, e, refusal.refused, refusal.why, refusal.fail)
+        }
+        // Handed on. The agent is recorded as native first: a fork for this turn alone, and any other agent for
+        // good. With no answer of the broker the person is told, once the agent is new here.
+        const isNew = !notRoster.has(id)
+        if (slot === undefined) notRoster.add(id)
+        else if (!keepNative(id, e.turnId, notRoster)) {
+          dropStep(id, slot)
+          return yield* notOwnEnd(e)
+        }
+        if (isNew && read.broker === 'noAnswer') tellNative($, 'noBroker', generation, read.surfaces)
+        if (next.signal?.aborted === true) {
+          if (slot !== undefined) dropStep(id, slot)
+          return yield* notOwnEnd(e)
+        }
+        if (slot === undefined) return yield* next(e)
+        claimNext(slot)
+        try {
+          return yield* next(e)
+        } finally {
+          endNext(slot)
+        }
+      }
+    }
+
+    /** The later step of a listed Roster agent this process has no record of (a mod reload mid-turn, row 118; Task 5f.3). */
+    async function* reloadedStep(id: string, isClaude: boolean): Step {
+      // The words of the type the agent is listed with (claude-pool step 5, Task 3, B1).
+      const w = isClaude ? CLAUDE_WORDS : CODEX_WORDS
+      // A transient record, never stored (it has no broker id): no broker call, usage null (§13).
+      // Read again at every step: under the hand-back contract its failure is handed back (Task
+      // 5h.A), and a refused one is retried at most MAX_HANDBACK_TRIES times in this turn; when the
+      // messages cannot be read it ends on end_turn, and the engine's bounces follow (a known limit).
+      const transient: RosterAgent = { ...newAgent(id, undefined), isForeign: true }
+      await writeLine($, eventLog, { t: 'unrecorded', agentId: transient.agentId, turnId: e.turnId, step: e.index, why: 'reloaded' })
+      await detectHandback($, e, transient)
+      const key = `${transient.agentId} ${e.turnId}`
+      const tries = reloadedTries.get(key) ?? 0
+      if (transient.handback === 'armed' && tries >= MAX_HANDBACK_TRIES) transient.handback = 'off'
+      if (transient.handback === 'armed') remember(reloadedTries, key, tries + 1)
+      const out = yield* finalStep($, e, transient, takeLines(transient.transcript), RELOADED(w), null)
+      unresolved.delete(transient.agentId)
+      return out
+    }
+
+    /** The step of an agent with a record. It begins in the synchronous step in which it is called. */
+    async function* agentStep(a: RosterAgent, turnText: string | null | undefined, endsAtStep: number, from: ReturnType<typeof originOf> | undefined): Step {
+      if (e.index === 0) {
+        // Before any field of the agent is written, and with no wait before the turn is marked as taken.
+        if (isRepeatedStepZero(e, a)) return yield* repeatedStepZero(e, a)
+        stepZeroTurns.set(a, e.turnId)
+        if (a.pending !== undefined) takenTurns.add(a.pending)
+        a.endsAtStep = endsAtStep
+        if (a.from !== undefined && a.from.session.left !== undefined) a.hadEndedSession = true
+        a.from = from
         // Told now, so that what reads the session's state later reads this step's own (T3-04).
         if (from !== undefined) await sessionOf($, from)
       }
-      if ('reloaded' in found) {
-        // The words of the type the agent is listed with (claude-pool step 5, Task 3, B1).
-        const w = found.isClaude ? CLAUDE_WORDS : CODEX_WORDS
-        // A transient record, never stored (it has no broker id): no broker call, usage null (§13).
-        // Read again at every step: under the hand-back contract its failure is handed back (Task
-        // 5h.A), and a refused one is retried at most MAX_HANDBACK_TRIES times in this turn; when the
-        // messages cannot be read it ends on end_turn, and the engine's bounces follow (a known limit).
-        const transient: RosterAgent = { ...newAgent(e.agentId!, undefined), isForeign: true }
-        await writeLine($, eventLog, { t: 'unrecorded', agentId: transient.agentId, turnId: e.turnId, step: e.index, why: 'reloaded' })
-        await detectHandback($, e, transient)
-        const key = `${transient.agentId} ${e.turnId}`
-        const tries = reloadedTries.get(key) ?? 0
-        if (transient.handback === 'armed' && tries >= MAX_HANDBACK_TRIES) transient.handback = 'off'
-        if (transient.handback === 'armed') remember(reloadedTries, key, tries + 1)
-        const out = yield* finalStep($, e, transient, takeLines(transient.transcript), RELOADED(w), null)
-        unresolved.delete(transient.agentId)
-        return out
-      }
-      const a = found
+      // A4b: from here on the step is `stepOfAgent`'s, for every reader below and for what is handed on.
+      e = stepOfAgent(e, a)
       // The agent's steps in this turn: a Claude agent's are logged at its end against `CLAUDE_MAX_TURNS`;
       // a wait reads them against its carrier's cap.
       a.steps = e.index + 1
@@ -7349,6 +9076,7 @@ export function registerRoster(on: On, options: Options): void {
         // The turn's hand-back state (Task 5h.A): reset, then read from the agent's messages.
         a.handback = undefined
         a.lastReport = undefined
+        a.goOnEnd = undefined
         a.failedReason = undefined
         a.handbackTries = 0
         a.lastStop = undefined
@@ -7361,11 +9089,11 @@ export function registerRoster(on: On, options: Options): void {
         a.isRetrying = undefined
         earlierAnswers.delete(a)
         a.queued = undefined
-        if (a.workflow !== undefined) {
+        if (a.workflow !== undefined || isForkAgent(a)) {
           // A Workflow agent has no hand-back (claude-pool step 5): its re-entry is the structured
-          // result's relay. Its messages are not read (`{ deny }` for a Workflow agent).
+          // result's relay. Its messages are not read (`{ deny }` for a Workflow agent). A fork has none either (F1).
           a.handback = 'off'
-          await writeLine($, eventLog, { t: 'handback', agentId: a.agentId, turnId: e.turnId, state: 'off', source: 'workflow' })
+          await writeLine($, eventLog, { t: 'handback', agentId: a.agentId, turnId: e.turnId, state: 'off', source: a.workflow !== undefined ? 'workflow' : 'fork' })
         } else {
           const handbackRead = await detectHandback($, e, a)
           await handbackCanary($, e, a, p, handbackRead)
@@ -7373,7 +9101,7 @@ export function registerRoster(on: On, options: Options): void {
         // A degraded agent is told (decision 0003 §3): what fails closed, failed, or runs untested.
         // A Claude agent is not: those are the Codex capabilities.
         if (a.engine !== 'claude') tellDegraded(a)
-        a.carrierCallId = undefined
+        clearCarrier(a)
         // Nothing of an earlier turn is answered from this one.
         a.approveCallId = undefined
         a.approvals = []
@@ -7430,10 +9158,7 @@ export function registerRoster(on: On, options: Options): void {
         const isDelivery = isKeepable && (p === undefined ? (turnText ?? '').split('\n').includes(WAKE) : p.isResume && p.prompt === WAKE)
         if ((p === undefined || (isDelivery && (a.wakeInFlight === true || a.wakes?.[0]?.isSending === true || a.wakes?.[0]?.isDelivered === true))) && (a.wakes?.length ?? 0) > 0) return yield* wokenStep($, e, a, options)
         if (isDelivery) return yield* finalStep($, e, a, [], WAKE_LOST, null)
-        if (p === undefined) {
-          const w = wordsOf(a)
-          return yield* finalStep($, e, a, [], `${w.failed} no spawn or message was recorded for this turn, so no ${w.turn} was started.`, null)
-        }
+        if (p === undefined) return yield* finalStep($, e, a, [], noSpawnText(a), null)
         // Messages held for this turn go with its prompt in the order they were sent (Task 3,
         // review T3-2): after a create's spawn prompt, ahead of a resume's prompt.
         const held = takeHeld(a, p.prompt, p.isResume)
@@ -7446,6 +9171,7 @@ export function registerRoster(on: On, options: Options): void {
               : `${one ? 'A message from the main conversation, sent before this agent started, follows' : `${held.count} messages from the main conversation, sent before this agent started, follow`} its task in this turn.`,
           )
         }
+        if (a.fork !== undefined && a.fork.decision !== 'served') return yield* forkStart($, e, a, a.fork, turn, options, next.signal)
         if (!turn.isResume) return yield* createStep($, e, a, turn, options)
         return yield* resumeStep($, e, a, turn, options)
       }
@@ -7457,7 +9183,7 @@ export function registerRoster(on: On, options: Options): void {
       if (a.carrierCallId !== undefined) {
         // The carrier never ran: something refused it. The Codex turn may still be running; the
         // next message to this agent interrupts it first (409 `turn-active`).
-        a.carrierCallId = undefined
+        clearCarrier(a)
         const lines = takeLines(a.transcript)
         return yield* finalStep(
           $,
@@ -7485,6 +9211,13 @@ export function registerRoster(on: On, options: Options): void {
         const s = await switchStep($, e, a, options)
         if (s !== undefined) return yield* s
       }
+      /** A served fork's last step: the worker's end is looked at first, then the fork is ended. */
+      const isLastOfFork = isForkServed(a) && e.index >= FORK_LAST_STEP
+      if (isLastOfFork && a.needsEvictingPoll && a.final === undefined) {
+        // The agent's end was read, and no carrier call comes that would make its final.
+        a.needsEvictingPoll = false
+        settle(a, STAND_IN_MODEL)
+      }
       if (a.final !== undefined) {
         for (const q of a.approvals.splice(0, a.approvals.length)) {
           // Codex fails a request pending at a turn transition itself (row 87); nobody declines it.
@@ -7496,11 +9229,12 @@ export function registerRoster(on: On, options: Options): void {
           a.transcript.lines.push(allowlistChangedLine(a.transcript.turnEnded.profile))
         }
         const lines = takeLines(a.transcript)
-        // Lines first, in a step of their own, so the final message is Codex's answer alone.
-        if (lines.length > 0) return yield* carrierStep($, e, a, lines)
+        // Lines first, in a step of their own, so the final message is Codex's answer alone. A fork's last step
+        // has no step after it: its lines stand before the answer, and no held message starts another turn.
+        if (lines.length > 0 && !isLastOfFork) return yield* carrierStep($, e, a, lines)
         // Messages held during this task: one more worker turn before the final (step 4, T4), under
         // the settings read again now; on a refusal they stay held and a later resume gives the reason.
-        if (isHeldTurnDue(a)) {
+        if (!isLastOfFork && isHeldTurnDue(a)) {
           const final = a.final
           const read = await startTurnSettings($, a)
           // Fix round 1 (T8-6): check, read, check, as the limit continue does. After the read, the
@@ -7527,7 +9261,15 @@ export function registerRoster(on: On, options: Options): void {
             if (read.stop !== undefined) return yield* finalStep($, e, a, [], `${a.final.text}\n\n${read.stop}`, a.final.usage, a.final.end)
           }
         }
-        return yield* finalStep($, e, a, [], a.final.text, a.final.usage, a.final.end)
+        return yield* finalStep($, e, a, a.final.isAlone === true ? ALONE : lines, a.final.text, a.final.usage, a.final.end)
+      }
+      if (isLastOfFork) {
+        // F1 (design 8.4, 4): the worker still works, and Claude Code's own bound is near. The turn's end parks it.
+        // The text stands without the worker's last lines, and without a note on commands that this park ends.
+        takeLines(a.transcript)
+        // A message that still waits for the worker's own turn: the end on record is an earlier turn's, and its jobs keep no worker.
+        if (a.selfWait !== undefined) a.transcript.turnEnded = undefined
+        return yield* finalStep($, e, a, [], FORK_STEPS_END, null, 'ended')
       }
       return yield* followStep($, e, a, next)
     }
@@ -7536,13 +9278,14 @@ export function registerRoster(on: On, options: Options): void {
   // Steer and held messages (Task 3): the main loop's SendMessage to a Roster agent, by agentId or
   // by name. Every other message goes on untouched.
   // "The wake as native": the hand-on starts the agent's engine turn, so no wake goes out until it completes.
-  on('tool.call', { tool: 'SendMessage' }, async ($, e, next) => serveSendMessage($, e as never, ((x: never) => (markHandOn(e as never), next(x))) as never) as never).catch(($, e, next) => sendCaught(e as never, next as never) as never)
+  on('tool.call', { tool: 'SendMessage' }, async ($, e, next) => (workerMark() ?? (await isRosterWorker($, next))) ? next(e) : serveSendMessage($, e as never, ((x: never) => (markHandOn(e as never), next(x))) as never) as never).catch(($, e, next) => (workerMark() ? next(e) : sendCaught(e as never, next as never) as never))
 
   // Interrupt on abort (Task 3, Task 5h.B): a Roster agent's turn that ended `aborted` sends its
   // unsent deny answers, then interrupts its Codex turn, unless a stop or the agent's end is in
   // flight; when Claude Code reports the agent `killed`, its Codex agent is parked too (M2c Task 4),
   // detached, so `next(e)` never waits for that park. The turn ends whatever this hook does.
   on('turn.complete', async ($, e, next) => {
+    if (workerMark() ?? (await isRosterWorker($, next))) return next(e)
     // D1 fix round 1 (D2-9; design §6): off the pin, a subagent's turn that ends, not aborted, with
     // no step this hook saw was never seen by `turn.step`: the stand-in model may have taken its step
     // on the main session's account. That is the one exposure the design accepts: core swap turns
@@ -7565,6 +9308,15 @@ export function registerRoster(on: On, options: Options): void {
     endTurnOwner(e.turnId)
     // Merge task, part 3: a turn's text that no step took ends with its turn, before any await.
     turnTexts.delete(e.turnId)
+    // A4b: an end in an error is Claude Code's own, since the mod answers its own failures as a text. It is
+    // noted before any await of this hook, so a spawn that comes meanwhile gets no name.
+    const ended = owner ?? (typeof e.agentId === 'string' ? e.agentId : undefined)
+    if (e.reason === 'error' && ended !== undefined) noteErrorEnd(ended)
+    // F1: a native fork is native for its turn alone. After every read of `notRoster` for this end, and before any await.
+    if (ended !== undefined && typeof e.turnId === 'string') endForkTurn(ended, e.turnId)
+    // F1: so do the leaves of a fork's carrier call.
+    const over = ended === undefined ? undefined : agents.get(ended)
+    if (over !== undefined) endForkCall(over)
     // The safety fix (S-3), round 2: a turn end credits the exposure slot nothing, but for one case
     // (exit c): a turn of the agent that ended aborted with no step 0 ran no step, and a new turn of
     // it would be a resume, which claims again. A spawn that waits reads core swap, which
@@ -7647,10 +9399,11 @@ export function registerRoster(on: On, options: Options): void {
     // Where the broker cannot park, a turn that emitted a final leaves its worker running: a stop would
     // end an agent a message could resume. A turn with no final is stopped.
     const unfollowedHow: 'park' | 'stop' | undefined = canAct('park') ? 'park' : hasFinal ? undefined : 'stop'
-    // A Workflow agent's worker ends with its turn, for every reason (claude-pool step 5, Task 2):
-    // nothing can resume a Workflow agent. The enforce re-entry after it reads only `a.lastAnswer`,
-    // never the worker. Never after the session's end.
-    const isWorkflowEnd = !isContinueCut && a?.workflow !== undefined && a.brokerId !== undefined && !a.isEnded && a.isParked !== true && a.endingStop === undefined && a.creating === undefined && !hasSessionEnded(a)
+    // A Workflow's Claude agent's worker ends with its turn, for every reason (claude-pool step 5,
+    // Task 2): nothing can resume a Workflow agent. The enforce re-entry after it reads only
+    // `a.lastAnswer`, never the worker. Never after the session's end. A Codex agent's turn end
+    // kills nothing, so a Workflow's Codex agent is not parked here.
+    const isWorkflowEnd = !isContinueCut && a?.engine === 'claude' && a.workflow !== undefined && a.brokerId !== undefined && !a.isEnded && a.isParked !== true && a.endingStop === undefined && a.creating === undefined && !hasSessionEnded(a)
     // Both parks start before `onTurnComplete` and mark the stop in flight at once, so an abort is
     // not interrupted, and a message admitted meanwhile waits for the park
     // (`resumeStep`) instead of starting a turn the park would end. Nothing waits for them here.
@@ -7713,41 +9466,45 @@ export function registerRoster(on: On, options: Options): void {
   // before anything else, mirrors Claude Code's deny rules, then asks by approver; a thrown or
   // overrunning check is a deny.
   on('tool.check', { tool: 'mcp__subagent-roster__approve' }, async ($, e, next) => {
+    if (workerMark() ?? (await isRosterWorker($, next))) return next(e)
     logCheck($, 'approve', e, next)
     if (isProbe) {
       // The confirm-only probe's own in-flight call alone is answered by the probe (M2c Task 1).
       const p = await probeApproveCheck($, e)
       if (p !== undefined) return p
     }
-    return checkApprove($, e)
-  }).catch(() => checkCaught())
+    return checkCall($, e, options, 'listed', () => checkApprove($, e))
+  }).catch((_$, e, next) => (workerMark() ? next(e) : isCaughtFork(e.agentId) ? { decision: 'deny', reason: FORK_DENY } : checkCaught()))
 
   // Serves the `approve` call: the card beneath, the pass signal, the broker's deadline. A thrown
   // serving hook answers the broker `deny` at once.
   on('tool.call', { tool: 'mcp__subagent-roster__approve' }, async ($, e, next) => {
+    if (workerMark() ?? (await isRosterWorker($, next))) return next(e)
     if (isProbe) {
       // The confirm-only probe's own in-flight call alone is answered by the probe (M2c Task 1).
       const p = await probeApproveCall($, e, next as never)
       if (p !== undefined) return p
     }
     return serveApprove($, e as never, next as never, STAND_IN_MODEL)
-  }).catch(($, e) => serveCaught($, e as never))
+  }).catch(($, e, next) => (workerMark() ? next(e) : serveCaught($, e as never)))
 
   // Stop (Task 4, Task 5f.3): TaskStop of a Roster agent, by agentId or name, lets core stop its
   // task first, then stops it through the broker, waits a bounded time for its end and appends
   // the outcome; a deny from beneath sends no stop.
   on('tool.call', { tool: 'TaskStop' }, async ($, e, next) => {
+    if (workerMark() ?? (await isRosterWorker($, next))) return next(e)
     // "The wake as native": a stopped agent is no longer kept, and its pending wakes are dropped.
     const id = (e as { task_id?: unknown }).task_id
     const a = typeof id === 'string' ? resolveAgent(id) : undefined
     if (a !== undefined) await unkeep($, a, 'stopped')
     return serveTaskStop($, e as never, next as never, options) as never
-  }).catch(($, e, next) => stopCaught(e as never, next as never) as never)
+  }).catch(($, e, next) => (workerMark() ? next(e) : stopCaught(e as never, next as never) as never))
 
   // Session end (Task 4): cancel the heartbeat, end the session's agents, write the marker. Every
   // reason takes this path: `/clear`, a plugin reload (`unload`) and a continuation included (V2,
   // Task 1: the carry across `/clear` and the hand-over are gone).
   on('session.end', async ($, e, next) => {
+    if (workerMark() ?? (await isRosterWorker($, next))) return next(e)
     // E2 (T3-04): which session ended, and which agents are its, before anything is awaited. The late
     // end of one this instance left already touches that one's agents alone, and no mark or count.
     const ending = beginSessionEnd($, e.sessionId)

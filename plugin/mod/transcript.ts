@@ -43,7 +43,7 @@
 //   `commentary` is a text row of its own, as a worker's text before a step, each of its lines
 //   through both helpers; the turn's answer is its `final_answer`, else its last message.
 
-import type { AgentEnded, AgentEvent, AgentParked, AgentState, Leftover, TurnEnded } from './contract.gen'
+import type { AgentEnded, AgentEvent, AgentParked, AgentState, Leftover, Reloaded, SubAgentsReloaded, TurnEnded, TurnStarted } from './contract.gen'
 import { noBackticks, stripUnsafe } from './safe'
 
 /** The broker's per-agent queue, which drops the oldest events past it. */
@@ -215,7 +215,7 @@ export function isStepText(line: string): boolean {
  */
 export type AccountNotice = { seq: number } & (
   | { kind: 'moved'; from: string; to: string; turnId?: string; resetsAtMs?: number; reason?: string; systemAccount?: true }
-  | { kind: 'skipped'; label: string; reason: string; resetsAtMs?: number; error?: string; feature?: string; why?: string }
+  | { kind: 'skipped'; label: string; reason: string; resetsAtMs?: number; error?: string; feature?: string; why?: string; duplicateOfSystem?: true }
 )
 
 /** A Codex notice's kind, as the person reads it (M2c Task 3). */
@@ -303,8 +303,9 @@ function turnNamed(data: Record<string, unknown>): string | undefined {
 
 /**
  * Whether an event is the end of turn `turnId` as a refusal the carrier continues (`roster.ts`
- * `refusalOf`): refused at a usage limit (`failed`, `limit` set), or ended by a park for the mode
- * (A5a Task 9: `interrupted`, `cause` `mode`, a change into Auto that did not take).
+ * `refusalOf`): refused at a usage limit, or for its account's login (package S1b) (`failed`, `limit`
+ * set for either), or ended by a park for the mode (A5a Task 9: `interrupted`, `cause` `mode`, a
+ * change into Auto that did not take).
  */
 function isRefusedEnd(data: Record<string, unknown>, turnId: string | undefined): boolean {
   if (turnId === undefined || data.type !== 'turn/ended' || data.turnId !== turnId) return false
@@ -360,8 +361,9 @@ export function foldedCount(t: Transcript, events: readonly AgentEvent[], mayCon
 }
 
 /**
- * Dogfood E4, fix round 2: whether a page ends the followed turn `t.turnId` at a usage limit (or, A5a
- * Task 9, by a park for the mode), with no agent's end read: a refusal only the carrier's fold continues. A reader that cannot continue it
+ * Dogfood E4, fix round 2: whether a page ends the followed turn `t.turnId` at a usage limit (or for
+ * its account's login, package S1b; or, A5a Task 9, by a park for the mode), with no agent's end
+ * read: a refusal only the carrier's fold continues. A reader that cannot continue it
  * (the relay's drain) leaves such a page unread for the carrier's poll. Pure.
  */
 export function owesContinue(t: Transcript, events: readonly AgentEvent[]): boolean {
@@ -406,6 +408,46 @@ export function describeLeftovers(x: { leftovers: readonly Leftover[]; inconclus
   if (x.inconclusive) parts.push('the cleanup was inconclusive')
   if (parts.length === 0) parts.push('no leftovers')
   return parts.join('; ')
+}
+
+/** The permission modes as a person reads them. A mode that is not here is named as Claude Code sends it. */
+const MODE_NAMES: ReadonlyMap<string, string> = new Map([
+  ['bypassPermissions', 'Bypass permissions'],
+  ['auto', 'Auto'],
+  ['plan', 'Plan'],
+])
+
+/**
+ * The lines of a turn's answer that carries `reloaded`: a Codex agent of full access got a sandbox, and
+ * its conversation is kept. The mode is the one that the thread was reloaded for, which can be another
+ * than the turn's. What the broker could not end is named under it.
+ */
+export function reloadedLines(r: Reloaded): string[] {
+  const mode = MODE_NAMES.get(r.mode) ?? fieldOf(r.mode, 'this mode')
+  const lines = [
+    `This Codex agent started in Bypass permissions. Its thread was reloaded with the sandbox for ${mode}. Roster tried to stop the background commands and Codex sub-agents that it knew of. Its conversation is kept.`,
+  ]
+  if (r.leftovers.length > 0 || r.inconclusive) lines.push(`${describeLeftovers(r)}.`)
+  return lines
+}
+
+/**
+ * The lines of an answer that carries `subAgents`: what a reload of a Codex agent's sub-agents did, after
+ * full access. One line for each outcome that has a number, and one sentence after the last of them.
+ */
+export function subAgentLines(n: SubAgentsReloaded): string[] {
+  const lines: string[] = []
+  if (n.reloaded > 0) lines.push(`${n.reloaded} Codex sub-agents of this agent were reloaded with its sandbox. Roster tried to end their background commands.`)
+  if (n.notBack > 0) lines.push(`${n.notBack} Codex sub-agents of this agent were not brought back. They were not loaded when Roster checked.`)
+  if (n.uncertain > 0)
+    lines.push(`Roster could not verify that ${n.uncertain} Codex sub-agents of this agent stopped. They may still run without a sandbox. Send another message to try again, or stop the agent.`)
+  if (lines.length > 0) lines.push('Work that was interrupted may need to be asked for again.')
+  return lines
+}
+
+/** What an answer tells of a change back from full access: of the agent's thread, then of its sub-agents. */
+export function changeLines(r: Pick<TurnStarted, 'reloaded' | 'subAgents'>): string[] {
+  return [...(r.reloaded === undefined ? [] : reloadedLines(r.reloaded)), ...(r.subAgents === undefined ? [] : subAgentLines(r.subAgents))]
 }
 
 /** Why a command's state is not known (`Transcript.unsure`). */
@@ -813,7 +855,9 @@ function accountNotice(type: string, seq: number, data: Record<string, unknown>)
   // D2: which feature stopped the move, and why (`codex-feature-off` only).
   const feature = str(data.feature)
   const why = str(data.why)
-  return { seq, kind: 'skipped', label, reason, ...reset, ...(error === undefined ? {} : { error }), ...(feature === undefined ? {} : { feature }), ...(why === undefined ? {} : { why }) }
+  // A3c: a `duplicate` of the System default Claude account; only `true` counts.
+  const mark = data.duplicateOfSystem === true ? { duplicateOfSystem: true as const } : {}
+  return { seq, kind: 'skipped', label, reason, ...reset, ...(error === undefined ? {} : { error }), ...(feature === undefined ? {} : { feature }), ...(why === undefined ? {} : { why }), ...mark }
 }
 
 /** How many commands the still-running paragraph names; the rest are counted. */
@@ -840,8 +884,9 @@ export type Hedge = 'dropped' | 'parked' | 'unknown'
 
 /**
  * How the paragraph ends: the command's own exit or the agent's end, by examples (Task 5h.C review,
- * O2). A Workflow agent has no view and no later turn: its worker is parked when its turn ends
- * (claude-pool step 5, Task 2), so its paragraph says that instead (`WORKFLOW_ENDS`). An Agent-tool
+ * O2). A Workflow's Claude agent has no view and no later turn: its worker is parked when its turn
+ * ends (claude-pool step 5, Task 2), so its paragraph says that instead (`WORKFLOW_ENDS`). A
+ * Workflow's Codex agent is not parked there, and has a Codex agent's words. An Agent-tool
  * Claude agent's worker is parked right after its result too, and a message resumes the agent
  * (claude-pool step 5, Task 5), so its paragraph names the park (`TOOL_AGENT_ENDS`).
  */
@@ -851,7 +896,7 @@ function endsOf(w: Words, isWorkflow: boolean): string {
   return `or this ${w.agent} ends (for example TaskStop, a stop in its view, or the end of this Claude Code session), whichever comes first.`
 }
 
-/** How a Workflow agent's still-running paragraph ends (claude-pool step 5, Task 3). */
+/** How a Workflow's Claude agent's still-running paragraph ends (claude-pool step 5, Task 3). */
 export const WORKFLOW_ENDS = 'until this agent ends: its worker is parked right after this result, which ends them'
 
 /** How an Agent-tool Claude agent's still-running paragraph ends (claude-pool step 5, Task 5). */

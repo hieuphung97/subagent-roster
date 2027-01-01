@@ -28,11 +28,6 @@
 //   a stop; core's wording is never matched.
 // - A create in flight (review P1): the stop waits for it, then stops the new Codex agent and the
 //   step follows no turn. A create not yet sent is never sent (`postCreate`, `roster.ts`).
-//   - A profile-mismatch recreate is a create in flight from its stop of the old agent on (Task
-//     5f.3b, re-review R1): the stop leaves the old agent to the recreate, its decision abandons the
-//     new create (or stops the new agent once it lands), and the result never reports the old end
-//     as this agent's: an abandoned recreate's result quotes the recreate's own stop of the old
-//     agent as it came out, and so does a later TaskStop (remediation, finding 2).
 //   - The wait on a create has the mod's own bound, `STOP_WAIT_MS` (re-review R2). Past it the
 //     result says the create has not landed, and the create's own path stops the agent if it lands.
 //     The hand-over is kept on the creation, so neither a resume's reset nor a later TaskStop's
@@ -42,14 +37,14 @@
 //   still names its status, tier and leftovers.
 // - An agent another process started (`isForeign`, `roster.ts`) is not reachable: core stops its
 //   task, and the result says no stop could be sent.
-// - The same stop and wait end an agent the mod recreates on profile-mismatch (`roster.ts`), and an
-//   agent whose aborted turn Claude Code reports `killed` (`turn.complete`, Task 5h.B). A TaskStop
-//   while that stop runs waits on it and names its end; it posts no second stop.
+// - The same stop and wait end an agent whose aborted turn Claude Code reports `killed`
+//   (`turn.complete`, Task 5h.B). A TaskStop while that stop runs waits on it and names its end; it posts no second stop.
 
 import type { EngineInterface, Timer } from 'claude-code'
 
 import { noteFoldedOf, noteSystemMarks } from './accountline'
-import { eventLog, logCall, markStopInFlight, resolveAgent, wordsOf, type Creation, type RosterAgent } from './agent'
+import { eventLog, isGone, logCall, markStopInFlight, resolveAgent, wordsOf, type Creation, type RosterAgent } from './agent'
+import { decideFork } from './fork'
 import { callAgent, describe, type BrokerLink, type Reply } from './broker'
 import { MAX_WAIT_SECS, SHAPES, type AgentEnded, type AgentEventsPage, type AgentParked, type AgentState } from './contract.gen'
 import { mismatch } from './ensure'
@@ -95,7 +90,6 @@ function isAgentEnded(x: unknown): x is AgentEnded {
 export function recordStateEnd(a: RosterAgent, s: AgentState): string {
   a.isEnded = true
   a.isEndRead = true
-  a.abandonedRecreate = undefined
   a.recordedEnd = `the ${wordsOf(a).agent} ended (${s.endStatus ?? 'ended'}/${s.endReason ?? 'unknown'}, ${s.tier}); ${describeLeftovers(s)}`
   return a.recordedEnd
 }
@@ -103,7 +97,6 @@ export function recordStateEnd(a: RosterAgent, s: AgentState): string {
 /** Records that the broker has no record of the agent (a 404 on its read), in words. */
 export function recordNoRecord(a: RosterAgent, r: Exclude<Reply, { kind: 'ok' }>): string {
   a.isEnded = true
-  a.abandonedRecreate = undefined
   a.recordedEnd = `the broker has no record of the ${wordsOf(a).agent} (${describe(r)}); leftovers unknown`
   return a.recordedEnd
 }
@@ -380,26 +373,9 @@ const NOT_STOPPED = (w: Words): string => `${PREFIX}: TaskStop was denied, so th
 /** What a deny adds when an earlier TaskStop handed its stop over to a create still in flight (remediation, finding 3). */
 const HANDED_OVER_HOLDS = (w: Words): string => `An earlier TaskStop's stop still holds: no turn will be followed, and once the create lands its ${w.agent} is stopped.`
 
-/** A recreate's own stop of its old Codex agent, quoted as it came out (Task 5f.3b remediation, finding 2). */
-export function recreateStopText(oldEnd: string | undefined): string {
-  return `the recreate's stop of the old Codex agent: ${oldEnd ?? 'its outcome is unknown'}`
-}
-
-/**
- * What a later TaskStop names of an agent whose recreate was abandoned before its new create was
- * sent: by a TaskStop (Task 5f.3b remediation, finding 2), or by Claude Code's kill (Task 5h.B
- * review, finding 2).
- */
-export function abandonedRecreateText(oldEnd: string | undefined, by: 'TaskStop' | 'killed' = 'TaskStop'): string {
-  const who = by === 'killed' ? 'Claude Code killed this agent' : 'a TaskStop stopped its recreate'
-  return `${who} before the new Codex agent was created; ${recreateStopText(oldEnd)}`
-}
-
 /** What a second TaskStop says of an agent whose end the mod already read. */
 function alreadyEnded(a: RosterAgent): string {
-  // An abandoned recreate first: the transcript's `agent/ended` is the old agent's (finding 2).
   const w = wordsOf(a)
-  if (a.abandonedRecreate !== undefined) return `the ${w.agent} had already ended: ${a.abandonedRecreate}`
   const ended = a.transcript.agentEnded
   if (ended !== undefined) return `the ${w.agent} had already ended: ${endedText(ended, w)}`
   if (a.recordedEnd !== undefined) return `the ${w.agent} had already ended: ${a.recordedEnd}`
@@ -420,9 +396,11 @@ export async function serveTaskStop<R>($: EngineInterface, e: StopEvent, next: (
     return { deny: ambiguityText(id, target.ids, 'stop', hasCodexAgent(target.ids)) }
   }
   const a = target.a
+  // F1 (design 8.1): a fork's start that is still open ends here, whatever Claude Code then answers; also one whose
+  // create has failed, and that is about to be handed on.
+  if (a.fork !== undefined && decideFork(a.fork, 'ended')) a.fork.isStopped = true
   const log = (outcome: string, core: CoreStop) => writeLine($, eventLog, { t: 'stop', agentId: a.agentId, brokerId: a.brokerId ?? null, core, outcome })
-  // A recreate in flight is not an ended agent, though its old Codex agent may have ended (re-review R1).
-  if (a.isForeign === true || (a.isEnded && a.creating === undefined)) {
+  if (a.isForeign === true || isGone(a)) {
     // Nothing to stop through the broker: core stops its task, and the result says why.
     const r = await next(e)
     const outcome =
@@ -480,17 +458,10 @@ async function stopOutcome($: EngineInterface, options: Options, a: RosterAgent,
       // stopped once, by this TaskStop or by the create's own path.
       if (pending.outcome === undefined) {
         pending.isStopHandedOver = true
-        return `its ${w.agent}'s ${pending.isRecreate ? 're' : ''}create had not landed after ${Math.round(STOP_WAIT_MS / 1000)} s; no turn will be followed, and once the create lands its ${w.agent} is stopped`
+        return `its ${w.agent}'s create had not landed after ${Math.round(STOP_WAIT_MS / 1000)} s; no turn will be followed, and once the create lands its ${w.agent} is stopped`
       }
     }
-    if (pending.outcome === 'abandoned') {
-      // The recreate's own stop of the old agent is quoted as it came out, never claimed (finding 2).
-      // A recreate is a Codex agent's only: a Claude agent runs in bypassPermissions only.
-      return pending.isRecreate
-        ? `its Codex agent was being recreated for a sandboxed mode, and the new one was never created; ${recreateStopText(pending.oldEnd)}`
-        : `no ${w.agent} was running for this agent; none was created for this turn`
-    }
-    if (pending.outcome === 'failed') return `no ${w.agent} was running for this agent (its ${pending.isRecreate ? 're' : ''}create failed)`
+    if (pending.outcome === 'failed') return `no ${w.agent} was running for this agent (its create failed)`
     // A create whose reply was cut (create-cut-broker/R1, M2c Task 7g): looked for, and what it made
     // is stopped here, never read as an end it never had.
     if (pending.outcome === 'lost') {
@@ -588,8 +559,8 @@ async function stopInProgress<R>(
     const w = wordsOf(a)
     return appendOutcome(r, held ? `${NOT_STOPPED(w)} ${HANDED_OVER_HOLDS(w)}` : NOT_STOPPED(w))
   }
-  // 3. The Codex agent, with the bounded wait for its end. A create in flight (a first create, or a
-  //    recreate from its stop of the old agent on) is waited for first, at most `STOP_WAIT_MS`
+  // 3. The Codex agent, with the bounded wait for its end. A create in flight is
+  //    waited for first, at most `STOP_WAIT_MS`
   //    (review P1, re-review R1, R2): once it lands, the new Codex agent is stopped. A create not yet
   //    sent reads this decision itself before it is sent, and is abandoned (`postCreate`, `roster.ts`;
   //    M2c Task 7h: no tick between the two is needed).
@@ -620,7 +591,7 @@ export function stopCaught<R>(e: StopEvent, next: ((e: StopEvent) => Promise<R>)
   const a = id === undefined ? undefined : resolveAgent(id)
   if (a === undefined) return next(e)
   if (next.called === true) {
-    if (a.isEnded || a.isForeign === true) return next(e)
+    if (isGone(a) || a.isForeign === true) return next(e)
     a.stopInFlight = undefined
     return next(e).then((r) => appendOutcome(r, stopRetry(wordsOf(a))))
   }

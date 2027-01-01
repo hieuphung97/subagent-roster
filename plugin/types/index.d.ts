@@ -55,6 +55,12 @@ declare module 'claude-code' {
       lateAgents: null
       /** The M2c probe's record of the mod instance that last wrote it (plan M2c Task 5; `m2cprobe.ts`), only while `m2cProbe` is on. */
       probeMark: { tag: string; loadedAt: number; lastAt: number; lastWhere: string } | null
+      /**
+       * A Codex Agent call that the mod changed ended, was not cut off, and no agent start was seen for
+       * it (`roster.ts`, the Agent `tool.call` hook). `true` or never written, and without `lasts`. It
+       * says nothing of the call: no name, no id, no text.
+       */
+      changedCallReturned: true
     }
   }
 }

@@ -41,11 +41,12 @@
 
 import type { EngineInterface, On, Register } from 'claude-code'
 import { waitLine, localOffset } from './accountline'
-import type { RosterAgent } from './agent'
+import { isGone, type RosterAgent } from './agent'
 import { codexModelText, firstLine, holdRedraw, releaseRedraw, viewFailed, type View } from './agentrow'
 import { shownEffort, shownModel, tokenCount } from './facts'
 import { isPoolMode } from './poolmode'
 import { currentSettings } from './rostersettings'
+import { isRosterWorker, workerMark } from './worker'
 
 type Options = Parameters<Register>[1]
 export type LineState = 'running' | 'paused' | 'done' | 'failed' | 'stopped'
@@ -85,9 +86,9 @@ export function duration(ms: number): string {
 
 /**
  * The line's kind: `Codex` for a Codex agent; for a Claude agent the rail row's own word, the kind
- * its pool-mode spawn recorded, else `Claude`. `isPool` is the mode now. The word follows the record,
- * as the rail row's does since pane P5: only a pool-mode spawn records a kind, so the line and the
- * rail agree whatever the mode is now.
+ * its pool-mode spawn or a fork's claim recorded, else `Claude`. `isPool` is the mode now. The word follows the record,
+ * as the rail row's does since pane P5: only a pool-mode spawn and the claim of a
+ * fork (F1) record a kind, so the line and the rail agree whatever the mode is now.
  */
 export function lineKind(a: RosterAgent, isPool: boolean): string {
   void isPool
@@ -301,6 +302,7 @@ function agentOfRow(agents: ReadonlyMap<string, RosterAgent>, toolUseId: unknown
 /** Registers the line's render hook: the `Agent` ToolUse row, on `desktop` only. */
 export function registerAgentLine(on: On, agents: ReadonlyMap<string, RosterAgent>, options: Options): void {
   on('ui.render', { component: 'ToolUse', surface: 'desktop', props: { tool: 'Agent' } }, async ($, e, next) => {
+    if (workerMark() ?? (await isRosterWorker($, next))) return next(e)
     if (e.component !== 'ToolUse') return next(e)
     const a = agentOfRow(agents, e.props.tool_use_id)
     if (a === undefined) return next(e)
@@ -308,7 +310,7 @@ export function registerAgentLine(on: On, agents: ReadonlyMap<string, RosterAgen
     desktopSeen($)
     // This running line, drawn: it holds the timer, whatever made its record (a carry, a claim).
     // A line with no spawn time has no time part, so no timer.
-    if (a.endState === undefined && !a.isEnded && a.spawnedAtMs !== undefined && !lineHolders.has(a)) {
+    if (a.endState === undefined && !isGone(a) && a.spawnedAtMs !== undefined && !lineHolders.has(a)) {
       lineHolders.add(a)
       holdLine($, a)
     }

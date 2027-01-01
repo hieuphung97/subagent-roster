@@ -1963,22 +1963,3 @@ export function settingsRecord(read: Read, probes: readonly ProbeRecord[], at: {
     probes: probes.map((p) => ({ domain: p.domain, decision: p.decision, ...(p.error === undefined ? {} : { error: p.error }), ...(p.shape === undefined ? {} : { shape: p.shape }) })),
   }
 }
-
-/**
- * The allowlist a turn runs under, as the broker keys its profiles (§3): the domains when the
- * sandbox is on, the mode is not `plan` and the list is non-empty; otherwise `''` (no allowlist).
- */
-export function allowlistKey(sandbox: ClaudeSandbox, mode: string): string {
-  if (!sandbox.enabled || mode === 'plan') return ''
-  return [...new Set((sandbox.allowedDomains ?? []).map(norm))].sort().join(' ')
-}
-
-/**
- * Whether a resume's network is an allowlist other than the one the agent started with (§3: the
- * broker has no profile for it and runs the turn with the network off). Compared on what the mod
- * sent, never on the profile id the broker names.
- */
-export function isAllowlistChanged(first: string | undefined, now: ClaudeSandbox, mode: string): boolean {
-  const key = allowlistKey(now, mode)
-  return first !== undefined && key !== '' && key !== first
-}

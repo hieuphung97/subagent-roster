@@ -9,6 +9,8 @@
 // - `signin-unknown`, the one coded 404: `SIGNIN_ENDED_LINE`.
 // - `codex-feature-off`, or a code this mod does not know (D2): the broker's `safe`, its prepared line
 //   with no key and no name, scrubbed.
+// - `accounts-refused` and `signin-busy` (Y1): the broker's `safe` too, scrubbed. With none, or one
+//   that the scrub leaves empty, the line of the next point.
 // - Any other failure: `FAILED_LINE` with the contract's code when it names one. The broker's own
 //   `error` text is never drawn: it may name an account by its key.
 //
@@ -19,7 +21,7 @@ import type { EngineInterface } from 'claude-code'
 
 import { call, type BrokerLink, type Reply } from './broker'
 import { safeClip } from './codex'
-import { currentLink, retryUnreached } from './link'
+import { currentLink, isUnreached, retryUnreached } from './link'
 import { mismatch } from './ensure'
 import {
   SHAPES,
@@ -45,6 +47,13 @@ export const NO_BROKER_LINE = 'The broker is not running yet.'
 /** The codes of the pane contract that a failed read may name. */
 const PANE_CODES = new Set(['accounts-refused', 'pool-busy', 'settings-changed', 'settings-busy', 'identity-changed', 'signin-busy', 'signin-unknown', 'broker-stopping', 'forbidden-peer', 'codex-feature-off'])
 
+/**
+ * The two codes whose `safe` is drawn only when the scrub leaves words in it; else the code line is
+ * (Y1). `codex-feature-off`, and a code this mod does not know, draw their `safe` with no such test
+ * (`lineOf`).
+ */
+const SAFE_CODES = new Set(['accounts-refused', 'signin-busy'])
+
 /** A failed read, in words a person reads: the code only when the contract names it. */
 export function failedLine(code: string | undefined): string {
   return code !== undefined && PANE_CODES.has(code) ? `The broker could not answer (${code}).` : 'The broker could not answer.'
@@ -59,8 +68,9 @@ export function lineOf(r: Exclude<Reply, { kind: 'ok' }>): PaneRead<never> {
   if (r.kind === 'http' && r.code === 'signin-unknown') return { ok: false, line: SIGNIN_ENDED_LINE }
   if (r.kind === 'down') return { ok: false, line: 'The broker could not be reached.' }
   const code = r.kind === 'http' && r.code !== undefined && PANE_CODES.has(r.code) ? r.code : undefined
-  if (r.kind === 'http' && r.code !== undefined && r.safe !== undefined && (code === undefined || code === 'codex-feature-off')) {
-    return { ok: false, line: safeClip(r.safe, 400), ...(code === undefined ? {} : { code }) }
+  if (r.kind === 'http' && r.code !== undefined && r.safe !== undefined) {
+    const line = safeClip(r.safe, 400)
+    if (code === undefined || code === 'codex-feature-off' || (SAFE_CODES.has(code) && line !== '')) return { ok: false, line, ...(code === undefined ? {} : { code }) }
   }
   return code === undefined ? { ok: false, line: failedLine(undefined) } : { ok: false, line: failedLine(code), code }
 }
@@ -95,6 +105,25 @@ export function readSessionAgents($: EngineInterface, configured: unknown): Prom
 /** `GET /settings`. */
 export function readSettings($: EngineInterface, configured: unknown): Promise<PaneRead<RosterSettings>> {
   return paneCall($, configured, 'RosterSettings', 'GET', '/settings')
+}
+
+/** What one send of a spawn's settings read came to: the settings; no broker ran it; or anything else. */
+export type SettingsSend = { kind: 'ok'; body: RosterSettings } | { kind: 'unreached' } | { kind: 'failed' }
+
+/**
+ * `GET /settings` over `link`, once, with no second send and no start of the broker: a new spawn's read
+ * runs its own (`rostersettings.ts` `readForSpawn`). Never throws.
+ */
+export async function sendSettingsRead($: EngineInterface, link: BrokerLink): Promise<SettingsSend> {
+  let r: Reply<RosterSettings>
+  try {
+    r = await call<RosterSettings>($, link, 'GET', '/settings')
+  } catch {
+    return { kind: 'failed' }
+  }
+  if (isUnreached(r)) return { kind: 'unreached' }
+  if (r.kind !== 'ok' || mismatch(SHAPES.RosterSettings, r.body) !== undefined) return { kind: 'failed' }
+  return { kind: 'ok', body: r.body }
 }
 
 /** `GET /codex-models`. */

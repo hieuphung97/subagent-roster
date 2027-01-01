@@ -111,7 +111,7 @@ import { PASS_SIGNAL_VERSIONS } from './versions.gen'
 import { checkShapeError } from './toolcheck'
 import { codexRelayDenial, codexStampProblem } from './codex'
 import type { Escape } from './settings'
-import { approverShapeError, isApproveStepOn, logApproveStep, shown } from './approvestep'
+import { approverShapeError, logApproveStep } from './approvestep'
 import { owesContinue } from './transcript'
 import { noteFacts } from './facts'
 import { noteBlocksOf, noteSystemMarks } from './accountline'
@@ -1491,10 +1491,6 @@ export async function serveApprove($: EngineInterface, e: ToolEvent, next: ((e: 
     return { result: 'deny' }
   }
   try {
-    // The approve step probe (kept for the measurement rows, Task 2g): the clock is read only under it
-    // (Task 2d review, M1; pinned by a row since the Task 2f review, M3), and so is the verdict line.
-    const isProbed = isApproveStepOn()
-    const startedAt = isProbed ? await $.clock.now() : 0
     const first = await Promise.race([settled(() => next(e)), timer.fired, drain.over])
     if (first === TIMED_OUT) return await timedOut()
     if (first === TURN_OVER) return await turnOver()
@@ -1557,27 +1553,6 @@ export async function serveApprove($: EngineInterface, e: ToolEvent, next: ((e: 
         // contents `quoted` already made safe; any other text has its backticks made quotes.
         why = isNoVerdict(text) ? 'auto mode gave this relayed request no verdict, so Subagent Roster denied it' : reasonShown(text)
       }
-    }
-    if (isProbed) {
-      // The approve step probe: core's answer is logged, and the probe never allows (measurement only).
-      const value = 'error' in first ? undefined : obj(first.value)
-      const text = 'error' in first ? `thrown: ${errorText(first.error)}` : textOf(value)
-      await logApproveStep($, 'verdict', {
-        agentId: a.agentId,
-        approvalId: b.approvalId,
-        kind: b.input.kind,
-        viaModel: b.viaModel === true,
-        checkVerdict: b.verdict ?? null,
-        isError: value?.isError === true,
-        isPass: decision === 'allow',
-        isPassSentence: 'error' in first ? false : isPassSignal(first.value, currentEngineVersion(), recordedStrings(b)),
-        isNoVerdict: isNoVerdict(text),
-        text: shown(text),
-        ms: (await $.clock.now()) - startedAt,
-        relay: { decision, why: shown(why, 300) },
-      })
-      if (decision === 'allow') why = 'the approve step probe never allows; Claude Code allowed this call'
-      decision = 'deny'
     }
     if (isAborted() || b.queued !== undefined) return await aborted()
     drain.halt()

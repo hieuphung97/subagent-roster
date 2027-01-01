@@ -40,7 +40,8 @@ export type AccountMoved = {
   from: string
   /**
    * Absent for a usage limit; `ineligible` when the old folder did not offer the agent's
-   * model (claude-pool step 2, Task 8).
+   * model (claude-pool step 2, Task 8). `sign-in` when the vendor refused the Codex turn for
+   * the login of the old account (package S1b).
    */
   reason?: string | null
   /**
@@ -51,7 +52,9 @@ export type AccountMoved = {
   /**
    * A3a (design 5.5): `true` when a Codex agent moved onto the system ChatGPT account (the
    * system Codex home) while the pool file that the move's pick read listed at least one Codex
-   * entry, in any state. Absent otherwise, and always for a Claude agent.
+   * entry, in any state. A3b (design 6.8): the same when a Claude agent moved onto the system
+   * Claude entry (the person's default Claude login) while that file listed at least one Claude
+   * entry. Absent otherwise.
    */
   systemAccount?: boolean | null
   /**
@@ -77,8 +80,11 @@ export type AccountMoved = {
  * folder that failed its folder check), `recorded-refused` (a create passed over a folder
  * recorded refused for an API key or a provider), `ineligible` (a create passed over a folder
  * whose account does not offer its model, until `resetsAtMs`, the mark's time) and `duplicate`
- * (the folder is signed in to the same account as an earlier one) (Task 8); a later build may
- * add words. The Codex pool, part D: `move-failed`, a Codex agent's move to the folder failed and
+ * (the folder is signed in to the same account as an earlier one, or, with `duplicateOfSystem`, as
+ * the person's default Claude login) (Task 8), and `changed` (the last check of a move's
+ * target failed, right before its worker's start, for another reason than that duplicate: for
+ * example, the account was switched off, removed or flagged after its pick, or the pool file could
+ * not be read; no worker started there; A3c); a later build may add words. The Codex pool, part D: `move-failed`, a Codex agent's move to the folder failed and
  * the agent waits on its own account, with `error`; `codex-feature-off` (D2), the same, because a
  * feature the move needs is off on that Codex: nothing was copied or forked, and `feature` and
  * `why` say which and why. The label is for the person's drawing only.
@@ -87,6 +93,11 @@ export type AccountMoved = {
  */
 export type AccountSkipped = {
   agentId: string
+  /**
+   * `true` for a `duplicate` whose folder is signed in to the account of the person's default
+   * Claude login while the system Claude entry is on (A3c). Absent otherwise.
+   */
+  duplicateOfSystem?: boolean | null
   /**
    * Set for `move-failed` (the failure's class and a scrubbed text, with no rollout path,
    * account folder, thread id or e-mail; the Codex pool, part D) and for `codex-feature-off`
@@ -103,7 +114,7 @@ export type AccountSkipped = {
   label: string
   /**
    * `exited`, `refused`, `signed-out`, `limit`, `unusable`, `recorded-refused`, `ineligible`,
-   * `duplicate`, `move-failed` or `codex-feature-off`.
+   * `duplicate`, `changed`, `move-failed` or `codex-feature-off`.
    */
   reason: string
   /**
@@ -164,7 +175,7 @@ export type AccountView = {
    * workspace name, or the plan word, when two entries share the address; "Claude account N"
    * or "ChatGPT account N" before an address is known, where N is the position
    * `accounts list` prints (1-based in the pool file, both vendors counted), not `position`;
-   * "System default" for the system Codex home. Optional so an older broker's reply still
+   * "System default" for a vendor's system entry. Optional so an older broker's reply still
    * reads.
    */
   name?: string | null
@@ -192,12 +203,16 @@ export type AccountView = {
   retryUntilMs?: string | null
   /**
    * One of `ready`, `inUse`, `limit`, `signedOut`, `needsSignIn`, `refused`, `duplicate`,
-   * `off`. A stored `refused` or `signedOut` is kept when the entry is off (`enabled` false);
-   * `off` is an entry that is off with no such record.
+   * `off`, `notRead`, `apiKey`. A stored `refused` or `signedOut` is kept when the entry is off
+   * (`enabled` false); `off` is an entry that is off with no such record. Of the default Claude
+   * login alone: `notRead` (the broker has not read its login yet) and `apiKey` (it is not
+   * signed in with a subscription); its `signedOut` is no stored record, so it is `off` when
+   * the entry is off.
    */
   state: string
   /**
-   * The implicit system Codex home (`codex-system`).
+   * A vendor's system entry: the implicit system Codex home (`codex-system`), or the person's
+   * default Claude login (`claude-system`), which only the person's own broker lists.
    */
   system: boolean
   /**
@@ -255,6 +270,10 @@ export type AgentClaimed = {
 export type AgentContinued = {
   agentId: string
   /**
+   * As [`TurnStarted::network_list_not_held`], for the new turn.
+   */
+  networkListNotHeld?: boolean
+  /**
    * `moved` (the agent goes on, on another pool folder, in a new turn), `resumed` (on its own
    * folder, once its reset has passed, in a new turn), `skipped` (the folder tried did not
    * start a worker; the agent is parked, and the next continue tries the next folder), `wait`
@@ -263,6 +282,19 @@ export type AgentContinued = {
    */
   outcome: string
   protocolVersion: number
+  /**
+   * For `moved` and `resumed` of a Codex agent: the `readingKey` of the request whose settings the
+   * new turn runs in (A5c, D4). Absent when the turn runs in the refused turn's own mode.
+   */
+  readingKey?: string
+  /**
+   * As [`TurnStarted::reloaded`].
+   */
+  reloaded?: Reloaded
+  /**
+   * As [`TurnStarted::sub_agents`].
+   */
+  subAgents?: SubAgentsReloaded
   /**
    * The new turn, for `moved` and `resumed` only.
    */
@@ -299,7 +331,10 @@ export type AgentCreated = {
   /**
    * A3a (design 5.5): `true` when the agent starts on the system ChatGPT account (the system
    * Codex home) while the pool file lists at least one Codex entry, in any state: a placed
-   * create whose pick took it, or a sandboxed create. Absent otherwise. The result that
+   * create whose pick took it, or a sandboxed create. A3b (design 6.8): also when a Claude
+   * agent's create took the system Claude entry (the person's default Claude login) while the
+   * pool file that its pick read lists at least one Claude entry, in any state. Absent
+   * otherwise. The result that
    * `GET /agents/created/{createKey}` keeps carries it too. The mod's notice reads it alone; a
    * mod that does not know it changes nothing.
    */
@@ -1042,18 +1077,34 @@ export type CodexUsage = {
 /**
  * `POST /agents/{id}/continue` request body (claude-pool step 2, Task 3): a Claude agent whose
  * last turn its account refused at a usage limit goes on, on the first pool folder that can
- * serve its model. A Codex agent placed on a pool account (the Codex pool, part C) goes on on its
- * own account only: `wait`, `none` or `resumed`.
+ * serve its model. A Codex agent goes on the same way, on its own account or on the next one.
+ *
+ * A Codex agent's turn runs in what the request names (A5c, D4): `permissionMode`, `claudeSandbox`,
+ * `denyRules` and `askCommands`. That holds only when `denyRules` and `readingKey` are both there. When
+ * one is missing, the turn runs in the refused turn's own mode, whatever the request names.
  *
  * Route: POST /agents/{id}/continue request body.
  */
 export type ContinueAgent = {
   /**
+   * As [`StartTurn::ask_commands`], for a Codex agent.
+   */
+  askCommands?: boolean | null
+  /**
    * As [`CreateAgent::auto_rules`], for the worker this continue starts.
    */
   autoRules?: AutoRules
   claudeSandbox: ClaudeSandbox
+  /**
+   * As [`StartTurn::deny_rules`], for a Codex agent.
+   */
+  denyRules?: string[] | null
   permissionMode?: string | null
+  /**
+   * The key of the reading of the session's mode that this request was made from (A5c, D4), for a
+   * Codex agent: 8 to 64 of `A-Z a-z 0-9 _ -`. Each request made from one reading carries the same.
+   */
+  readingKey?: string | null
   /**
    * The refused turn's id, from its `turn/ended`.
    */
@@ -1169,6 +1220,15 @@ export type CreateAgent = {
    */
   model?: string | null
   /**
+   * F1 (#141): the absolute path of the parent session's transcript, which a fork's worker starts
+   * from. It comes with `engine: "claude"` and `claudeKind: "fork"` only, and that kind never comes
+   * without it. Its file is named `<claudeSessionId>.jsonl` in a folder of a `projects` folder, and
+   * is a regular file, no symbolic link, owned by the broker's user. The broker checks the path and
+   * the file's metadata, and never opens the file. Else 409 `parent-transcript`, which names the
+   * check that failed and never the path.
+   */
+  parentTranscript?: string | null
+  /**
    * The parent session's permission mode: `plan`, `default`, `acceptEdits`, `auto`,
    * `bypassPermissions`, `dontAsk`. Absent means `default`; any other value is treated like
    * `dontAsk` (§3).
@@ -1214,10 +1274,17 @@ export type ErrorBody = {
    * `cwd-protected`, `project-untrusted`, `project-trust-unresolved`, `forbidden-peer`,
    * `not-owner`, `agent-ended`, `agent-parking`, `not-handed-over`, `codex-untested`,
    * `instance-busy`, `create-key-used`, `create-abandoned`, `create-in-flight`,
-   * `create-unknown`; `session-succeeded` (409: the calling mod instance's Claude Code session
+   * `create-unknown`; `change-open` (409: Codex has not yet answered an earlier request that
+   * changes the thread of this Codex agent, so the turn did not run and nothing was sent; a later
+   * message can try again; A5c); `reload-failed` (409: a Codex agent that ran at full access could
+   * not be shown to be in its sandbox, so the turn did not run; the agent and its conversation are
+   * kept, and a later message can try again; A5c); `session-succeeded` (409: the calling mod instance's Claude Code session
    * went on in another session, which its agents belong to from then on; nothing was done;
    * E2, issue #135); `stale-session` (409: the request's `SESSION_HEADER` states a session that its
-   * mod instance has left; nothing was done; E2); `not-claude` (404: `GET /agents/claude/{claudeAgentId}` names no Claude
+   * mod instance has left; nothing was done; E2); `parent-transcript` (409: a create's
+   * `parentTranscript` came with another engine or kind than a fork's, was missing for a fork, or
+   * its path or its file's metadata failed a check, which the text names without the path; nothing
+   * was started; F1, #141); `not-claude` (404: `GET /agents/claude/{claudeAgentId}` names no Claude
    * agent; block 1, part B); for a Claude agent (decision 0008 §5 (b)), `worker-refused` (502: the
    * worker exited, timed out, failed the init guard, could not be followed, or its row could
    * not be recorded while a create or a resume booted it, or a follow-up's prompt could not
@@ -1252,8 +1319,14 @@ export type ErrorBody = {
    * has not passed, for the model or for the whole account; nothing was started; `untilMs`
    * holds the earliest reset; item 302 (7)); `codex-system-limit` (503: a Codex create that
    * runs on the system ChatGPT account found that account at a usage limit that has not
-   * passed; nothing was started and no other account was tried; `untilMs` holds the reset and
-   * `otherAccounts` whether the pool holds another ChatGPT account that is switched on; A5a);
+   * passed; nothing was started and no other account was tried; `untilMs` holds the reset;
+   * A5a); `account-changed` (503: the last check of the account that a create's pick took failed,
+   * right before the agent's start: for example, the account was switched off, removed or flagged
+   * since, it became a duplicate of the system account, or the pool file could not be read; no
+   * agent was started there, and a new create picks again; A3c; or a Claude create's worker, not a
+   * fork's, said at its start check that its pool folder is not signed in, and the folder's record
+   * says so: no prompt was sent, the worker is ended as a failed start's is, and a new create picks
+   * again; B1);
    * `codex-too-old` (403: V2's refusal of a Codex older than the pin; a broker since D1 never
    * sends it, and it stays so that an older mod still reads it); `codex-incompatible` (403: a
    * Codex create, turn or move found that the app-server it would run on does not serve the
@@ -1285,10 +1358,12 @@ export type ErrorBody = {
    */
   feature?: string | null
   /**
-   * With `codex-system-limit` only (A5a): whether the pool holds a ChatGPT account, switched
-   * on, that is not the system login. Absent on every other error.
+   * `true` on a refusal of a create (`POST /agents`, and the look by its key) only when both
+   * hold: no byte of the prompt was written, and no process of that create is left (F1, #141).
+   * Absent on every other error, and wherever the broker does not know both. A `create-key-used`
+   * never has it: it says nothing of the first create with that key.
    */
-  otherAccounts?: boolean | null
+  notPrompted?: boolean | null
   protocolVersion: number
   /**
    * The same reason with no account label and no folder (pane plan, Task P2): the only part of
@@ -1753,6 +1828,25 @@ export type RegisterSession = {
 }
 
 /**
+ * The reload that gave a Codex agent of full access its sandbox (A5c, D14).
+ */
+export type Reloaded = {
+  /**
+   * Whether the broker could not tell that every process was found.
+   */
+  inconclusive: boolean
+  /**
+   * The processes of the full-access time that the broker could not end.
+   */
+  leftovers: Leftover[]
+  /**
+   * The permission mode whose sandbox the thread was reloaded with, as the request named it. It can
+   * be another one than that of the turn that carries this.
+   */
+  mode: string
+}
+
+/**
  * The broker refuses this body with an unknown field, at any depth.
  *
  * `POST /accounts/return` request body: the return switch.
@@ -1770,6 +1864,12 @@ export type ReturnSwitch = {
  */
 export type RosterSettings = {
   claude: ModelDefault
+  /**
+   * What the Claude pool's file lists (A6, D6), read at this request: `none` (no Claude entry),
+   * `some` (one or more, in any state) or `unusable` (the file cannot be used). The System
+   * default entry never counts. This broker always sends it; absent from an older one.
+   */
+  claudeEntries?: string | null
   codex: ModelDefault
   kinds: KindDefault[]
   /**
@@ -2026,6 +2126,25 @@ export type Steer = {
 }
 
 /**
+ * How many sub-agents of a Codex agent had each outcome when the broker reloaded them with the agent's
+ * sandbox, after a turn at full access (A5c, D18).
+ */
+export type SubAgentsReloaded = {
+  /**
+   * They were not loaded when the broker checked, and were not brought back.
+   */
+  notBack: number
+  /**
+   * Codex has them loaded again, each with the agent's sandbox.
+   */
+  reloaded: number
+  /**
+   * The broker could not verify that they stopped. They can still run without a sandbox.
+   */
+  uncertain: number
+}
+
+/**
  * The broker refuses this body with an unknown field, at any depth.
  *
  * `POST /accounts/switch` request body.
@@ -2069,7 +2188,9 @@ export type TurnEnded = {
   /**
    * Set only on a Claude agent's turn that its account refused at a usage limit (claude-pool
    * step 2, Task 2), and on the turn of a Codex agent placed on a pool account that failed with
-   * `usageLimitExceeded` (the Codex pool, part C: `kind` `usageLimitExceeded`, no reset).
+   * `usageLimitExceeded` (the Codex pool, part C: `kind` `usageLimitExceeded`, no reset). Also
+   * on such a Codex agent's turn that the vendor refused for the login of its account (package
+   * S1b: `reason` `sign-in` alone).
    */
   limit?: TurnLimit
   /**
@@ -2097,6 +2218,7 @@ export type TurnEnded = {
 /**
  * What a Claude agent's account said when it refused a turn at a usage limit (claude-pool step
  * 2, Task 2): the limit's kind and its reset, each absent when the refusal did not name it.
+ * For a Codex turn refused for the login of its account (package S1b): `reason` alone.
  */
 export type TurnLimit = {
   /**
@@ -2105,7 +2227,8 @@ export type TurnLimit = {
   kind?: string | null
   /**
    * Absent for a usage limit; `ineligible` for a move's first turn that its new folder refused
-   * because its account does not offer the model (claude-pool step 2, Task 8).
+   * because its account does not offer the model (claude-pool step 2, Task 8). `sign-in` for a
+   * Codex turn that the vendor refused for the login of its account (package S1b).
    */
   reason?: string | null
   /**
@@ -2139,11 +2262,29 @@ export type TurnStarted = {
    */
   modeUnconfirmed?: boolean | null
   /**
+   * `true` when the request names a network allowlist that the thread of this Codex agent does not
+   * hold, so the turn runs with the network off, under `profile` (A5c). A live thread takes no new
+   * allowlist. Absent in every other case.
+   */
+  networkListNotHeld?: boolean
+  /**
    * The profile the turn runs under: a profile id, `danger-full-access`, or the worker's mode,
    * `bypassPermissions` or `auto`, for a Claude agent (decision 0008 §5 (b); A5a).
    */
   profile: string
   protocolVersion: number
+  /**
+   * A Codex agent that ran at full access got a sandbox, and no answer has said so yet (A5c, D14):
+   * its thread was reloaded, and its conversation is kept. The reload can be of an earlier turn
+   * start, which failed after it. Absent in every other case.
+   */
+  reloaded?: Reloaded
+  /**
+   * The sub-agents of a Codex agent that went back from full access to a sandbox, when a reload of
+   * them did something and no answer has said so yet (A5c, D18). It comes with or without `reloaded`,
+   * and can be of an earlier turn start, which failed after it. Absent in every other case.
+   */
+  subAgents?: SubAgentsReloaded
   turnId: string
 }
 

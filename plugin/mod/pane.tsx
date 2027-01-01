@@ -56,13 +56,19 @@
 // out (its deadline could not be armed, P3; no broker link, UI fix round 2, L1) tells its caller so,
 // and is drawn once (L2). A write's ticket and the write fence are taken only when the write goes
 // out (P1). A write's answer is drawn whole when it comes, at once (an account write's names are
-// kept on their own, after a bounded clock read); no read follows a success, and a read that
+// kept on their own, after a bounded clock read); no read follows a success, but one of a Turn on of
+// the default Claude login's entry (A3b, below), and a read that
 // waited behind it is sent after it and drawn after it. A write
 // that passes its bound, or fails with no contract code and may have reached the broker, is
 // uncertain: its line is drawn ("The broker could not answer." at the bound) and the lane reads
 // once; presses send nothing until that read answers, and a failed read takes the controls away. A
 // write that fails with a contract code was not done: its line is drawn and nothing is read. A
-// write's late success is not drawn; it asks one read of its lane. Every settings answer the pane
+// write's late success is not drawn; it asks one read of its lane. After a success of a Turn on of
+// the default Claude login's entry, in time or late, the accounts lane's read is ONE `refresh=limits`
+// with no plain read before it (A3b, design 6.3: the refresh reads the login), so no failed plain
+// read takes it away and it waits for no section choice's minute. What is drawn stays until it
+// answers. It serves every read that waited with it; when it fails, their plain read is sent after
+// it. Every settings answer the pane
 // draws, a read's or a write's, goes to `rostersettings.ts`'s `noteSettings` with its ticket: the
 // settings a spawn falls back to. A settings press writes against the settings its control was
 // drawn from (captured at the draw), never what is kept at press time.
@@ -100,7 +106,7 @@ import { describeVerdict, evaluate, verdictColor } from './gate'
 import { currentLink, runEnsure } from './link'
 import { tryVersionField } from './register'
 import { readMarker } from './pair'
-import { accountId, accountsSection, hhmm, pressOf, resetAt, type AccountWrite, type PaneUi, type PressKind } from './paneaccounts'
+import { accountId, accountsSection, hhmm, isClaudeSystem, pressOf, resetAt, type AccountWrite, type PaneUi, type PressKind } from './paneaccounts'
 import { agentsSection, isDoneRow, type NativeAgent } from './paneagents'
 import { clearAccount, failedLine, msOf, NO_BROKER_LINE, orderAccounts, readAccounts, readCodexModels, readSessionAgents, readSettings, removeAccount, setReturn, SIGNIN_ENDED_LINE, switchAccount, writeSettings, type PaneRead } from './paneclient'
 import { paneContextOf, setPaneContext } from './paneidentity'
@@ -110,6 +116,7 @@ import { closeSetting, modeWord, settingsSection, settingsWriteOf, type Settings
 import { joinFields, labelColumn, paneStyle, type PaneStyle, type Tone } from './panestyle'
 import { isPoolMode } from './poolmode'
 import { currentSettings, effective, lastSettings, noteSettings, settingsSent, settingsWriteOut, type Ticket } from './rostersettings'
+import { isRosterWorker, workerMark } from './worker'
 
 type Options = Parameters<Register>[1]
 
@@ -151,6 +158,10 @@ type View = {
   isLimitsUntimed: boolean
   /** An open (not a section choice) asked the accounts read that runs next: it sends the limits read. */
   isOpenAsked: boolean
+  /** A Turn on of the default Claude login's entry succeeded: the accounts read that runs next is its `refresh=limits` alone (A3b). */
+  isLoginAsked: boolean
+  /** Another ask (an open, a section choice, a sign-in's end, a write's read) waits on the accounts read that runs next. */
+  isReadAsked: boolean
   /** Bumped by `resetPaneForTests`: a reply to a request sent before it is drawn nowhere (P5). */
   life: number
 }
@@ -163,6 +174,8 @@ const view: View = {
   epoch: 0,
   isLimitsUntimed: false,
   isOpenAsked: false,
+  isLoginAsked: false,
+  isReadAsked: false,
   life: 0,
 }
 
@@ -175,6 +188,12 @@ const accountsLane: Lane = makeLane(() => accountsRead?.() ?? Promise.resolve())
 
 /** The settings lane (rule 2): the pane's `GET /settings` and every pane `POST /settings`. */
 const settingsLane: Lane = makeLane(() => settingsRead?.() ?? Promise.resolve())
+
+/** Asks `lane`'s read; the accounts lane's job then knows that a read besides the login's was asked. */
+function askRead(lane: Lane): Promise<void> {
+  if (lane === accountsLane) view.isReadAsked = true
+  return lane.ask()
+}
 
 /** The lanes' read jobs read through the newest caller's engine and options. */
 function useEngine($: EngineInterface, options: Options): void {
@@ -197,7 +216,7 @@ export function resetPaneForTests(): void {
   view.isRead = false
   view.limitsAtMs = undefined
   view.isLimitsUntimed = false
-  view.isOpenAsked = false
+  view.isOpenAsked = view.isLoginAsked = view.isReadAsked = false
   // Nothing sent before is drawn after (P5): every request out is dropped, every waiter resolved.
   view.life += 1
   accountsLane.reset()
@@ -286,7 +305,7 @@ async function readAll($: EngineInterface, options: Options, isChoice = false): 
       redraw($)
       return redrawCodex($)
     })
-  await Promise.all([accountsLane.ask(), settingsLane.ask()])
+  await Promise.all([askRead(accountsLane), askRead(settingsLane)])
 }
 
 /**
@@ -297,7 +316,7 @@ async function readAll($: EngineInterface, options: Options, isChoice = false): 
 async function signinReread($: EngineInterface, options: Options): Promise<void> {
   useEngine($, options)
   view.isOpenAsked = true
-  await accountsLane.ask()
+  await askRead(accountsLane)
   redraw($)
 }
 
@@ -323,12 +342,23 @@ function keepNamesOf(r: PaneRead<AccountsView>, now: number | undefined): void {
  * The accounts lane's read (rule 6), one job: the plain read, drawn whole when it comes (A4); the
  * clock and `keepNames`; then, when due, `refresh=limits`, not awaited by the caller, drawn whole
  * when it comes. A failed limits read, or one past its bound, is not drawn: the plain view stays.
+ * After a Turn on of the default Claude login's entry the job is that limits read alone; when it
+ * fails and another read was asked with it, the plain read is asked after it (A3b).
  * A late reply is dropped (A9). Never throws.
  */
 async function readAccountsJob($: EngineInterface, options: Options): Promise<void> {
   const life = view.life
   const isChoice = !view.isOpenAsked
-  view.isOpenAsked = false
+  const { isLoginAsked, isReadAsked } = view
+  view.isOpenAsked = view.isLoginAsked = view.isReadAsked = false
+  if (isLoginAsked) {
+    const at = await clockNow($)
+    if (life !== view.life) return
+    void sendLimits($, options, at).then((isDrawn) => {
+      if (!isDrawn && isReadAsked && life === view.life) void askRead(accountsLane).then(() => redraw($))
+    })
+    return
+  }
   const configured = options.brokerPath
   const plain = await accountsLane.send(afterOf($), () => readAccounts($, configured).catch(() => DOWN), () => undefined)
   if (life !== view.life) return
@@ -348,27 +378,34 @@ async function readAccountsJob($: EngineInterface, options: Options): Promise<vo
     view.isLimitsUntimed = false
   }
   if (!accounts.ok || !isLimitsDue) return
-  // Sent inside the job: the lane stays busy until it answers or passes its bound (rule 6). The
-  // minute is marked only when the limits read goes out (lane fix round 2, P1's class): not with
-  // no broker link, which the client answers before any transport call (UI fix round 2, L1's class).
-  void accountsLane
-    .send(
-      afterOf($),
-      () => {
-        if (currentLink() === undefined) return Promise.resolve({ ok: false as const, line: NO_BROKER_LINE })
-        view.limitsAtMs = now
-        view.isLimitsUntimed = now === undefined
-        return readAccounts($, configured, true).catch(() => DOWN)
-      },
-      () => undefined,
-    )
-    .then((fresh) => {
-      if (life !== view.life || fresh.kind === 'bound' || !fresh.reply.ok) return
-      view.accounts = fresh.reply
-      keepNamesOf(fresh.reply, now)
-      redraw($)
-      return redrawCodex($)
-    })
+  // Sent inside the job: the lane stays busy until it answers or passes its bound (rule 6).
+  void sendLimits($, options, now)
+}
+
+/**
+ * Sends `refresh=limits` on the accounts lane, inside its read job, and draws its reply whole when it
+ * comes; whether it was drawn. A failed one, or one past its bound, is not drawn. The minute is
+ * marked with `now` only when it goes out (lane fix round 2, P1's class): not with no broker link,
+ * which the client answers before any transport call (UI fix round 2, L1's class). Never throws.
+ */
+async function sendLimits($: EngineInterface, options: Options, now: number | undefined): Promise<boolean> {
+  const life = view.life
+  const fresh = await accountsLane.send(
+    afterOf($),
+    () => {
+      if (currentLink() === undefined) return Promise.resolve({ ok: false as const, line: NO_BROKER_LINE })
+      view.limitsAtMs = now
+      view.isLimitsUntimed = now === undefined
+      return readAccounts($, options.brokerPath, true).catch(() => DOWN)
+    },
+    () => undefined,
+  )
+  if (life !== view.life || fresh.kind === 'bound' || !fresh.reply.ok) return false
+  view.accounts = fresh.reply
+  keepNamesOf(fresh.reply, now)
+  redraw($)
+  void redrawCodex($)
+  return true
 }
 
 /**
@@ -414,14 +451,14 @@ function isUncertain(r: PaneRead<unknown>): boolean {
  */
 function written<T>($: EngineInterface, lane: Lane, o: Outcome<PaneRead<T>>): PaneRead<T> {
   const r = replyOf(o)
-  if (o.kind === 'bound' || isUncertain(r)) void lane.ask().then(() => redraw($))
+  if (o.kind === 'bound' || isUncertain(r)) void askRead(lane).then(() => redraw($))
   return r
 }
 
 /** A write's late reply (A9): never drawn or kept; a success asks one read of its lane. */
 function lateWrite($: EngineInterface, lane: Lane): (r: PaneRead<unknown>) => void {
   return (r) => {
-    if (r.ok) void lane.ask().then(() => redraw($))
+    if (r.ok) void askRead(lane).then(() => redraw($))
   }
 }
 
@@ -445,9 +482,9 @@ function keepNamesLater($: EngineInterface, r: PaneRead<AccountsView>, life: num
  * (UI fix round 2, L1): so a write that cannot go out takes no ticket and no fence (`request` takes
  * them). In both cases the pane is drawn once when `then` has installed it, unless the pane was
  * reset meanwhile (UI fix round 2, L2): a disarmed Remove question is not left on screen while the
- * recovery read is out. Else the promise of `then`. Never throws.
+ * recovery read is out. Else the promise of `then`. A late reply goes to `onLate` alone. Never throws.
  */
-function dispatch<T>($: EngineInterface, lane: Lane, request: () => Promise<PaneRead<T>>, then: (o: Outcome<PaneRead<T>>) => void): Promise<void> | undefined {
+function dispatch<T>($: EngineInterface, lane: Lane, request: () => Promise<PaneRead<T>>, then: (o: Outcome<PaneRead<T>>) => void, onLate: (r: PaneRead<T>) => void = lateWrite($, lane)): Promise<void> | undefined {
   const life = view.life
   let isSent = false
   const done = lane
@@ -459,7 +496,7 @@ function dispatch<T>($: EngineInterface, lane: Lane, request: () => Promise<Pane
         isSent = true
         return request()
       },
-      lateWrite($, lane),
+      onLate,
     )
     .then(then)
   if (isSent) return done
@@ -529,21 +566,34 @@ function pressAccount($: EngineInterface, options: Options, drawnView: PaneRead<
   return sendAccountWrite($, options, out.write)
 }
 
+/** Whether `write`, answered by `r`, turned the default Claude login's entry on (A3b, design 6.3). */
+function isLoginTurnedOn(write: AccountWrite, r: PaneRead<AccountsView>): boolean {
+  return r.ok && write.call === 'switch' && write.enabled && r.body.accounts.some((a) => a.label === write.label && isClaudeSystem(a))
+}
+
+/** Asks the `refresh=limits` that reads the default Claude login after its entry was turned on; it draws itself (`readAccountsJob`). */
+function askLogin(): void {
+  view.isLoginAsked = true
+  void accountsLane.ask()
+}
+
 /**
  * An account write's send (`pressAccount`, the lane checked free): its answer drawn whole when it
- * comes, at once; its names kept on their own (P2). Undefined when it did not go out (`dispatch`).
- * Never throws.
+ * comes, at once; its names kept on their own (P2). A success of a Turn on of the default Claude
+ * login's entry, in time or late, asks the login's read (`askLogin`; A3b). Undefined when the write
+ * did not go out (`dispatch`). Never throws.
  */
 function sendAccountWrite($: EngineInterface, options: Options, write: AccountWrite): Promise<void> | undefined {
   useEngine($, options)
   const life = view.life
+  const late = lateWrite($, accountsLane)
   return dispatch(
     $,
     accountsLane,
     () => writeAccount($, options.brokerPath, write).catch(() => DOWN),
     (outcome) => {
       if (life !== view.life) return
-      // The answer is drawn whole when it comes (A5); no read is added after a success.
+      // The answer is drawn whole when it comes (A5).
       const r = written($, accountsLane, outcome)
       if (!r.ok) {
         view.note = r.line
@@ -552,7 +602,10 @@ function sendAccountWrite($: EngineInterface, options: Options, write: AccountWr
       view.note = undefined
       view.accounts = r
       keepNamesLater($, r, life)
+      // Sent once this write has left the lane.
+      if (isLoginTurnedOn(write, r)) askLogin()
     },
+    (r) => (isLoginTurnedOn(write, r) ? askLogin() : late(r)),
   )
 }
 
@@ -694,16 +747,36 @@ export function capabilitiesOff(g: RosterGate | null): number {
 }
 
 /**
- * `/roster`'s one line (design section 4): the mode, the accounts ready over both vendors when this
- * mod instance already holds an accounts read, and how many capabilities are off. No broker call.
+ * `/roster`'s one line (design section 4): the mode, once this mod instance has read the settings; the
+ * accounts ready over both vendors when it already holds an accounts read; how many capabilities
+ * are off; and, where the pane is not placed, that it is not shown. No broker call. Before that read it
+ * names no mode: the default is not the person's choice (T7-1).
  */
-export function rosterLine(g: RosterGate | null, options: Options): string {
+export function rosterLine(g: RosterGate | null, options: Options, isPlaced = true): string {
   const accounts = view.accounts?.ok ? view.accounts.body : undefined
-  const first = `${modeWord(isPoolMode(currentSettings(options)))} mode${accounts === undefined ? '' : ` · ${readyWords(accounts)}`}.`
-  const off = capabilitiesOff(g)
-  if (off === 0) return first
+  return rosterWords(lastSettings() === undefined ? undefined : `${modeWord(isPoolMode(currentSettings(options)))} mode`, accounts === undefined ? undefined : readyWords(accounts), capabilitiesOff(g), isPlaced)
+}
+
+/** `/roster`'s fixed words where its pane is not placed (Y1, #228). `live/rows/broker-ensure-cli.sh` takes them too. */
+export const PANE_NOT_SHOWN = 'The pane is not shown here.'
+
+/**
+ * Whether `/roster`'s pane counts as placed, by what `$.ui.open` resolved: every answer does but an object
+ * whose `isPlaced` is the boolean `false`. The engine's `reason` is free text, so it is never read.
+ */
+export function isPaneShown(opened: unknown): boolean {
+  return !(typeof opened === 'object' && opened !== null && (opened as { isPlaced?: unknown }).isPlaced === false)
+}
+
+/**
+ * The line's words: what is known of the mode and of the accounts, then the count of capabilities `off`,
+ * then `PANE_NOT_SHOWN` where the pane is not placed.
+ */
+export function rosterWords(mode: string | undefined, ready: string | undefined, off: number, isPlaced = true): string {
+  const known = [mode, ready].filter((x) => x !== undefined)
   // Release 1.1, P9a-5 (answer 10): the count and a pointer; no section is named as a capability.
-  return `${first} ${off === 1 ? '1 capability is' : `${off} capabilities are`} off (see Details).`
+  const parts = [...(known.length === 0 ? [] : [`${known.join(' · ')}.`]), ...(off === 0 ? [] : [`${off === 1 ? '1 capability is' : `${off} capabilities are`} off (see Details).`]), ...(isPlaced ? [] : [PANE_NOT_SHOWN])]
+  return parts.length === 0 ? 'The pane is open.' : parts.join(' ')
 }
 
 /** What Overview and its Details draw from. */
@@ -818,7 +891,8 @@ function keyOf(label: (typeof OVERVIEW_LABELS)[number]): string {
 
 /** The pane's hooks: its drawing. `/roster` (in `register.tsx`) opens it. */
 export function registerPane(on: On, options: Options): void {
-  on('ui.render', { component: 'Pane', requestId: PANE }, async ($, e) => {
+  on('ui.render', { component: 'Pane', requestId: PANE }, async ($, e, next) => {
+    if (workerMark() ?? (await isRosterWorker($, next))) return next(e)
     const { Box, Text, Button, Input, Select } = $.ui.resolve(e)
     const ui: PaneUi = { Box, Text, Button }
     const st = paneStyle(ui, e.surface)

@@ -35,8 +35,8 @@ export type BrokerLink = { socket: string; nonce: string }
 
 export type Reply<T = unknown> =
   | { kind: 'ok'; status: 200; body: T }
-  | { kind: 'http'; status: number; code?: string; message: string; safe?: string; safeWhole?: string; accountPosition?: number; untilMs?: string; off?: { feature: string; why: string } }
-  | { kind: 'unauthorized'; status: 401; code?: string; message: string; safe?: string }
+  | { kind: 'http'; status: number; code?: string; message: string; safe?: string; safeWhole?: string; accountPosition?: number; untilMs?: string; off?: { feature: string; why: string }; notPrompted?: true }
+  | { kind: 'unauthorized'; status: 401; code?: string; message: string; safe?: string; notPrompted?: true }
   | { kind: 'down'; message: string; cut?: true }
 
 type Host = Pick<EngineInterface, 'http' | 'session'>
@@ -202,15 +202,26 @@ const POLL = /^\/agents\/[^/]+\/events\?/
 const STALE: Reply<never> = { kind: 'http', status: 409, code: 'stale-session', message: NO_SESSION, safe: NO_SESSION }
 
 /**
- * Calls the broker as the session of the event `from`, or of now; `body` is sent as JSON. Success is
- * exactly status 200 with a JSON object.
+ * Whether a `call` sent nothing: the answer is its own refusal, for a session that ended, an instance
+ * that no longer acts for it, or a caller whose own last check said no. It is told by the object, since
+ * a broker's 409 has the same code.
  */
-export async function call<T = unknown>($: Checked, link: BrokerLink, method: string, path: string, body?: unknown, from: Origin = originOf($)): Promise<Reply<T>> {
+export function isUnsent(r: Reply): boolean {
+  return r === STALE
+}
+
+/**
+ * Calls the broker as the session of the event `from`, or of now; `body` is sent as JSON. Success is
+ * exactly status 200 with a JSON object. `mayGo` is the caller's own last check: it is read after every
+ * wait of this call, in the same synchronous step as the send. False sends nothing (`isUnsent`).
+ */
+export async function call<T = unknown>($: Checked, link: BrokerLink, method: string, path: string, body?: unknown, from: Origin = originOf($), mayGo?: () => boolean): Promise<Reply<T>> {
   const s = await sessionOf($, from)
   if (s === undefined) return STALE
   await waitForEarlier(s)
   // Looked at after every wait, so nothing that happened meanwhile is missed; it may have ended too.
   if (!(await mayAct($, link, s)) || s.left !== undefined) return STALE
+  if (mayGo !== undefined && !mayGo()) return STALE
   return send<T>($, link, s, method, path, body)
 }
 
@@ -312,18 +323,21 @@ async function send<T>($: Host, link: BrokerLink, s: Session, method: string, pa
   // The wire's whole `safe`, when the cap cut it: only `roster.ts` `withCheckedNames` reads it, for
   // the two refusals it rebuilds from checked names and caps after the check (pane P6, fix 2).
   const whole = wire !== undefined && wire.length > 300 ? { safeWhole: wire } : {}
+  // F1: the broker's word that no worker got the prompt of this create. Anything but `true` is no such word.
+  const unprompted = obj?.notPrompted === true ? { notPrompted: true as const } : {}
   // A 401 keeps its `safe` too (pane P3's fix round, A3): `describe` names it by the same rule.
-  if (res.status === 401) return { kind: 'unauthorized', status: 401, message: text, ...(code === undefined ? {} : { code }), ...(safe === undefined ? {} : { safe }) }
+  if (res.status === 401) return { kind: 'unauthorized', status: 401, message: text, ...(code === undefined ? {} : { code }), ...(safe === undefined ? {} : { safe }), ...unprompted }
   const said = res.status === 200 ? `a 200 reply that is not a JSON object` : text
   // A5a: `accountPosition` (a start refused `claude-no-auto`) when it is a positive integer,
-  // and `untilMs` (`accounts-out`, `codex-system-limit`) when it is a string, in both forms. A5b
-  // (B7): an older broker's `otherAccounts` is not copied; nothing reads it.
+  // and `untilMs` (`accounts-out`, `codex-system-limit`) when it is a string, in both forms.
+  // Only the fields named here are copied: a key the contract does not name is dropped.
   const pos = obj?.accountPosition
   const extra = {
     ...(typeof pos === 'number' && Number.isInteger(pos) && pos > 0 ? { accountPosition: pos } : {}),
     ...(typeof obj?.untilMs === 'string' ? { untilMs: obj.untilMs } : {}),
     // D2: the Codex feature that is off, and why, when the broker names one.
     ...(typeof obj?.feature === 'string' && typeof obj.why === 'string' ? { off: { feature: obj.feature, why: obj.why } } : {}),
+    ...unprompted,
   }
   return safe === undefined ? { kind: 'http', status: res.status, code, message: said, ...extra } : { kind: 'http', status: res.status, code, message: said, safe, ...whole, ...extra }
 }
@@ -339,8 +353,8 @@ export const CONTRACT_CODES: ReadonlySet<string> = new Set([
   'not-claude', 'worker-refused', 'claude-unavailable', 'claude-mode-refused', 'claude-no-auto', 'auto-rules-too-long', 'agent-booting', 'not-limited', 'folder-busy',
   'self-turn-active', 'agent-detached', 'broker-stopping', 'accounts-refused', 'settings-changed', 'settings-busy',
   'identity-changed', 'signin-busy', 'signin-unknown', 'pool-busy', 'accounts-out',
-  'codex-system-limit', 'codex-too-old', 'codex-incompatible', 'codex-feature-off',
-  'session-succeeded', 'stale-session',
+  'codex-system-limit', 'account-changed', 'codex-too-old', 'codex-incompatible', 'codex-feature-off',
+  'session-succeeded', 'stale-session', 'change-open', 'reload-failed',
 ])
 
 /**

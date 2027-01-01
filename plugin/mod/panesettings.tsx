@@ -8,8 +8,8 @@
 // The presses (Task P5): `settingsWriteOf` turns one press into at most one write, sent by
 // `pane.tsx` through `paneclient.ts`'s `writeSettings` (a `SettingsPatch`) or `setReturn` (the return
 // switch, which never writes the settings). While the store holds no value, the first write sends
-// the whole effective set (`rostersettings.ts` `firstPatch`), so later option changes no longer
-// apply; the difference note then names the options that differ. An unusable settings file is
+// the whole effective set (`rostersettings.ts` `firstPatch`), its Mode only when the press is the
+// Mode's (A6, S10), so later option changes no longer apply; the difference note then names the options that differ. An unusable settings file is
 // said so, and the options are used. No tool and no command argument sends a write.
 //
 // The drawing on Desktop (the UI round, design "Settings"; design section 7; round 2, part B1,
@@ -182,7 +182,7 @@ export function settingsWriteOf(read: RosterSettings | undefined, s: EffectiveSe
   }
   if (read === undefined) return undefined
   const isFirst = !read.stored
-  const patch: SettingsPatch = isFirst ? firstPatch(s) : emptyPatch(read.revision)
+  const patch: SettingsPatch = isFirst ? firstPatch(s, p.kind === 'mode') : emptyPatch(read.revision)
   const value = 'value' in p ? p.value.trim() : ''
   switch (p.kind) {
     case 'mode':
@@ -460,7 +460,7 @@ function kindsPart(st: PaneStyle, kit: SettingsUi, isRead: boolean, s: Effective
 /** The difference note: the plugin's options that differ from the stored settings. */
 function differenceNote(st: PaneStyle, s: EffectiveSettings, controls: SettingsControls) {
   const diff = differences(s, controls.options)
-  return diff.length > 0 ? st.note(`The plugin's options ${diff.join(', ')} differ from these settings; these settings are used.`) : undefined
+  return diff.length > 0 ? st.note(`The plugin's options ${diff.join(', ')} differ from the defaults stored here. Stored defaults are not applied yet. Where nothing else names a value, a Codex agent follows the plugin's options.`) : undefined
 }
 
 /** The Settings section. On the terminal the list of rows or one opened setting (design 2, S1); elsewhere today's controls. */

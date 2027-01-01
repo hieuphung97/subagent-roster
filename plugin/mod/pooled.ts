@@ -8,8 +8,14 @@
 //   a create whose mark cannot be written starts no worker;
 // - a resume of an agent this process has no record of is refused when its type is
 //   `subagent-roster:claude`, when its mark is set, or when `$.agent.list()` names that type (the
-//   store lives under the session's config folder, which an Orca switch may change);
-// - every `tool.check` of such an agent is denied;
+//   store lives under the session's config folder, which an Orca switch may change). When its mark
+//   cannot be read, it is refused too, and nothing is parked (A6, T6-1), unless a new native spawn of
+//   this process started the agent, or the call names the Codex type;
+// - every `tool.check` of such an agent is denied; so is one of an agent whose mark cannot be read,
+//   unless a new native spawn of this process started it (A6, WB-1);
+// - the first step of an agent this process has no record of, which Claude Code may restore with no
+//   spawn, reads the mark beside the list: one marked, or whose mark cannot be read, does not run (A6,
+//   WB-1). It asks for no park;
 // - the first refusal or deny of an id asks the broker, once per process and detached, to park the
 //   pooled agent (`POST /agents/claim` naming its Claude agent id): the earlier process that ran
 //   it cannot be reached.
@@ -52,12 +58,29 @@ export async function markPooled($: Pick<EngineInterface, 'store'>, agentId: str
   await $.store.set(pooledKey(agentId), true)
 }
 
-/** Whether the agent carries the pooled mark. Never throws: a throw reads as false. */
-export async function isPooled($: EngineInterface, agentId: string): Promise<boolean> {
+/**
+ * Marks the agent pooled only while it has no mark (F1): true when Claude Code said that this write set it.
+ * A write that rejects, that found a mark, or whose answer has no `isSet` (a Claude Code that does not know
+ * `ifVersion` answers nothing) is false, though the mark may then be there. Never throws.
+ */
+export async function markPooledOnce($: Pick<EngineInterface, 'store'>, agentId: string): Promise<boolean> {
   try {
-    return (await $.store.get(pooledKey(agentId))) === true
+    const answer = await $.store.set(pooledKey(agentId), true, { ifVersion: 0 })
+    return answer?.isSet === true
   } catch {
     return false
+  }
+}
+
+/** What a read of an agent's pooled mark says: set, not set, or the store could not be read. */
+export type PooledMark = 'marked' | 'unmarked' | 'unreadable'
+
+/** Reads the agent's pooled mark. Never throws: a throw is `unreadable`, never "not marked" (A6, T6-1). */
+export async function readPooledMark($: Pick<EngineInterface, 'store'>, agentId: string): Promise<PooledMark> {
+  try {
+    return (await $.store.get(pooledKey(agentId))) === true ? 'marked' : 'unmarked'
+  } catch {
+    return 'unreadable'
   }
 }
 
@@ -96,8 +119,9 @@ export const NO_BROKER_RESUME =
   "Subagent Roster: the broker could not be started, so this process cannot tell whether this agent ran on a pooled account; it is not resumed here, so that its task never runs again on this session's own account. Try again once the broker runs."
 
 /**
- * The tool-call guard's answers, per agent id (block 1, part B): `null` when the broker does not
- * know it, `'down'` when the broker could not be started. At most `KNOWN_KEPT`, the oldest dropped.
+ * The answers kept per agent id (block 1, part B): `null` when the broker does not know it, `'down'`
+ * when the broker could not be started. At most `KNOWN_KEPT`. The tool-call guard keeps all three, and
+ * drops the oldest (`keep`). A step keeps no `'down'` and drops nothing (`keepOfStep`; A6b).
  */
 const knownIds = new Map<string, ClaudeAgentKnown | null | 'down'>()
 const KNOWN_KEPT = 500
@@ -105,6 +129,14 @@ const KNOWN_KEPT = 500
 function keep(agentId: string, k: ClaudeAgentKnown | null | 'down'): void {
   knownIds.set(agentId, k)
   if (knownIds.size > KNOWN_KEPT) knownIds.delete(knownIds.keys().next().value as string)
+}
+
+/**
+ * Keeps a step's answer (A6b) in the place that its id has already, or in a free one; else not at all. So a
+ * step never takes away an entry that a tool check, waiting for the clock, reads again.
+ */
+function keepOfStep(agentId: string, k: ClaudeAgentKnown | null): void {
+  if (knownIds.has(agentId) || knownIds.size < KNOWN_KEPT) knownIds.set(agentId, k)
 }
 
 /** With no broker link, how long a kept failed start answers before a tool call tries the start again (R-1). */
@@ -135,14 +167,23 @@ function isDownFresh(now: number | undefined): boolean {
  * while no broker link exists: with a link, the broker is asked again, at no start (N-1). With no
  * link it answers for `DOWN_KEPT_MS` after the last failed start; the next tool call after that
  * tries the start again (R-1). Never throws.
+ *
+ * `'step'` (A6b): a step's question. A kept row or a kept `null` answers it before any wait. It passes over
+ * a kept failed start, whatever its age, and keeps none of its own, neither for this id nor as the time of
+ * the last failed start: a step can be left, or its start cut, with no broker at fault. A row or a `null`
+ * is kept by `keepOfStep`, also when it comes after the step ended.
  */
-export async function knownClaude($: EngineInterface, options: Readonly<Record<string, unknown>>, agentId: string, cached = false): Promise<ClaudeAgentKnown | null | 'down'> {
-  if (cached && knownIds.has(agentId) && (knownIds.get(agentId) !== 'down' || (currentLink() === undefined && isDownFresh(await nowOf($))))) return knownIds.get(agentId)!
+export async function knownClaude($: EngineInterface, options: Readonly<Record<string, unknown>>, agentId: string, cached: boolean | 'step' = false): Promise<ClaudeAgentKnown | null | 'down'> {
+  if (cached === 'step') {
+    const kept = knownIds.get(agentId)
+    if (kept !== undefined && kept !== 'down') return kept
+  } else if (cached && knownIds.has(agentId) && (knownIds.get(agentId) !== 'down' || (currentLink() === undefined && isDownFresh(await nowOf($))))) return knownIds.get(agentId)!
   const from = originOf($)
   try {
     for (let i = 0; i < 2; i++) {
       const link = (i === 0 ? currentLink() : undefined) ?? (await reEnsure($, options.brokerPath))
       if (link === undefined) {
+        if (cached === 'step') return 'down'
         failedAt = await nowOf($)
         if (cached) keep(agentId, 'down')
         return 'down'
@@ -151,7 +192,8 @@ export async function knownClaude($: EngineInterface, options: Readonly<Record<s
       if (r.kind === 'down' || r.kind === 'unauthorized' || isUnreached(r)) continue
       const got = r.kind === 'ok' ? (mismatch(SHAPES.ClaudeAgentKnown, r.body) === undefined ? r.body : 'down') : r.status === 404 ? null : 'down'
       await writeLine($, eventLog, { t: 'knownClaude', agentId, known: got === 'down' ? 'down' : got !== null })
-      if (got !== 'down' && cached) keep(agentId, got)
+      if (got !== 'down' && cached === 'step') keepOfStep(agentId, got)
+      else if (got !== 'down' && cached) keep(agentId, got)
       return got
     }
     return 'down'
