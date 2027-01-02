@@ -1290,7 +1290,9 @@ export type ErrorBody = {
    * agent; block 1, part B); for a Claude agent (decision 0008 §5 (b)), `worker-refused` (502: the
    * worker exited, timed out, failed the init guard, could not be followed, or its row could
    * not be recorded while a create or a resume booted it, or a follow-up's prompt could not
-   * be written to it), `claude-unavailable` (503: its binary, account folder, user, folder or
+   * be written to it; after a turn's start whose worker said at its start check that the folder is
+   * not signed in, the agent stays parked, and its next message resumes it; B2, #266),
+   * `claude-unavailable` (503: its binary, account folder, user, folder or
    * `claude-tmp` folder is missing or not as required, or the worker could not start),
    * `claude-mode-refused` (403: neither `bypassPermissions` nor `auto`, or Claude's sandbox
    * on; A5a), `claude-no-auto` (502: a create or a turn start asked `auto` and the worker
