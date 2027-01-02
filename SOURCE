@@ -1,10 +1,10 @@
-Subagent Roster 0.21.0
-Source commit: d86f94257a57fe0edcc985c4809fa159dd2d7e83
-Version: 0.21.0
-Release: 21
+Subagent Roster 0.22.0
+Source commit: d1e843d996c1c3792b4302e213d9fc65e660e46a
+Version: 0.22.0
+Release: 22
 Protocol: 2
 Claude Code (gated): 2.1.346
 Codex (gated): 0.177.3
 Broker: plugin/broker/roster-broker
-Broker build id: 3daa4b29df35-55cd0529
-Broker sha256: afa47cb36a02b693040097363a62e76318e234e69886c5c4700823a23dbbecd4
+Broker build id: b364535b1ca1-55cd0529
+Broker sha256: ee875bc36d95b975f876b0913fbe1c87171eb1e4d441ae791572b76f277e410b

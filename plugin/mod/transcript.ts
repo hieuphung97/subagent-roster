@@ -306,8 +306,8 @@ function turnNamed(data: Record<string, unknown>): string | undefined {
 
 /**
  * Whether an event is the end of turn `turnId` as a refusal the carrier continues (`roster.ts`
- * `refusalOf`): refused at a usage limit, or for its account's login (package S1b) (`failed`, `limit`
- * set for either), or ended by a park for the mode (A5a Task 9: `interrupted`, `cause` `mode`, a
+ * `refusalOf`): refused at a usage limit, or for its account's login (package S1b; since B3 a Claude
+ * turn too) (`failed`, `limit` set for either), or ended by a park for the mode (A5a Task 9: `interrupted`, `cause` `mode`, a
  * change into Auto that did not take).
  */
 function isRefusedEnd(data: Record<string, unknown>, turnId: string | undefined): boolean {
@@ -365,7 +365,7 @@ export function foldedCount(t: Transcript, events: readonly AgentEvent[], mayCon
 
 /**
  * Dogfood E4, fix round 2: whether a page ends the followed turn `t.turnId` at a usage limit (or for
- * its account's login, package S1b; or, A5a Task 9, by a park for the mode), with no agent's end
+ * its account's login, package S1b, and since B3 a Claude turn too; or, A5a Task 9, by a park for the mode), with no agent's end
  * read: a refusal only the carrier's fold continues. A reader that cannot continue it
  * (the relay's drain) leaves such a page unread for the carrier's poll. Pure.
  */

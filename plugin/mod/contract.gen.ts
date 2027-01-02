@@ -27,8 +27,9 @@ export type Accepted = {
  * `account/moved`: a Claude agent's continue moved it to another pool folder (claude-pool step 2,
  * Task 5; rule 7(h)). Emitted once, where the move is applied, before any event of the moved
  * turn. The Codex pool, part D: also a Codex agent's move by copy-then-fork, emitted once its
- * first turn on the next account started, with `turnId` that turn. The labels are for the
- * person's drawing only.
+ * first turn on the next account started, with `turnId` that turn. Package B3: also the move of a
+ * Claude agent whose account was not signed in at a message. The labels are for the person's drawing
+ * only.
  *
  * Route: agent event data: account/moved.
  */
@@ -41,7 +42,8 @@ export type AccountMoved = {
   /**
    * Absent for a usage limit; `ineligible` when the old folder did not offer the agent's
    * model (claude-pool step 2, Task 8). `sign-in` when the vendor refused the Codex turn for
-   * the login of the old account (package S1b).
+   * the login of the old account (package S1b), and when a message found the Claude agent's old
+   * account not signed in (package B3).
    */
   reason?: string | null
   /**
@@ -264,7 +266,9 @@ export type AgentClaimed = {
 }
 
 /**
- * `POST /agents/{id}/continue` 200 (claude-pool step 2, Task 3).
+ * `POST /agents/{id}/continue` 200 (claude-pool step 2, Task 3). Package B3: for a Claude agent's turn
+ * that a message started on an account that was not signed in there is no `wait`: with no account left
+ * the answer is `none`.
  *
  * Route: POST /agents/{id}/continue 200.
  */
@@ -1080,6 +1084,10 @@ export type CodexUsage = {
  * `POST /agents/{id}/continue` request body (claude-pool step 2, Task 3): a Claude agent whose
  * last turn its account refused at a usage limit goes on, on the first pool folder that can
  * serve its model. A Codex agent goes on the same way, on its own account or on the next one.
+ *
+ * Package B3: it is also asked for a Claude agent's turn that a message started on an account that was
+ * not signed in (`limit.reason` `sign-in`). The next account's worker then gets that message, and not
+ * the line `continue`.
  *
  * A Codex agent's turn runs in what the request names (A5c, D4): `permissionMode`, `claudeSandbox`,
  * `denyRules` and `askCommands`. That holds only when `denyRules` and `readingKey` are both there. When
@@ -2198,7 +2206,9 @@ export type TurnEnded = {
    * step 2, Task 2), and on the turn of a Codex agent placed on a pool account that failed with
    * `usageLimitExceeded` (the Codex pool, part C: `kind` `usageLimitExceeded`, no reset). Also
    * on such a Codex agent's turn that the vendor refused for the login of its account (package
-   * S1b: `reason` `sign-in` alone).
+   * S1b: `reason` `sign-in` alone), and on a Claude agent's turn that a message started on an
+   * account that was not signed in, when another account may take the agent (package B3: the same;
+   * `error` then asks for the sign-in, and no worker got the message).
    */
   limit?: TurnLimit
   /**
@@ -2226,7 +2236,8 @@ export type TurnEnded = {
 /**
  * What a Claude agent's account said when it refused a turn at a usage limit (claude-pool step
  * 2, Task 2): the limit's kind and its reset, each absent when the refusal did not name it.
- * For a Codex turn refused for the login of its account (package S1b): `reason` alone.
+ * For a Codex turn refused for the login of its account (package S1b), and for a Claude turn that a
+ * message started on an account that was not signed in (package B3): `reason` alone.
  */
 export type TurnLimit = {
   /**
@@ -2236,7 +2247,9 @@ export type TurnLimit = {
   /**
    * Absent for a usage limit; `ineligible` for a move's first turn that its new folder refused
    * because its account does not offer the model (claude-pool step 2, Task 8). `sign-in` for a
-   * Codex turn that the vendor refused for the login of its account (package S1b).
+   * Codex turn that the vendor refused for the login of its account (package S1b), and for a Claude
+   * turn that a message started on an account that was not signed in (package B3): it then has no
+   * kind and no reset.
    */
   reason?: string | null
   /**

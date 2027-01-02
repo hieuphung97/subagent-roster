@@ -4644,8 +4644,10 @@ type Refusal = { turnId: string; text: string; usage: TurnEnded['usage'] | null;
  * whose final `settle` built, with no agent end read or pending. A Codex agent's turn carries `limit`
  * only at its pool account's usage limit (the Codex pool, part C), or when the vendor refused that
  * account's login (package S1b: the reason `sign-in`); its continue answers `moved` once the broker
- * moved it by copy-then-fork (part D). A5a Task 9: a turn that ended `interrupted` with
- * `cause` `mode` is a refusal too, marked `mode`.
+ * moved it by copy-then-fork (part D). A Claude agent's turn carries `limit` at its account's usage
+ * limit, when the account it moved to does not offer the model, or when a message found its account not
+ * signed in (package B3: the reason `sign-in`; the broker then sends that message on at the move). A5a
+ * Task 9: a turn that ended `interrupted` with `cause` `mode` is a refusal too, marked `mode`.
  */
 function refusalOf(a: RosterAgent): Refusal | undefined {
   const t = a.transcript

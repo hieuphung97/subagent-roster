@@ -18,7 +18,8 @@
 //   <name of A> at its limit, resets 5pm; continuing on account <name of B>`. It never holds a
 //   key, and never the broker's `error`.
 // A move because the vendor refused the login of a Codex agent's account (`reason` `sign-in`, package
-// S1b) has its own words in both forms: `changed account: the account needs sign-in`, and `account
+// S1b), or because a message found a Claude agent's account not signed in (the same reason, package
+// B3), has its own words in both forms: `changed account: the account needs sign-in`, and `account
 // <name of A> needs sign-in; continuing on account <name of B>`.
 // The event log (off by default) gets the named line; a toast, `Subagent Roster: ` + the named line
 // + `.`, comes for a move, for a skip at a move (`exited`, `refused`, `move-failed`,
